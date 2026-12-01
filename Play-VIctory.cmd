@@ -35,6 +35,13 @@ if not defined VICTORY_FPS_LINE set "VICTORY_FPS_LINE=2"
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=D:\VIctory-data\cache-pareto"
 if not defined VICTORY_DATA_DIR set "VICTORY_DATA_DIR=D:\VIctory-data\data"
+rem Without the title folder the world never loads: every read of a compressed texture fails, and the title's own watchdog ends the run.
+set "title_dir=%VICTORY_TITLE_DIR%"
+if not defined title_dir set "title_dir=%VICTORY_DATA_DIR%\title"
+if not exist "%title_dir%\bcpack-tables.bin" (
+  echo No title folder at "%title_dir%": see "Playing" in README.md. 1>&2
+  exit /b 2
+)
 if not defined VICTORY_TEXTURE_NO_WAIT set "VICTORY_TEXTURE_NO_WAIT=1"
 if not defined VICTORY_RELAY set "VICTORY_RELAY=2"
 if not defined VICTORY_WIDE_BACK set "VICTORY_WIDE_BACK=1"

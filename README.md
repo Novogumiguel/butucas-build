@@ -78,8 +78,9 @@ slow or wrong here). `VICTORY_WC_NO_BACK` ended the one run it was last tried in
    the driver or the exe's path changed, and runs `target\release\victory.exe`.
 
 What is known of your copy of the title (places in its image, programs that need care, a format's tables) is not in this
-repository. It is read from a folder of yours, `VICTORY_TITLE_DIR` ([docs/architecture.md](docs/architecture.md)); without it those
-features are off.
+repository. It is read from a folder of yours, `VICTORY_TITLE_DIR` ([docs/architecture.md](docs/architecture.md)); without it the title
+does not get into the world (its compressed textures cannot be read), and the launcher stops and says so. The folder is made from
+your own copy and is not handed out.
 
 **F1** settings, **F3** stats. `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` say where caches and saves go.
 
