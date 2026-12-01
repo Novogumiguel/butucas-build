@@ -2129,28 +2129,13 @@ mod tests {
     /// pipeline library and culls or passes fragments according to
     /// `OMSetDepthBounds` (including across a command-list cut).
     #[test]
+    #[ignore = "wants a real card"]
     fn depth_bounds_pipeline_loads_and_filters_draws() {
         let Some(host) = host() else {
             return;
         };
         if !host.depth_bounds() {
             eprintln!("no host depth bounds support; skipped");
-            return;
-        }
-        // (a machine without a card has the software adapter, which says it has depth bounds
-        // and does not reject the draw)
-        // SAFETY: plain queries of live objects.
-        let (software, card) = unsafe {
-            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
-            let desc = adapter.GetDesc1().unwrap();
-            // (Microsoft's own, 0x1414: the basic render driver, not always flagged as software)
-            let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || desc.VendorId == 0x1414;
-            (software, (String::from_utf16_lossy(&desc.Description), desc.VendorId, desc.Flags))
-        };
-        if software {
-            eprintln!("the software adapter; skipped");
             return;
         }
         let Some(dxc) = dxc() else {
@@ -2389,7 +2374,7 @@ mod tests {
             }
         };
 
-        assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected ({card:?})");
+        assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected");
         assert_eq!(run_draw(0.4, 0.6), 255, "depth 0.5 inside [0.4, 0.6] must pass");
     }
 
