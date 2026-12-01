@@ -1,0 +1,2443 @@
+# What was learned on the RX 7900 XTX (2026-11-23 to 2026-11-25)
+
+One PC: i9-12900K (8 fast cores, 8 slow ones, 24 threads), 64 GB, Radeon RX 7900 XTX
+24 GB, Windows 11, 1440p, Series X profile. Figures are of diagnostics builds with a
+screenshot a second. Scenes are not the same from run to run, so read differences
+under about 5 % as nothing. What a switch does is in the comment where it is read.
+
+## Where a frame goes
+
+Median of whole runs, same part of the prologue: 280 ms, then 124, 103, 75, now 46-65.
+On the water (first boat mission) 46-53 ms.
+
+The title needs 33 ms. Of a 55 ms frame on the water:
+
+- **The thread that prepares submissions: 48 ms.** It is the wall. Steps of the lists
+  18 (refreshes of host copies 10), steps done on the card 7, waiting for descriptor
+  records 6, asking the write watch 5, copies in the card's memory 4, the title's bytes
+  under shader writes 4.
+- **The card: about 41 ms busy**, the next wall.
+- **List calls: 36,000 a frame, 230 ms of work** spread over eight threads. In a street
+  chase 67,000 calls and 430 ms.
+- Descriptor records copied as plain bytes: 400,000 slots looked at, 40,000 mirrored a
+  frame, most of them empty.
+- Landing what shaders wrote: 16 MB a frame put as dwords, on a thread of its own.
+
+## The one idea behind most of it
+
+On the console the CPU and the graphics processor share memory. Here they do not, so
+everything one writes and the other reads must be noticed and moved. Every large cost
+is one of four: **noticing** writes of the title (write watch, guards), **noticing**
+writes of shaders (hashes on the card, compares on the CPU), **moving** them, and
+**waiting** until an order is safe. Gains came from making each of them narrower
+(dwords, not pages), wider (threads, AVX2) or later (on the card, behind the frame),
+in that order of size:
+
+| What | Frame before | after |
+|---|---|---|
+| Descriptor records of draws' tables left to the draws | 280 ms | about 124 |
+| Our hash passes over card copies, 64 threads a piece | card 79 ms | 66 |
+| Preparing on a thread of its own, refreshes and records spread | 103 | 75 |
+| List calls written down and translated by eight threads (`VICTORY_THIN`) | 75 | 68 |
+| Submissions joined, card steps, textures sent ahead | 68 | about 63 |
+| Title bytes under shader writes compared with AVX2 on six threads | 14 ms of it | 4-7 |
+| Stores into guarded memory looked at first, fewer guards reset | 69 ms of threads' time | about 6 |
+
+(Each figure is from the run in which it was measured; they overlap and do not add up.)
+
+## Faults found, and what they were
+
+- **Boats sank, the sea plane went under.** The ocean's height and displacement maps are
+  textures that compute passes write and the title's physics sample on the CPU. They were
+  never brought back to title memory. Fixed by Geckomacabre's read-back as merged in
+  fxceless/victory-fork f5c03f3b; on by default here (`VICTORY_TEXTURE_BACK=0`: off).
+  With it the boat stays up through a whole run; without it sank in every one.
+- **A device loss about every 16 minutes**: a page fault inside a texture made in the same
+  tenth of a second. A slot showed it before its upload had run.
+  `VICTORY_SHOW_AFTER=1`; none in the sessions since (likely fixed, not proven).
+- **A rare lost write** (6 of 200 runs of a stress test): a view was mapped between our
+  look at its guards and our lock, and views were opened one after another. None in 603
+  runs after.
+- **Blocky patches**: indirect dispatches cut at 65,535 groups.
+- **Square holes and dashed edges in shadows**: pixel shaders that read their quad's
+  neighbours with wave reads; on AMD helper lanes take no part in them.
+- **Cube reflections too blurred, wrong materials**: DXIL's `Log` is base 2, and
+  normalized buffer codes were one step off.
+- **Every ray missed**: the dispatch flag that says counts are threads, not groups.
+
+## Measured and not worth it
+
+- Merging adjacent one-record `ExecuteIndirect` calls into one with a count (`VICTORY_EI_MERGE`, not built): a diagnostics capture (60 s, ~4,000 single executions and ~7,500 host commands a frame) classified each execution against the one before it. The same pipeline, root signature, buffer and every root argument: 0. Only root constants, views or vertex/index buffers differ: ~800 (20%), all of them close together in the scratch buffer. Anything else (another pipeline, or a descriptor table that differs, which a command signature cannot carry): ~3,030 (76%). Runs of one: ~3,120 a frame; runs of two or more: ~83 a frame holding ~870 executions (2: 25, 3-4: 14, 5-8: 19, 9-16: 11, over 16: 14). The mean run is 1.25 executions. Under the 30% bar, so no merge was built. The counters stay behind `diagnostics` (`draw/ei_stat.rs`).
+- Unordered early pipelines for everything (AMD's compiler crashed).
+- Series S profile, smaller textures, a second drawing queue, `ASYNC_SUBMIT` off.
+- Mapping pages on sixteen threads: no more pages mapped, frames longer.
+- Scalar buffer loads four dwords a call (`VICTORY_SHADER_OPT=127`): no gain on this card.
+- Wave sizes, fused multiply-adds, fast reciprocals, raw picked buffers, leaving out
+  barriers: nothing to 0.1 ms each. Exact RDNA float rules (`VICTORY_RDNA_FLOAT`): 0.8 ms.
+- Running the console's shader code natively on the card: the Windows driver takes no raw
+  code, the two generations differ, and a Vulkan host layer ends at the same compiler. What
+  is left to gain from shader code was guessed at under 1 ms.
+- Giving back command allocators' memory (RTX 4070 SUPER, 2026-11-26): an allocator
+  keeps what its largest recording took (16 MiB for 400,000 buffer copies) through any
+  number of resets, and one released is given back only when the next is made. The idle
+  lists' caps by host RAM and pressure (`list::idle_list_budget`) already bound it;
+  nothing more is worth doing before a run's memory map says lists still weigh much.
+  Then an allocator made anew at a reset once a recording needed under a quarter of its
+  largest (a trial switch, dropped): at 20,000 calls it fired once; at 2,000 it made
+  5,104 allocators and the 1 GiB reservations they lie in grew (2,123 MB against
+  1,579-1,850 MB), p50 38.1 ms against 37.2-39.1 ms. The write-combined part of a
+  released allocator is reused by the next ones, never given back.
+- An on-screen panel of numbers (`VICTORY_PANEL`): it helps finding where a frame goes but
+  costs some, so it is off and F3 shows it.
+- RTX 4070 SUPER, 2026-11-26, in-run A/B (`VICTORY_AB=2,<switch>`, phases paired after
+  80 s), each within noise:
+  - worker threads spinning before they sleep (`VICTORY_WIDE_SPIN_ON`): faster in 15 of
+    29 pairs;
+  - refreshes known to copy nothing checked on the submitting thread, not spread
+    (a trial switch, dropped): 2.4 ms slower a frame, slower in 10 of 13 pairs;
+  - fills' reads of the same host copy joined into one card copy when 256 bytes apart
+    (dropped): 1,200-1,700 of 5,400 joined a frame, -0.3 ms;
+  - texture barrier groups of several barriers read one by one at D3D12's 64-byte
+    stride instead of a wait (dropped; the console's stride is not confirmed): +0.1 ms.
+- The title's barrier groups held back until work that needs them (RTX 4070 SUPER,
+  2026-11-27, run elide-on, uncapped with `VICTORY_FRAME_INTERVAL_US=8333`; a trial
+  switch `VICTORY_BARRIER_ELIDE`, dropped before the A/B). A wait for earlier shader
+  writes the title asks for was kept in a list's state and recorded in front of the first
+  draw or dispatch that reads what a shader may have written, or that may write what was
+  read (stores to buffers and images told from the console code; every other use of the
+  list counted as a write; groups naming copies, indirect arguments, depth or present
+  waited at once). Of 624 waits a frame with work before them, 188 were recorded at
+  once, 403 held and then needed (86 of them by a use of the list that did not say what
+  it was) and only 33 left out (5%, by merging into a wait held already). Even with all
+  86 resolved the share is 19%, so the 5.3 ms of waits stays. No A/B was run. The
+  ported patch is `<data dir>/patches/barrier-elide-ported-main-9b2031d.patch`.
+- RTX 4070 SUPER, 2026-11-26, one factorial in-run A/B of four switches (run ab4, 71
+  phases of 2 s after 80 s; the submitting thread's own times, since most phases sit at
+  the title's 30 fps cap and their frame times cannot tell the switches apart):
+  - a submission finished on a thread of its own while the next is prepared
+    (`VICTORY_SUBMIT_PIPELINE`, branch dropped twice): 2.0 ms prepared beside one being
+    finished, but the preparing thread waited 3.5 ms for it;
+  - card steps' writers joined once per host copy and fill slots without reference
+    counts (`VICTORY_STEPS_HOLDERS`, `VICTORY_SLOT_OURS`, dropped): planning on the card
+    0.1-0.3 ms slower, not faster;
+  - kept: the write watch asks near ranges only (`VICTORY_ASK_TIGHT_KB=512`, on in
+    `Play-VIctory.cmd`): asking 2.9 to 2.4 ms a frame.
+- Cutting the copy-back (RTX 4070 SUPER, 2026-11-26, uncapped with
+  `VICTORY_FRAME_INTERVAL_US=8333`, 36 ms a frame). The frame line's "copying back"
+  (10.7 ms, 23 MB) is the time of the relay's landing thread, which runs beside the
+  submitting thread. The landing thread waits 16-18 ms a frame for the card with nothing to
+  land. The submitting thread waits 0.1 ms for flights, never settles, and works 34-37 ms
+  of the 36 ms frame, so it is the frame. Tests:
+  - in-run A/B, each landing made 0.9 ms longer (+10 ms a frame on the landing thread; a
+    trial switch, dropped): frame medians 41.8 against 41.0 ms, paired +0.5 ms over 10
+    pairs, noise ±2.5 ms;
+  - `VICTORY_LAZY_BACK=1`, one run: 18 MB stays on the card, fetches drop 38 to 30 MB and
+    writes 23 to 20 MB a frame, and no fault lands anything. Landing stays 10.6-10.8 ms and
+    the frame stays 36 ms. The screenshot shows dark square blocks on a character's hair
+    that the base run does not have; not traced, so the switch stays off.
+  The copy-back does nothing for the frame until the submitting thread works less than the
+  landing thread's ~20 ms. The landing adds 1.5 ms to the 42-48 ms that the title's fence
+  signals take.
+- RTX 4070 SUPER, 2026-11-26, in-run A/B (run ab-under-send), both dropped:
+  - the title's bytes put under flights' writes only in the 4 KiB parts the kernel
+    says were written: no gain, the pages are written whole;
+  - the sends to copies in the card's memory spread wider over the threads: 0.1-0.2 ms,
+    bound by the memory way, not the threads.
+- Sharing one host root signature per serialized layout (RTX 4070 SUPER, 2026-11-27, run
+  rsdedup, 60 s, `VICTORY_FRAME_INTERVAL_US=8333`; counted with a diagnostics counter, then
+  removed): 2,591 host root signatures were asked for, and only 287 layouts among them are
+  distinct (the cache would save 2,300 `CreateRootSignature` calls, at pipeline creation
+  only). A frame sets 4,800-5,300 root signatures for 4,420 draws, but only 4.8% of the
+  sets (232-258 a frame) follow a pipeline of the same layout; the draws go from one layout
+  to another, so a shared object would skip 1 set in 21. Under the 20% bar: no cache built.
+  A draw order that groups pipelines by layout is where a gain would have to come from.
+- Renderer port 5 alone (`VICTORY_PORT_CBV=1`, run cbv1): no fault, 27.9 fps, but 0
+  constant buffers read in place a frame; some 9,800 were "not in place", in host
+  copies in the card's memory. `VICTORY_PORT_CBV_CARD` (on with port 5) views those
+  in the card side; built and unit-tested, not yet measured in game.
+- Two things done beside each other on the submitting thread (RTX 4070 SUPER, 2026-11-27,
+  run cardab, 300 s, `VICTORY_FRAME_INTERVAL_US=8333`, in-run A/B of two switches, then
+  removed). The parts first: the breakdown line has 5.2 ms of copies in the card's memory
+  (taking the bytes out of the CPU sides 1.76: 24 MB in 729 runs and 306,000 pairs; the
+  list that sends 2.11; the compare's list 0.69) and 3.0 ms of steps on the card (list of
+  copies 0.62, slots 0.85); the title's bytes under flights' writes (3.0) are 246 pages
+  and 70,000 runs a frame, already compared with AVX2 and put in fused. Both pairs are
+  independent of each other, so two switches ran them side by side:
+  - the compare's list recorded on the submitting thread while a thread of the wide
+    pool takes the bytes out (`VICTORY_CARD_OVERLAP`): on-off -0.16 ms, median +0.10,
+    14 of 34 pairs better, noise sd 2.2 ms;
+  - the steps' copies recorded by one of the threads that make the slots
+    (`VICTORY_STEPS_BESIDE`): -0.41 ms, median 0.00, 15 of 34 better.
+  Frame 31.2 ms, no 0x887A0006. The thread's own parts did not shrink either (card copies
+  5.5, steps 3.1 in a mixed on/off line): the taking costs more with another thread
+  beside it (pairs 0.36 to 0.49, runs copied 1.25 to 1.35) and the wake of a pool thread
+  takes what the overlap saves. Under the 1 ms bar. What is left in those parts is bytes
+  through write-combined memory (24 MB at ~19 GB/s) and 10 `ExecuteCommandLists` a frame
+  (0.4 ms closing and sending); a gain would have to send fewer, bigger submissions of
+  these, or send less (24 MB of the title's ring a frame).
+
+## In-run A/Bs, uncapped (RTX 4070 SUPER, 2026-11-27)
+
+`VICTORY_FRAME_INTERVAL_US=8333`, 2 s phases, paired by `scripts/capture/abfx.py`
+(median of the on-off differences; p90 the same of the phases' nine tenths).
+
+| Switch | Median | p90 | Pairs better | Run | Now |
+|---|---|---|---|---|---|
+| `VICTORY_PORT_GUARD` | -1.15 ms | -1.05 | 23 of 32 | ab3 | on |
+| `VICTORY_WIDE_MORE` | -0.85 ms | -1.85 | 24 of 32 | ab3 | on |
+| `VICTORY_HEAPS_ON_CARD` | -1.10 ms | -0.90 | 34 of 45 | nv6 | on |
+| `VICTORY_JOIN_BARRIERS` | -0.10 ms | -0.70 | 29 of 49 | nv6 | on |
+| `VICTORY_REFRESH_SKIP_INPLACE` | +0.10 ms | +0.20 | 12 of 31 | ab3 | left out |
+| `VICTORY_GUARD_LOOK_SHARED` | +0.10 ms | 0.00 | 23 of 49 | nv6 | off |
+| `VICTORY_UP_QUEUE` | 0.00 ms | -0.50 | 24 of 48 | nv6 | off |
+| `VICTORY_JOIN_MORE` | -0.10 ms | +0.80 | 25 of 45 | nv6 | off |
+| `VICTORY_PORT_CBV_CARD` (with `VICTORY_PORT_CBV=1`) | +0.55 ms | -0.30 | 10 of 36 | nv6 | off |
+| `VICTORY_BATCH_PAST_WAITS` (with `VICTORY_INDIRECT_BATCH=2`) | -0.15 ms | -0.10 | 18 of 30 | clampab2 | off |
+
+With the first two on, the world's frame stood at 31.5 ms median (nv6), from 34.5 (ab3).
+`VICTORY_INDIRECT_BATCH_RUNS` changes nothing for this title: none of its executions has
+a count buffer or several records, so it was not merged. The refreshes' wall is the
+guards' exclusive lock (9-14 ms a frame over all threads), not the copies (7 ms).
+
+## Calls to the queues, counted and joined (RTX 4070 SUPER, 2026-11-27)
+
+The frame line "queue calls per frame" (`host/sends.rs`) counts them per frame, by which
+of the switches below are on. World, uncapped, 30 fps: the title makes 2.0
+`ExecuteCommandLists` a frame and the host 2.0 submissions of them (with
+`VICTORY_JOIN_PARTS=8`). On the host (direct) queue that is 3.9 `ExecuteCommandLists` of the
+submissions (a call for each part joined) plus 1.0 of the list that sends changed copies
+to the card, 2.0 `Signal` of fences plus 2.0 of the card's clock, and 1.0 `Wait` (the heaps'
+records). Copy queues: 0 to 1.5 of the texture workers, none of the relay's (it waits on
+the host queue's fence) or the upload queue. Compute queue: 13 to 18 `ExecuteCommandLists`
+and as many `Signal` of the thread that keeps the card awake. The submitting thread makes
+about 5 calls and 4 signals a frame, under NVIDIA's ~10, so there was little to join.
+Three switches, one in-run A/B (`ecl-1127-0526`, 300 s, 2 s phases, phases 40 to 208, 84
+pairs each, noise sd 4-6 ms):
+- `VICTORY_JOIN_SENDS`: a submission is one call, the list that sends first, the parts in
+  order, the compare last (the numbering of the sends is held until the call).
+  Direct-queue calls 4.9 to 2.0 a frame. on-off -0.20 ms median, p90 +1.00, 50 of 84 better;
+  from phase 80 -0.15 / +1.00, 38 of 64. The list that sends no longer reaches the card
+  while the rest of the submission is prepared, which is the likely cost in the tail. Off.
+- `VICTORY_SKIP_CLOCK`: no `Signal` for the card's clock after each send (2 a frame) and no
+  wake of its thread; the frame line's idle times stay 0. +0.05 ms median, p90 +0.35. Off.
+- `VICTORY_AWAKE_LONG`: the awake thread's lists carry 4 dispatches (compute calls 13.7 to
+  3.4 a frame). +0.20 ms median, p90 +2.60, 33 of 84 better: the card is kept awake worse
+  with the longer lists. Off.
+Frame 31.4 ms, no 0x887A0006, `screen.png` whole. None reaches the 1 ms bar (nor does
+joining the calls help the tail), so the calls are not a wall; what the submitting thread
+spends is in the preparing, not in the number of calls. Not merged (patch kept outside the
+repo, join-sends-a62e01a).
+
+## Helpers at the submitting thread's priority, and mimalloc (RTX 4070 SUPER, 2026-11-27)
+
+Two cheap CPU ideas from a related fork (its pull requests #22 and #11).
+
+**Priority** (`VICTORY_HELPER_PRIORITY`, `cores::Priority`). The thread that prepares
+submissions (`victory-submit`) runs above normal; the threads it waits for ran at
+normal: the refreshes' pool (`shadow::wide`), the pools of `land` (landing, heap records
+and views), `victory-heap-sync` and `victory-aside`. Raised, each runs at the priority
+the submitting thread last reported (`cores::note_submitter`, in `Host::submit`), never
+above it and never below what it had, and re-checks before each piece of work, so
+`VICTORY_AB` flips it inside a run. The list translators and the title's own threads
+are left as they are. Run `prio-ab` (diagnostics build, 120 s, 2 s phases,
+`VICTORY_FRAME_INTERVAL_US=8333`, other sessions' builds ran during it, which loads both
+sides alike):
+- `abfx.py --from 50` (phases 50-111): on-off -1.01 ms (median -0.90, sd 2.91, 31 pairs,
+  23 better; p90 median -0.60). From phase 98 (the first the script picks, after a slow
+  phase): -0.16 ms (median -0.70, 7 pairs, 4 better, p90 +0.30), too few pairs to say.
+- Frame p50 34.0 ms over the window (RAM 16.9 GB, 22.4 GB committed, VRAM 9.6 GB), no
+  0x887A0006, `screen.png` whole. That is not comparable with the 30.9 ms of the release
+  baseline (diagnostics build, another window).
+Median and p90 are both better, 23 of 31 pairs, so it is on in `Play-VIctory.cmd`;
+the gain is under the 1 ms bar, one run, 16 logical processors where the fork had 12.
+Not measured: a release run with it on (the release build reads the switch once).
+
+**mimalloc** (cargo feature `mimalloc` of `victory`, `mimalloc` =0.1.52 with
+libmimalloc-sys 0.1.49, MIT, both from May 2026). It sets the global allocator of Rust's own
+allocations; the title's memory and our buffer pool are `VirtualAlloc`'d and are not
+touched (only `copystat`'s counting allocator uses `std::alloc` directly). A diagnostics
+build keeps that counting allocator, so the feature takes effect in a release build only.
+Not measured, and so off by default: the one capture (`alloc-on`, release, 90 s) began
+its window in the loading screens (the run's steady-state check was fooled by the
+first samples; world not yet reached, p50 8.5 ms, 16.0 GB in use) and its numbers say
+nothing; the second capture of the pair was not run, by the limit on captures. The fork
+reports 24.5 to 26.9 fps and 3 ms less preparing on an RTX 4090 (its own build and
+scene). To measure it: `cargo build --release -p victory --features mimalloc`
+against one without, two `MEASURE=90 RELEASE=1` captures back to back, p50/p95/p99 and RAM.
+
+## The heap-view pass, looked at ahead (RTX 4070 SUPER, 2026-11-27)
+
+The pass over the heap's buffer views (`draw.rs` `heap_buffer_pass`) is one a frame, on the
+aside thread, with three helpers. It looks at the slots written since the last pass plus a
+sixteenth of all buffer slots (~9,200 of ~147,000), ~19,700 slots a frame, 4,800 of them left to
+a draw's table. Diagnostics build, uncapped, 2 s phases:
+- It is parallel already: 41 ms of thread time over 11 ms of wall (3.8 threads). The wait at
+  the lists' close was 2.5-3.5 ms a frame here (the 10 ms of the older line is not there now).
+- What costs is not the count of slots. ~24 looks a frame take 100 us or more each in
+  `HostHeap::mirror` (making a slot): 20-26 ms of thread time between them (~1 ms each), against
+  ~2 ms of `buffer_copy` for the whole frame. Most of the pass is those, a few slots a chunk.
+  What they wait for is told in the entry below (the slot's lock, not a host copy).
+- `VICTORY_HEAP_DRAIN=1` (off by default; changes inside a run with `VICTORY_AB`): after each
+  round of the heap-records thread, the slots written are looked at on the aside thread, ahead of
+  the pass (`draw.rs` `drain_buffer_changes`). It took 8-10,000 slots a frame out of the pass
+  (the pass's changed slots 10,400 -> 1,050; its looking on the wall 10.8 -> 7.2 ms) and left the
+  frame as it was: heappass (300 s, 31 pairs) median -0.20 ms, p90 -0.30, 18 better; heappass2
+  (300 s, 75 pairs from phase 45) median 0.00, p90 +0.40, 36 better. The slow makes only move
+  to the drain and the pass's wait at the close did not fall (2.5 ms both ways). No 0x887A0006,
+  the screenshot is whole. Left off; the lead is what the slow makes wait for.
+
+## What the slow makes of the heap-view pass wait for (RTX 4070 SUPER, 2026-11-27)
+
+Diagnostics build (`slowmake.rs`: each make of the pass timed by part, a make of 100 us or
+more split among the parts, per frame on the frame line). Capture mirror0, uncapped:
+~14,300-15,200 makes a frame, 33-37 of them 100 us or more, 26-31 ms of thread time in those.
+- Not a host copy: `copy_buffer`, `card_for`, a pool block made, the lock of all copies and the
+  copies of a view's own bytes together are under 0.3 ms of those 26-31 ms. (The first suspect
+  was wrong.) `make_twinned` is 1.2-2.1 ms.
+- The slot's own lock (`Made::lock`, 512 locks) is 15-19 ms of them, and `note_buffer` 5-6 ms,
+  all of it the heap's two locks (the spans of placed textures 2.4, the queue of textures 5.3),
+  taken for every slot written or made, with the slot's lock held.
+- Who held the slot's lock when the pass waited for it (diagnostics, 20 us or more): the pass's
+  own other threads 13-15 ms a frame, the heap-records threads' makes 5-6. The pass takes every
+  sixteenth slot a round, in pieces of 256: by `index % 512` they lie on 32 locks, and pieces
+  512 slots apart are on the same lock at the same step, so its threads went together and made
+  each other wait.
+- `VICTORY_MADE_SPREAD=1`: the lock of a slot is a hash of its index. `VICTORY_NOTE_FAST=1`: a
+  slot that is no texture's and is in neither the queue nor the spans leaves their locks alone
+  (a bit per slot, read without the lock, changed with the structure). Both off in code,
+  change inside a run with `VICTORY_AB`. Per frame in the steady phases of mirrorab2, none /
+  note / spread / both: makes of 100 us or more 39.4 / 28.7 / 37.4 / 26.5, their thread time
+  29.2 / 22.5 / 27.9 / 21.4 ms, the slot's lock in them 17.2 / 14.9 / 14.4 / 12.3 ms.
+- Frame (mirrorab2, 420 s, 2 s phases, 24 pairs; a build ran beside part of it, so noisy):
+
+| Switch | Median | p90 | Pairs better | Run | Now |
+|---|---|---|---|---|---|
+| `VICTORY_NOTE_FAST` | -0.10 ms | -1.50 | 14 of 24 | mirrorab2 | on |
+| `VICTORY_MADE_SPREAD` | -0.30 ms | -1.65 | 15 of 24 | mirrorab2 | on |
+
+  `VICTORY_NOTE_FAST` alone (mirrorab, 11 pairs): median -0.10, p90 -0.20, 6 better. A small
+  gain, near the noise of 24 pairs; neither is worse in median or p90, and the diagnostics show
+  the waiting it was made for shrink. No 0x887A0006, the screenshot is whole. What is left:
+  the holders still wait for the queue's lock (2.8 ms of the slow makes) and the heap-records
+  threads' makes hold slot locks 5-9 ms a frame; the next step is not to hold a slot's lock
+  while those are taken.
+
+## The slot's lock let go of before the queue's locks are taken (RTX 4070 SUPER, 2026-11-27)
+
+`VICTORY_NOTE_AFTER=1` (off; changes inside a run with `VICTORY_AB`): a write or a make of a
+slot (`HostHeap::mirror`) keeps its stride and the buffer sets under the slot's lock, and leaves
+the note for the texture queue and the placed spans until the lock is let go of
+(`note_slot` / `note_queues`). The notes of one slot are applied in the order of its makes: a
+ticket per slot taken under the lock, applied in ticket order (`Notes`), so a slot is never in the
+queue as an older write made it. Test: `a_later_make_is_not_queued_by_an_earlier_one_applied_after_it`
+(red without the wait for the turn).
+- Diagnostics (slowmake lines, `VICTORY_NOTE_FAST` and `VICTORY_MADE_SPREAD` on, in-run phases
+  of 2 s, slotlock, 300 s): the slow makes of the pass, off / on, per frame: 20-21 ms of
+  thread time / 16-17 ms; the slot's lock in them 12-12.5 ms / 5-7 ms; `note_buffer` 2.3-3.0 ms /
+  4.2-5.5 ms. The waiting moved from the slot's lock to the queue's locks, and shrank by a fifth.
+- Frame (slotlock, `VICTORY_FRAME_INTERVAL_US=8333`, 30 pairs, phases 148-208): on minus off
+  +0.38 ms mean, median +0.15, sd 1.09, p90 median +0.45, 12 of 30 better. Not a gain: the
+  slot's lock was not what the frame's wall waited for. No 0x887A0006, the screenshot is whole.
+  Left off, not merged (patch kept outside the repo, note-after-fddb3c1). The heap pass's wait
+  is the queue's and the spans' locks themselves, taken by every
+  write and make; the next step would be to shard or batch those, not to move them.
+
+## The texture queue in shards (RTX 4070 SUPER, 2026-11-27)
+
+`VICTORY_QUEUE_SHARDS=1` (off; changes inside a run with `VICTORY_AB`): the queue of textures
+picked by index (`TextureQueues`, `descriptor/host.rs`) is 64 queues, each with its own lock, a
+slot in the one its hash picks; write numbers come from one counter, so the order the pass
+serves slots in is the single queue's. The pass takes its due slots and counts shard by shard
+and orders them after the locks are let go of (it held the one lock while it counted and sorted
+tens of thousands of slots). Off, every call takes one lock of the whole first, as before; the
+slots are in the same shards either way, so the switch can change at any moment and no slot is
+lost or doubled. The placed spans are left alone: with `VICTORY_NOTE_FAST` their lock was taken
+0.00 ms a frame in the slow makes (only a placed view takes it); the texture queue's was 2.5.
+Tests: `the_sharded_queue_serves_what_one_queue_serves` (same order and counts as one queue, the
+two ways mixed), `the_sharded_queue_keeps_the_newest_write_of_a_slot` (8 threads on the same
+slots: every slot there once, as its newest write left it; red with a counter per shard).
+- Slow makes of the pass per frame (shard, 300 s, 2 s phases from 59, 127 / 130 lines, off / on):
+  makes of 100 us or more 21.0 / 16.6, their thread time 17.6 / 11.6 ms, the slot's lock in them
+  11.0 / 7.0, `note_buffer` 2.7 / 1.0, the queue's lock in it 2.5 / 0.8.
+- Frame (`VICTORY_FRAME_INTERVAL_US=8333`, 71 pairs from phase 47; a build of another session ran
+  during the measure): on minus off mean +0.02 ms, median 0.00, sd 3.17, p90 median -0.30,
+  35 of 71 better (from phase 59: 65 pairs, median 0.00, p90 -0.40, 32 better). No 0x887A0006,
+  the screenshot is whole.
+- The waiting the shards were made for is gone (a third of the slow makes' thread time), and the
+  frame did not move: the pass's wait at the lists' close and the submitting thread are not
+  held up by these locks. Left off, not merged (patch kept outside the repo, queue-shards-a6ef2ab).
+
+## What a freeze waits on (2026-11-27)
+
+`VICTORY_FREEZE_MS` (250 ms by default) names each thread's phase while no frame is
+presented. In a 60 s capture with builds beside it (14 freezes), the freezes of seconds
+came in loading: landing and heap-view jobs making new card memory, `MakeResident` slow
+while the PC's free RAM fell to 0.4-5 GiB (commit 53.5 of 61.2 GiB, hard faults); the
+submitting thread waits on the heap views and the present waits behind it. Freezes of
+250-800 ms were the present waiting for the one before it, with `MakeResident` beside it.
+Not the write watch, not `VirtualProtect`. A release run alone (rel-0227, 60 s at the
+title's cap) had no frame over 84 ms.
+
+## The buffer pool in release (2026-11-27)
+
+Two release runs, 60 s at the title's cap, a build beside each: `VICTORY_BUFFER_POOL`
+0 / 1. Freezes (`VICTORY_FREEZE_MS`) 10 / 7, their total 11.3 / 6.4 s, the worst 5.4 /
+3.0 s; the world's p95 52.3 / 50.7 ms, p99 61.0 / 57.3, max 96.3 / 68.9. Its cost: RAM in
+use 15.8 / 17.3 GB, committed 20.5 / 22.0 GB, PC memory the card maps 3.9 / 5.8 GB. On
+by default in `Play-VIctory.cmd`; one run each, so the RAM figure is the one to confirm.
+
+## Memory by owner, for a PC of 16 GB and a card of 8 GB (RTX 4070 SUPER, 2026-11-27)
+
+The dev PC has 32 GB and 12 GB on the card, and other builds and games ran beside every run
+below, so RAM in use moves with what else is running (one release run read 9.8 GB in use,
+the next ones 15-17 GB: Windows trimmed the first). Commit (private bytes) and the memory
+line hold still. `VICTORY_MEMORY_MAP=1`, two diagnostics runs with the launcher's defaults
+(memmap, memmap2): 22-24 GB committed, 15-17.5 GB of it in memory.
+
+| Owner | Committed | In memory |
+|---|---|---|
+| The title's heaps (console addresses) | 3.1 GB | 1.4-1.9 GB |
+| Views of the title's pages, and its page pool (mapped) | 5.3 + 4.0 GB | 3.0-3.6 GB |
+| Copies of title memory, the PC's side, blocks of 64 MiB (`VICTORY_BUFFER_POOL`): 67-69 blocks | 4.3-4.5 GB | all of it |
+| Command allocators in the driver: 3 reservations of 1 GiB | 1.9-2.1 GB | nearly all |
+| Write-combined blocks of 64 MiB (116-122; our upload buffers lie in some, 3.3 GB; the rest are the driver's) | 10.4-11.0 GB | 1.1 GB |
+| Process heap segments | 1.0 GB | 0.9-1.0 GB |
+| The driver's shader cache and our pipeline library (mapped files) | 4.9 GB | 2.3-2.6 GB |
+| Programs and libraries | 0.7 GB | 0.2 GB |
+
+The title's own memory, the driver's files and the title's page pool are 8-9 GB of the
+in-memory total and are not ours to shrink. Ours: the copies of title memory (4.3 GB of
+blocks for 2.5 GB held: windows 2.0 GB, title buffers 0.5 GB; 1.76 GB free in holes, 237 MB
+of that in ranges under 1 MiB, no block empty, so none ever went back), the allocators (the
+1 GiB reservations followed the lists alive at once, 680 at most: 268 in flight, 212 held by
+the title's lists, the idle ones capped at 128; giving allocators back is in *Measured and not
+worth it*), and our upload buffers (list scratch 1.2 GB committed, texture staging 0.7, what a
+submission sends up 0.6, of which 1.1 GB in all is in memory). Allocators weigh most in commit,
+not in memory: the write-combined blocks are 10-11 GB committed and 1.1 GB touched.
+
+The card at the same time (budget 10.9 GB): 9.2-9.7 GB in use, 6.7-7.0 GB of it blocks of
+textures that hold 5.0-5.2 GB (1.5-2.0 GB of holes), 0.7 GB blocks of card buffers, about 2 GB
+render targets, DLSS and the rest; and 5.6-6.0 GB of the PC's memory mapped by the card.
+
+Two switches, not merged (patch kept outside the repo, copy-pool-apart-cap-254ff69):
+- `VICTORY_COPY_POOL_APART=1`: title buffers' copies (3,700, made all through loading and
+  never let go) are cut from blocks of their own, windows' and views' copies, which come and
+  go, from the others. In one pool a title buffer lies in nearly every block, so none empties.
+  Apart (run memon8, diagnostics): 11 blocks hold the 629 MB of title buffers with 74 MB free;
+  but the windows' blocks stay as full of holes as before (48 blocks 3,072 MB, 1,800 MB held,
+  1,271 MB free, none empty): the holes are windows that went, not the buffers.
+- `VICTORY_COPY_POOL_MB=N`: the windows' and views' pool makes no block past N MB; a copy is
+  cut from the holes there are, else it is a buffer of its own that takes its own bytes.
+  At 3,072 the pool stopped at 48 blocks (4,288 MB of both pools before, 3,776 MB with both
+  switches, the cap not reached by the buffers).
+
+Measured (all with `VICTORY_FRAME_INTERVAL_US=8333`; diagnostics runs 40 s measured, release
+runs 180 s):
+
+| Run | Switches | p50 / p95 / p99 ms | Committed | In use (private) | Card |
+|---|---|---|---|---|---|
+| memmap, memmap2 (diag) | none | 34.0 / 48.0 / 61.5; 32.4 / 50.5 / 55.6 | 22.5; 21.7 GB | 15.0 (9.9); 17.1 (10.8) | 9.5 (+5.9); 9.2 (+5.6) GB |
+| memon8 (diag) | apart, 3,072, card budget 7,000 | 31.9 / 38.3 / 48.8 | 19.5 GB | 16.5 (10.5) | 7.4 (+5.3) GB |
+| membase (release) | none | 32.1 / 47.6 / 55.9, max 265 | 22.6 GB | 9.8 (6.6) | 9.8 (+5.9) GB |
+| memon (release) | apart, 2,048 | 37.6 / 71.6 / 133.2, max 519 | 22.0 GB | 15.2 (9.6) | 9.3 (+5.6) GB |
+| memon2 (release) | apart, 3,072 | 33.5 / 52.6 / 66.9, max 1,061 | 22.2 GB | 16.7 (10.7) | 9.8 (+5.3) GB |
+
+Read: the pools shrink as the switches say (above), and commit fell 0.4-0.6 GB in the release
+runs with them (22.6 to 22.0-22.2 GB), less than the pools' numbers allow; the allocators and
+the driver's blocks do not move. The frame columns are no verdict: the PC paged during the
+cap runs (memon: 63,600 pages in a second on average against 3,200 for membase, free memory
+down to 1.1 GB; memon2: down to 0.1 GB) because other games and builds ran beside them, and
+the run with the cap at 2,048 is the worst of them (p95 71.6 against 47.6 ms), at 3,072 p95 is
+52.6 against 47.6 and 50.5 (diagnostics, no switch), inside what the base shows between its
+own runs. A second base to pair with memon2 was not run (the capture queue was nine runs
+long); no frame cost of the cap is shown, none ruled out. So: both left off, not in
+`Play-VIctory.cmd`. A fair frame test is an in-run A/B (`VICTORY_AB=2,VICTORY_COPY_POOL_APART`
+moves where the next copies go while the title runs) on a PC with nothing else running; the
+cap is read once and has none.
+
+The 8 GB card (`VICTORY_CARD_BUDGET_MB=7000`, memon8, diagnostics): 7.6 GB in use of a 7.0 GB
+budget (the textures' blocks went from 6.7-7.0 to 4.9 GB, 3.5 GB held; 6,814 passes made no
+textures for lack of room against 4,038), p50 / p95 31.9 / 38.3 ms. The sweep follows the
+budget but ends 0.6 GB over it; on a real 8 GB card (some 7.3 GB of budget) that is paging.
+That overshoot, and the 1.4 GB of holes in the blocks of textures, are the next thing for the
+8 GB card.
+
+What would take the game to 16 GB is not in these pools: 15-17.5 GB in memory carries 8-9 GB
+of the title's and the driver's, and 2.5 GB of copies that exist because the card reads the
+PC's memory over the bus. Windows in place (`VICTORY_PORT_POOL`) added commit when it ran. The
+allocators weigh most in commit (the write-combined blocks), not in memory.
+
+## Fewer argument-clamp passes (2026-11-27)
+
+What ends the argument clamps' passes (diag build, gameplay, `VICTORY_INDIRECT_BATCH=2`,
+frame line "clamp passes ended"): 130 passes a frame, of them 83 a title barrier that waits
+after dispatches (all enhanced barrier groups; none that waits for nothing), 15 an
+execution that follows dispatches with no barrier between, 26 a record the pass cannot take
+(not one of its four copies, or its table is full; half of those after dispatches), 6 a
+draw that stores; copies 1, list ends none. A barrier on textures only is 12 of the 83
+and does not make buffers visible. A switch tried on a branch (`VICTORY_BATCH_PAST_WAITS`, not merged) left a pass open past
+barriers that cannot show it the arguments (textures only; buffers that do not overlap the
+four copies the pass reads; no wait): 130 to 94.5 passes a frame (barriers 83 to 24; the
+refusals rise to 30, as passes now live longer). In-run A/B (clampab2, 30 pairs): -0.15 ms
+median, 18 pairs better, sd 0.70: inside the noise, not the 0.7 ms the passes' ~20 us each
+would give. No 0x887A0006, the screenshot shows no artifact. Not merged. What is left to
+attack is the refusals (a pass that takes more than four copies or 256 jobs) and the
+24 barriers on the arguments' own buffers.
+
+## The submitting thread (RTX 4070 SUPER, 2026-11-26)
+
+At the title's 30 fps cap the frame is the one thread that prepares and sends the
+title's submissions: it works 31-39 ms a frame, and past 33 ms the title waits at the
+present (up to 12 ms). That is the p95. Its parts (frame line "preparing per frame"):
+write watch 3, title bytes under flights' writes 3, lists' steps 13-24 (refreshes 8-17 on
+the threads beside, half of it copying bytes that changed, a quarter finding that nothing
+did, a quarter locks and the kernel), copies in the card's memory 4-5, planning steps on
+the card 3, sending 1.
+
+What helped:
+- Idle host lists kept under memory pressure (`list::idle_list_budget`): at 32 the pool
+  let some 750 lists a second go and made them anew with their budget and batch buffers,
+  each waited for until mapped (2,000 buffers a second); the driver kept what they held
+  anyway. p95 53-57 to 46.8 ms, p99 62-65 to 53.8 ms; lists alive at most 1,124 to 682.
+- Thin LTO and one codegen unit for release builds: p95 2-3 ms lower (two runs each).
+- `VICTORY_PORT_POOL=1` ran in game for the first time: no device removal, 628 windows in
+  place in 256 regions; not placed: 3,755 views of more than one place, 3,338 views that
+  hold a part, 1,434 over the 256 regions. p95 49.1 ms, within noise.
+- Then with the page pool arranged in section order, holes committed in our views and
+  2,048 regions (a branch, dropped): 3,676 windows in place (366 MB), but the refreshes a
+  frame stayed (12,261 against 12,278), p95 40.2 against 40.0 ms for the base the same
+  hour, 260 MB more commit, and one run stalled 2.5 s under host memory pressure. Windows
+  in place do not take work off the submitting thread.
+
+- Refreshes told from each copy's last answer (`VICTORY_REFRESH_MEMO=1`, off by default;
+  run memo-ab2, 20 paired 2 s phases past 80 s, `VICTORY_FRAME_INTERVAL_US=8333`): of
+  ~17,000 spans a frame the memo told 92 % known to copy nothing, and the threads'
+  questions fell from 9.0-9.5 ms to 0.5 ms (all threads); but asked on the submitting
+  thread they cost it 1.9 ms, its wait for the threads fell only from 8.2-9.0 to 6.4-7.2 ms,
+  and the frame stayed (39.9 off, 40.4 on, median of pair differences 0.0). What the
+  threads' work waits for is the refreshes that copy (15 ms summed, ~990 a frame, 45-50 MB),
+  the longest single one 4.6-7.5 ms, and the guards (3-5 ms waiting for their lock, 3.5 ms
+  changing protections). The branch then asks large flushes' memos on the threads and
+  can give long spans first (`VICTORY_REFRESH_BIG_FIRST=1`); not measured yet.
+
+## What the submitting thread waits for in a flush (2026-11-27)
+
+Timeline of 3 frames (diag build, `TIMELINE=1`, run tl0), 232 flushes that spread over the
+threads, 8 pool threads each: of their 797 ms of capacity, 45 % in a job (waits inside
+included), 23 % in flushes they never joined, 15 % joined late, 16 % idle at the end. The
+submitting thread is idle 38 % of the flush (waiting for the last job), copies itself 26 %.
+The median flush is 94 us, the slowest ten (of 273) are 29 % of the wall, up to 5.4 ms.
+What those few do: one job alone (a refresh in a lock, or in the kernel, with every other
+thread done): lock waits inside refreshes are ~20 % of the refreshes' time (`Asking::hold`
+7 ms, a copy's lock 7 ms, the nested split's join 6 ms, guards 2.5 ms, of 145 ms over the 3
+frames); the title thread's `VirtualProtect` of a 64 KiB block took up to 6 ms (102 calls,
+38 ms) beside them; and the PC was paging (5-25 thousand pages in a second, 3 GB free) during
+the run. First thread to join the work: 10 us median; the later ones 150-770 us.
+
+`VICTORY_REFRESH_WARM=1` (off by default; `VICTORY_REFRESH_WARM_US`, 400): the pool's threads
+are woken and spin until the submission's planning gives them the flush. Timeline with it
+(tl1): joined late 119 -> 86 ms, never joined 182 -> 149, flush wall 99.7 -> 94.7 ms. In-run
+A/B (`VICTORY_FRAME_INTERVAL_US=8333`, 2 s phases):
+
+| Switch | Median | p90 | Pairs better | Run |
+|---|---|---|---|---|
+| `VICTORY_REFRESH_WARM` | -0.10 ms (mean -0.14) | -0.40 | 29 of 57 | refab |
+| `VICTORY_REFRESH_WARM` (beside the next) | -0.25 ms (mean -0.20) | +0.55 | 13 of 24 | refab2 |
+| `VICTORY_REFRESH_BIG_FIRST` | 0.00 ms (mean -0.08) | +0.60 | 10 of 22 | refab2 |
+
+Within noise; no 0x887A0006, the screenshot shows no artifact. Not merged (patch kept outside
+the repo, refresh-warm-0b6982c). Waking the threads
+is ~5 % of the flush; the rest is the few long jobs. Not tried: a flush that does not wait
+(its copies are read by the next title write, copy, run or shader write, which come at once in
+most lists), and cutting the locks' waits (`Asking::hold`: spans of different copies that
+share a 64 KiB page ask one after the other).
+
+What the log of run fg1 (RT on, open world) says of the front (2026-11-27, read, not run): the
+title's bytes under flights' writes (4.3 ms) is the merge, not a scan: finding copies in the
+lists' refreshes is 0.34 ms of it, so indexing the scan cannot give the 4 ms (`VICTORY_UNDER_SPREAD`
+is the unmeasured switch for the merge). Of the front's 9.6 ms, 7.7 is the wait in the threads'
+work and ~1.6 the serial planning; telling the 92% known costs 8.6 ms on the threads together but
+the memo (ab3/ab4, on) left the thread's wait at 8.4-9.8 ms, so the wall is the copying spans.
+`VICTORY_REFRESH_HOT_FIRST=1` (off) starts the spans whose copy took 64 KiB or more at its last
+refresh first (`Shadow::heat`); not measured in game.
+
+## Fewer protection changes in the write watch (RTX 4070 SUPER, 2026-11-27)
+
+The lock waits in a flush trace back to `VirtualProtect` (the address space's lock, alone): a
+frame has ~256 write faults, each opening one 64 KiB block with a call of its own, and the
+refreshes make the same ~257 blocks read-only again (5-7 ms a frame of all threads, with 90
+askings a frame that spend 2.5-2.8 ms in it while they hold their range, which is what the
+spans of other copies on the same page wait for in `Asking::hold`: 3 waits, 0.9 ms a frame of
+all threads). Two switches, both off:
+- `VICTORY_OPEN_AHEAD=1` (`VICTORY_OPEN_AHEAD_BLOCKS`, 8): a fault in the block after one a
+  fault opened in the last 20 ms opens the next guarded blocks too, with one call. They count
+  as written at the next asking (as a block that rests), so nothing is missed; the cost is
+  a copy of blocks the title did not write. Only blocks of one view of their page. With it
+  on, 65-88 blocks a frame were opened ahead, yet the frame line's faults did not fall (246 a
+  frame in the seconds with it, 205 in those without; the scenes differ): the run stops at the
+  first block shown at two addresses (904,510 guarded blocks had other views since the start)
+  or not guarded.
+- `VICTORY_COVER_RUNS=1`: the other views of a run of guarded blocks are made read-only with
+  one call for the blocks that follow one another, not one for each.
+
+In-run A/B (`VICTORY_FRAME_INTERVAL_US=8333`, 2 s phases, 300 s, run locks; another build ran
+on the PC during it):
+
+| Switch | Median | Mean | p90 | Pairs better |
+|---|---|---|---|---|
+| `VICTORY_OPEN_AHEAD` | 0.00 ms | +0.08 | -1.40 | 12 of 26 |
+| `VICTORY_COVER_RUNS` | +0.20 ms | +0.31 | +0.20 | 11 of 25 |
+
+Within noise (sd 1.4-1.6 ms), the second one on the wrong side. No 0x887A0006 (the screenshot
+not looked at). Left off and not merged (patch kept outside the repo, open-ahead-cover-runs-9adf9f8). The tests only prove the blocks written are told as written (a regression
+test goes red for the semantics, not for the number of calls). What is left: the faults on
+blocks shown at two addresses (`open_given` leaves the other view read-only and not clean, so
+neighbours with views need their views' claims, tried), and the hold of `Asking` itself, which
+waits for `guard` and its protections, not for a wake-up (spinning before the condition was
+not tried: the waits average 0.3 ms).
+
+## The end of a submission on a thread of its own, again (RTX 4070 SUPER, 2026-11-27)
+
+The two-stage pipeline that was dropped twice (`VICTORY_SUBMIT_PIPELINE`: the line's thread
+prepares a submission, a thread of its own does the copies in the card's memory, the wait for
+the heaps' records and the sending, while the next is prepared) was put back on today's main
+and measured again, now with the frame line's waits by reason. Switch on, in-run A/B
+(`VICTORY_AB=2,VICTORY_SUBMIT_PIPELINE`, `VICTORY_FRAME_INTERVAL_US=8333`, 2 s phases):
+- pipe1, one submission finished at a time (the old design): from phase 80, on-off +0.44 ms
+  mean, median +0.50, p90 -0.60, 14 of 64 pairs better (from phase 179: +1.06 / +0.35, 14
+  pairs). Frame p50 31.4 ms.
+- pipe2, up to two handed over and not done (`VICTORY_SUBMIT_PIPELINE_DEPTH`), a submission
+  waiting only for the newest of them that holds what it needs: from phase 80, mean -0.83 ms
+  (sd 5.1, a build ran beside it), median +0.35, p90 -0.60, 26 of 80 pairs better; phase
+  medians 31.2 off, 31.4 on. Frame p50 31.5 ms.
+No 0x887A0006 in either, the screenshots are whole. No gain in the median.
+
+Why, from pipe1's frame lines (a frame has 18 submissions here, not 2: the host's 28 lists
+are 18 sends, 10 of them joined into others): the finishing thread works 8.4-9.1 ms a frame, and
+only 3.1-3.8 ms of that runs beside the next submission's beginning. The line's thread waits
+3.9-4.9 ms for it a frame: a shader write of the same range 4.0 times a frame (0.9-1.5 ms), a
+read of what it writes 1.0 (0.6-0.9), a refresh under its writes 0.6 (0.2), the line with nothing
+free to run 15 (1.5-1.9, mostly the title not having given more), a present (0.25), and at each
+handover the wait for the thread to take the lock (1.3-2.0 ms). Beginning's own parts do not
+shrink (steps 12.9 on and off, write watch 3.0, title bytes 3.5, planning 3.0) and the line
+thread works 30.3 ms on, 30.1 off: what it hands over comes back as waits. Depth 2 removes the
+handover wait and not the others (the line's waits 3.0 ms a frame, overlap 0.7), and the median
+stays. What blocks is real: a submission's declared shader writes are ranges of the copies'
+shared `pending` lists and the flights' declarations, and the heap's refreshes span them, so
+the next submission cannot declare, refresh or read where the one being finished writes until
+that is in the line; the world declares the same big ranges in nearly every submission.
+Not merged (patch kept outside the repo, submit-pipeline-depth-451e197; its ordering tests, 9
+in `host/pipe.rs`, pass). What would have to change for a gain is the per-copy state a
+submission declares into, to be per submission, so that two can be prepared whole beside each
+other; the present's own submission also drains the pipe, so the last of each frame's
+submissions never overlaps.
+
+## The end of a submission on a thread of its own, declared writes per submission (RTX 4070 SUPER, 2026-11-27)
+
+Were the waits real hazards? From the code: not the shader write declared over the same range
+(4 a frame, 1.2-1.8 ms). `Shadow::writing` is bookkeeping of the copy (the range in
+`pending`, counted for the submission in `flights`, the snapshot of the parts no earlier
+range holds), done in stage A in submission order, and made for several submissions to
+declare one range at once, as flights do while the landing thread works (`Flights::done`
+frees a range when all that declared it are copied back; there is a test for it). The end
+of the one handed over writes only ranges it declared. So that wait needed no per-submission
+copy of the state. Nor was the refresh under its writes (0.6 a frame): a refresh leaves what
+is declared alone, and only the title's bytes put in beside the writes
+(`merge_under_writes_with`) compare title memory with the copy's reference (snapshot, or the
+CPU's side of a copy in the card's memory), which the end of the one handed over fills first
+(`placed_copy`, the changed ranges taken), at its start. What stays real: a read of what it
+writes (1-4 a frame), a step that writes title memory, and a CPU read of what a copy done on
+the card writes.
+
+`VICTORY_PIPE_DECLARE=1` (off; needs `VICTORY_SUBMIT_PIPELINE=1`): the declared writes go
+beside the one handed over, and a refresh over what it writes waits where it matters, before
+the title's bytes are put in (`pipe::before_merge`, until the end of the one handed over has
+filled the references, `references_done`; 0.15 ms a frame), not at the beginning. Tests: 3
+new in `host::pipe` for the verdicts and the milestone, one in `shadow` (title bytes under
+writes find nothing to send after a copy at its place, and take its bytes for the title's
+before it, which is why they wait).
+
+In-run A/B (`VICTORY_AB=2,VICTORY_SUBMIT_PIPELINE,VICTORY_PIPE_DECLARE`, 4 combinations in
+turn, `VICTORY_FRAME_INTERVAL_US=8333`, 2 s phases, 37 cycles from phase 48; another build ran
+beside it, sd 4.2-5.3 ms). Per frame on the frame lines of each combination's last second:
+
+| | Line thread works | Handed over, overlap | Line waited for the end | Waits: write, refresh, read |
+|---|---|---|---|---|
+| Off | 33.0 ms | - | - | - |
+| Pipeline | 31.4 | 18.1, 1.0 ms | 4.9 ms | 1.19, 0.36, 0.95 ms |
+| Pipeline + declare | 31.7 | 18.0, 1.6 ms | 4.3 ms | 0, 0.15, 1.76 ms |
+
+| Pairs | Median of medians | Mean | p90 | Better |
+|---|---|---|---|---|
+| declare on, in the pipeline | -0.30 ms | +0.46 | -0.70 | 21 of 37 |
+| pipeline + declare, off | -0.10 | -0.60 | -0.60 | 19 of 37 |
+| pipeline, off | +0.30 | -1.06 | -0.50 | 12 of 37 |
+
+No 0x887A0006, the screenshot is whole, frame p50 33.2 ms. The waits for writes and refreshes
+are gone and the overlap grew from 1.0 to 1.6 ms, but the waits move to the reads (the same
+submissions then stop at a read of what the one before writes: 1.0 to 1.8 ms) and the line
+thread's work does not fall (31.4 against 31.7). Within noise. Not merged (patch kept
+outside the repo, submit-pipeline-declare-af8c97b, on top of main af8c97b with the pipeline
+in it; Play-VIctory.cmd unchanged). What is left is the reads: the world declares whole
+heaps written (a root view has no size), and a read of title memory anywhere in one waits for
+the one before to land; what would help is shaders' declared ranges known to the byte, not the
+copies' state.
+
+## DLSS Frame Generation through Streamline (RTX 4070 SUPER, 2026-11-27)
+
+`VICTORY_FRAME_GEN=1` (off by default; `src/fg.rs`, `src/streamline.rs`, SDK 2.14.16 from
+NVIDIA-RTX/Streamline's release page by `scripts/streamline/fetch.sh` into
+`third_party/streamline`, `VICTORY_STREAMLINE_SDK`) puts Streamline's proxy of the DXGI factory
+under the presenter's swap chain (manual hooking, the device and queue stay native), sends the
+title's depth, motion vectors and camera (fov, planes, jitter, cut: from the FSR dispatch, not a
+fixed value) for the frame whose present follows, the scene and the interface as two planes, and
+Reflex's markers and sleep around Present. NGX is started first, in Streamline's folder, so that
+DLSS Super Resolution and DLSS-G share one NGX.
+
+One capture, FG on (`MEASURE=90`, `VICTORY_FRAME_INTERVAL_US=8333`, release; the off numbers are
+main's: p50 30.9 ms, p95 44.5, p99 52.5; a build of another session ran during the measure):
+- Rendered frame p50 35.0 ms (28.6 fps), p95 46.0, p99 58.3, max 495.5 over 2466 frames. VRAM 9.1
+  GB dedicated, +6.3 GB of PC memory mapped. No 0x887A0006. No crash.
+- Streamline started, DLSS-G supported (driver 621.24, Ada), constants and tags accepted, mode on
+  for every present of the world (and off in the load and the menus, which have no upscale to
+  tag).
+- Presented rate: not measured. Streamline logged "DLSS-G disabled: window not focused" at the
+  first present with it on: the window of a capture is not in front (the screenshot shows another
+  window over it), so no frame was generated and the 28 fps shown are the rendered ones. The
+  generated frames cannot be seen by the capture script's stats (they count the host's presents);
+  the layer's own line (`frame generation: N frames shown a second for M rendered`, target
+  `victory_gpu::frames`) counts DLSS-G's `numFramesActuallyPresented`.
+- Rendered p50 +4 ms against main with generation not running: not explained (one run, a build
+  beside it, Reflex's sleep and the proxy swap chain's own present are in the path); not a gain.
+- DLSS-G reported `numFramesToGenerateMax` 1 on the 4070 SUPER when asked before it was on (read at
+  runtime; 2 is expected on Ada once on).
+- Seen in Streamline's log: the tagged depth is cloned with an alignment it overrides (harmless);
+  the interface plane is not the back buffer's size, so the planes are not tagged (the
+  interface would be interpolated with the scene) and the warning now prints both sizes.
+- Latency, artifacts and ghosting: not judged (no frame was generated in the one run).
+Not on in `Play-VIctory.cmd`. Next: a run with the window in front (the script's AppActivate comes
+mid-measure; a focused window or a full-screen game would do), and the interface plane's size.
+
+## The title's button prompts are drawn as meshes, not textures (2026-11-27)
+
+Looked for the pad-button icons (A, B, X, Y, bumpers, ...) among the
+textures the title uploads, to draw keyboard keys over them. There are none.
+`VICTORY_DUMP_DETILED=<folder>` (diagnostics builds) saved the first level
+of 19,305 distinct textures from the start to about a minute in, all
+formats a sprite sheet would use (BC1, BC3, BC7, R8G8B8A8 and R8/A8), and
+none holds a button icon: the white-and-outlined 64x64 BC7 sheet is the
+phone's and the map's (blips, apps, emoji), the R8 font atlas is a signed
+distance field of a Helvetica-like face, not the prompt font.
+
+Frame 145 of the account screen ("SELETOR DE CONTA (Y) PLAYER (A)", frames
+128 to 175; `VICTORY_CAPTURE_FRAMES` with `VICTORY_DUMP_TARGETS=1` and the
+ops listing) says why: the prompt's text and its button icons are indexed
+meshes of 1,700 to 4,400 indices a draw, with one vertex shader, one pixel
+shader that reads no texture, a 1,536-byte constant buffer a draw (colour
+in it) and alpha blending. The letters and the circle with the letter cut
+out are tessellated outlines made on the CPU, so there is no pixel to change.
+
+What a keyboard prompt takes instead: find the CPU code that makes the
+button's outline (it picks the glyph by the pad button), or replace the
+mesh a draw reads by its vertex and index data (the format is in the
+vertex shader's input; the draw's constants carry the colour and the
+transform). The second is done, see the next section. `KEYS` and `keycaps()` in
+`crates/victory-hle/src/modules/gameinput.rs` hold the key for each
+control, and `victory_gpu::set_key_caps` hands them to the GPU layer.
+
+## A cold start's pipelines, in the order the picture needs them (RTX 4070 SUPER, 2026-11-27)
+
+Report: indoor light "takes forever to generate", keeps improving for minutes, too dark, flickering.
+The diagnostics logs show "dropped N without a host pipeline (M being made)" with M at 550-700 and
+only 0 some 3-4 minutes in. What M is, and when it matters:
+
+- **Warm launches** (the library of the host's pipelines has them: 40 runs of the day, 2,500-2,900
+  shader cache hits, `made=0 loaded=2594`): M is the early list handed to the workers, not draws
+  waiting. It reaches 0 at 70-90 s (the world's first frame is at 40-60 s), and the draws dropped
+  for a pipeline being made are 0.8 a frame (run mirrorab2); the other ~250 a frame are the passes
+  left out on purpose without rays. Not the cause. (A translator hash that moved with the code of
+  most shaders as it was, run nv6: 0 of 2,906 translations from the cache, 1,729 pipelines
+  loaded, 726 made: 340 ms a frame waiting for 10 s, 295 draws a frame dropped at the first frame,
+  none 25 s into the world.)
+- **A cold start** is the report: the first launch after a build that changes what the library and
+  the translation cache are keyed by (the translator's hash in `build.rs`: `victory-shader`,
+  `Cargo.lock`, `shader_cache.rs`, with the code of most shaders changing, or a new driver). Made
+  by copying the cache folder without `shaders/` and `host-pipelines.bin` (runs pso-cold, -fix,
+  -fix2; MEASURE 60, a build of another session in the way of each): the world ran at 3.5 fps from
+  its first frame to past 103 s, near black (mean luma 0.004-0.13, 95th percentile at most 0.24;
+  a lit picture, 95th percentile 0.46, first at 105 s), with 1,318 draws a frame dropped for want
+  of a pipeline at the worst. 586 pipelines were still queued at 103 s; made at 12-14 a second.
+
+Two things were wrong, both in `pipeline/make.rs`:
+
+1. The 8 workers were not all working. The new diagnostics line `host pipeline queue` says it: 2
+   workers busy and 1,388 early pipelines waiting in the "slow" lane (those that took a second or
+   more in any run, the longest seen kept: 1,731 of the 3,068 on the early list, the longest 56 s,
+   the median 3.2 s) through the 30 s of loading, in menus, when no draw asks for anything. The
+   lane was a quarter of the workers (2 of 8) so that a cold start's compiles of tens of seconds
+   do not hold every worker when the world starts (run shaders-1). What that needs is a few
+   workers left free for what a draw asks for, not six asleep: all but two now
+   (`VICTORY_PIPELINE_SLOW_RESERVE=2`; `=6`: as before), and the old two while less than 4 GiB of
+   the PC's memory is free.
+2. The order. Requested pipelines were made in the order of first use, and a frame's lighting,
+   probes, air and post-processing are compute programs recorded after the geometry: behind some
+   thousand material pipelines they came last, and what a cold start showed for 40 s was the
+   geometry with no light on it. Requested compute programs now go before the other draws'
+   pipelines (after the passes over the screen; `VICTORY_PIPELINE_COMPUTE_FIRST=0`: as before).
+
+And a smaller one: while a draw waits in vain (100 ms or more, or the frame's half second spent)
+the workers run a step above the lowest priority and up to six more wake while 4 GiB are free
+(`VICTORY_PIPELINE_BOOST=0`, `VICTORY_PIPELINE_EXTRA=<n>`): the title's threads wait for them. The
+extra ones were mostly kept asleep by the memory check (the PC had 3-4 GB free: 14 workers busy
+once, 8 after).
+
+Three cold starts from the same early list (draws a frame dropped for a pipeline being made: the
+log's line for each 5-6 s from the world's first frame):
+
+| | before | compute first + boost | + slow reserve |
+|---|---|---|---|
+| lines, in order | 253, 1318, 1054, 615, 460, 659, 424, 532, 71, 140, 17 | 252, 1047, 329, 327, 192, 55, 13, 1, 6, 15 | 207, 178, 104, 61, 0.2, 6, 0.5 |
+| sum / peak | 5,542 / 1,318 | 2,237 / 1,047 | 555 / 207 |
+| below 1 a frame | past 113 s (57 s after the first line) | 97 s (40 s after) | 90 s (28 s after) |
+| fps | 3.5 until past 103 s | 4.8 at 85 s, 31 at 118 s | 19 at 84 s |
+| lit picture (95th percentile over 0.45) | 105 s | 64 s | not looked at |
+
+One run each; the scene's own time passes slower at 3.5 fps, so pictures at one time do not match
+between runs; the frame lines are the comparison. The early list's backlog is not what changed: 74
+to 460 pipelines were still queued at 120-210 s in each, ones no draw has asked for yet.
+
+Not verified: a warm launch with the new queue (no capture was left; the early list now takes 6
+workers instead of 2, which should end it sooner, and it needs none of the boost), the scene's
+light once every pipeline is made, and whether the stand-in is too dark (no run with the title's
+own rays at the same moment to hold it against; `VICTORY_AMBIENT` is the share of the estimate,
+0.8 in `Play-VIctory.cmd`, the others are in `ambient.rs`'s header). `VICTORY_CAPTURE_EVERY=<s>`
+(diagnostics) saves the first frame after each multiple of that many seconds since the start: the
+light at fixed times.
+
+## Button prompts for the device in use (2026-11-27)
+
+`VICTORY_PROMPTS=auto|xbox|ps|keys` (`crates/victory-gpu/src/prompts.rs`; unset is `xbox`, the
+title's own; `Play-VIctory.cmd` sets `auto`). `auto` shows the prompts of the device touched last:
+keyboard or mouse, an Xbox pad, a PlayStation pad. The three others fix it.
+
+How a glyph is found. A UI draw (indexed, R16, stride 16, input layout colour/word/xy; found by
+the pipeline's input layout, cached per pipeline) is split in shapes by the element index in
+byte 2 of each vertex's word (the constant buffer's element, byte 3 is 255 inside a shape and 0 on
+its alpha fringe). The shape is tessellated once in a box of +-32768 whatever size the icon is
+drawn at, so a hash of the vertices (colour, x, y, fringe flag) and the triangles (as ranks inside
+the shape) is the same at every size: blake3, first eight bytes (`shape_hash`). Byte 1 of the word
+changes with the size and is left out. 13 glyph shapes and 3 trigger outlines are in the tables
+(A, B, X, Y, LB, RB, the letters L, R, T and the arrow of trigger and stick icons); the hashes are
+in the code, the shapes are not kept. An icon is a white disc, a dark ring and a dark glyph at the
+same constant-buffer offset: the glyph of the disc is the face button, a letter L or R inside a
+trigger outline is LT or RT, inside a disc LS or RS, and LB and RB are a bumper outline and a
+text glyph. `VICTORY_DUMP_UI=<folder>` (diagnostics builds) writes the shapes a run draws, to find
+those of more controls.
+
+What replaces them. A draw that has a glyph of ours (and the device is not an Xbox pad) is built
+again: its own vertices, the glyph's triangles dropped, and the new ones appended, in a copy of
+the vertex and index data in the list's scratch memory; the same pipeline, constants and blend
+draw it. Made shapes are not copied from anyone: the PlayStation cross, circle, square and
+triangle are bars, rings and strips (a ring is two loops of equal length, no triangulation), the
+text of `L1`, `R1`, `L2`, `R2`, `L3`, `R3` and of the key caps is a 5x7 dot font of rectangles,
+and a key cap is a rounded plate, a rim and the label of `keycaps()` (aspect by label length, up
+to 2.5). The colours and the place come from the original glyph, so a faded prompt stays faded.
+The code to make a shape is `prompts/shapes.rs`; the plan (which shapes go, which come) is
+`prompts/plan.rs` and is tested without a card.
+
+Device. `gameinput.rs` looks at the pads, the keys and the mouse buttons at every poll and
+remembers what it saw (`Touch`): a button, a trigger past 0.3 or a stick past 0.5 that was not
+there before is a touch of that pad; a key or mouse button not held before is the keyboard's (a
+key wins a tie); holding and drift touch nothing. At the first look it takes the first pad's kind,
+else the keyboard. The next frame's draw reads the device (`prompts::set_device`, an atomic).
+A Sony pad is read as HID (`gameinput/ds4.rs`, Sony vendor id 0x054C): the DualShock 4 as before,
+a DualSense and a DualSense Edge are new (report 0x01 on USB, 0x31 on Bluetooth), in the stand-in
+slot XInput leaves free, so its buttons drive the title. Mouse buttons only switch the prompts;
+they are not in the key table and are not sent to the title.
+
+Measured (RTX 4070 SUPER, diagnostics build, 2026-11-27; the title ran at 3840x2160, frame
+20-30 fps, so frames were 33-48 ms):
+- `VICTORY_PROMPTS=keys`, the account screen, frames 135 to 160: the Y prompt is a key cap `F`
+  and the A prompt a cap `ENTER` (faded as the title's A disc is), drawn by the title's own UI
+  pipeline. 2.35 icons replaced a frame at 0.16 ms (the part this module takes, in that interval).
+- Cost of the title's UI meshes with prompts on `xbox` (so none of this change's work): the menus
+  (account screen and after) 5 to 9 draws and 300 to 4,000 indices a frame, 0.03 to 0.2 ms on the
+  submitting thread (from the start of `prepare` to the end of the draw); the loading screens 15
+  to 47 draws and 22,000 to 190,000 indices, 0.1 to 0.3 ms (one interval 1.7 ms in the run with
+  `VICTORY_GPU_TIMING`, which also builds a text for every command). On the card, the UI pipeline
+  took 0.09 to 0.10 ms a frame in the menus (3.7 commands, the longest 0.10 ms; at the 4K target).
+  In the world the script reaches (some 4,400 draws a frame) the title drew no UI mesh at all,
+  in two runs. So UI drawing is below 1% of a frame everywhere that was measured: it is not worth
+  optimizing for fps. Not measured: a HUD in free play (the scripted run does not get there).
+- The made PlayStation symbols and key caps, drawn to a picture by the unit test that writes
+  them (`dump_made_shapes`, ignored): `<data dir>\issues\prompts-ps.png`.
+
+Not done, not verified:
+- The d-pad, Menu and View icons were not on any screen of the runs that collected shapes: they are
+  not in the tables, so they stay the title's own on every device.
+- The PlayStation prompts were not run in the game (one capture was asked for: it was `keys`);
+  the symbols are checked by tests and the picture only.
+- The DualSense decoding follows the documented report layout and was not tried on a pad here (a
+  DualShock 4, PID 09CC, was connected and found by the reader).
+- A key cap wider than the disc (`ENTER`, `SPACE`) grows to both sides and may touch the text
+  beside it.
+- `VICTORY_PROMPTS` is read once at start.
+- In-world prompts are not covered (2026-11-27, playing with keys and mouse): "Segure LT para
+  interagir" draws LT as a white rounded-square badge with the letters inside, and an outdoor RB
+  as an outlined pill, neither the title's disc-and-glyph icons, so no hash in the tables
+  matches them and they stay Xbox glyphs. Three scripted runs (the cell, turning and walking
+  with the key script) drew no prompt at all, only subtitle and loading shapes, so the hashes
+  are not collected yet: play with `VICTORY_DUMP_UI=<folder>` (a diagnostics build) to a
+  prompt, then render the shapes the folder gained and add the badge hashes to `GLYPHS`.
+- With `VICTORY_MOUSE=1` the key caps of the controls the mouse works read `RMB` (LT), `LMB`
+  (RT) and `MOUSE` (RS) instead of their keys (`prompt_caps` in `gameinput.rs`); the middle
+  button (R3) and the wheel (d-pad) have no cap yet, the stick icon is the same for the stick
+  and its press.
+
+## The early list in the order the picture first drew with it (RTX 4070 SUPER, 2026-11-27)
+
+`early-pipelines.txt` now has a line a pipeline, `key frame ms`: the title's frame and the time of
+its first request in the last run that drew with it, written first drawn first (a line of the key
+alone: a list from before, in no order). The workers take the early list, and the slow lane among
+it, in that order (`VICTORY_PIPELINE_FIRST_USE=0`: the order the title creates them, as before);
+inside one frame compute programs go first; those with no time known come last, as queued. Before,
+the slow lane waited behind every quick early pipeline whatever it was for. `victory warm --used`
+makes them in the same order.
+
+Cold starts, the same early list (1,557 of 3,085 timed), the library and the translations removed,
+diagnostics build, one run each (pso-cold copies; `VICTORY_PIPELINE_FIRST_USE=0` is the base, run
+cold3 stopped at 150 s, the other, cold2, by capture.sh at 99 s for 3.5 fps under `MIN_FPS`):
+
+| draws a frame dropped for a pipeline being made, log line each ~6 s from 56-59 s | | sum to 95 s | peak | below 1 a frame |
+|---|---|---|---|---|
+| first-use order | 50, 292, 337, 509, 49, 4.5 | 1,241 | 509 | 94 s |
+| as before (FIFO) | 363, 1,196, 692, 452, 83, 1.0, then 0.6, 325 at 106 s | 2,787 | 1,196 | 90 s, then again over at 106 s |
+
+fps at 60/90 s: 3.1-3.3 / 4.0 (order) against 3.5 / 7.9 (FIFO, 26 at 96 s then a 7,287-draw frame
+at 3 fps). The two frame sets are not the same scene at the same moment (3 fps world), so these are
+indicators, not a proof: the drop sum halves and the peak falls to a third, the time to under 1 a
+frame does not move. Time to a lit picture was not read (the frames at 53-64 s are the opening's
+own scene, bright in both). What bounds a cold start is the throughput (13-15 pipelines a
+second, ~950 made by the world's first frame of the ~1,500 it needs): the order only puts the
+right ~950 first; the other ~600 wait for the draws.
+
+Warm start (library present, `made=0`, FIFO, run warm1, the seed of the times): the world's first
+frames, 12 s long, dropped 249-338 draws a frame for a pipeline being made, 3 fps; the library
+loads 11 pipelines a second (1,041 at 24 s, 2,389 at 150 s), so a warm start has a backlog too.
+Not measured with the order on (it needs a third run on a list with times; not done).
+
+`victory warm --used` on a cache with no translations (3,085 pipelines, 10 processes, driver cache
+warm): 332 s (median 279 ms, p99 9.3 s). That is more than the cold start's loss (30-60 s of drops
+and a backlog of 100 s while the title shows menus and plays), so the launcher does not run it.
+
+## The merge of the NVIDIA-RT fork turned DLSS off in the launcher (RTX 4070 SUPER, 2026-11-27)
+
+After the merge (4b2b47d) the start-cell scene went from p50 33.2 ms / p95 44.8 to 37.0 / 62.1 ms
+with frames alternating 30 and 55 ms, and the diagnostics showed the submitting thread waiting 9.5
+ms a frame for flights ("title memory read"). Both were consequences, not the cause. The cause is
+a word whose meaning moved: `VICTORY_DLSS=1` was DLSS straight through NGX in our tree and is
+Streamline's DLSS in the fork's (needs `sl.interposer.dll`, looked for in `VICTORY_STREAMLINE_DIR`,
+by default `C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64`). The merge kept NGX under
+`VICTORY_DLSS=ngx` (`dlss::ngx_asked`, `fidelityfx_ngx`, `run.rs`) but `Play-VIctory.cmd` still
+defaulted to `1`. On a PC without Streamline the log said `Streamline: no sl.interposer.dll ...;
+DLSS and frame generation stay off, the title's own upscaling ... run`, the loader took the plain
+image (`cache-pareto\images`, not `images/dlss-performance`) and the title's FSR ran at its own
+size.
+
+What the title's FSR cost, from the diagnostics runs of the same build (copies of title memory per
+frame, from the `traffic` and frame lines): a 21 MB buffer the FSR passes write, made at the first
+frame of the world (`large buffer copied to the host start=... len=21045760`), went to the card and
+back in whole, 21 MB each way a frame: copying back 47.3 MB a frame against 23.2 before the merge,
+sent up 46 MB in 82,000 ranges against 31 MB in 49,000. The CPU read of that buffer is what the
+flights' landings were waited for (the 9.5 ms in one run, 0 to 1.7 ms in the others; the wait came
+and went, the 6 to 7 ms did not).
+
+The fix is the launcher's default: `VICTORY_DLSS=ngx`. `=1` keeps the Streamline meaning for those
+who have its files. With it, a quick-diag run showed DLSS on again, the 21 MB buffer gone and
+copying back at 23.6 MB a frame; the numbers of the final release run are the coordinator's. A run that says "Streamline: no sl.interposer.dll"
+in its log is not a DLSS run, whatever the settings file says.
+
+Not the cause, looked at on the way (all measured on the merged tree): the placed-copy cut
+(`VICTORY_PLACED_ORDER`, `cut_for`) refuses 0.04 to 0.3 submissions a frame, always a 32-byte copy
+into the title's ring followed by the fill that reads it in the same list, which cannot be cut
+between; it is the same in both trees and not what the frame waits for in the steady state. The
+fork's default-on switches (`VICTORY_FRESH_OPEN`, `VICTORY_QUEUE_*`, `VICTORY_MAPPED_BY_VIEWS`,
+`VICTORY_RAW_VIEW_CLAMP`, `VICTORY_EXACT_NO_WAIT`, `VICTORY_POOL_SMALL`) were not turned off one by
+one.
+
+## What is next
+
+1. The preparing thread: splitting a submission's end onto a second thread (and handing
+   over two deep) gains nothing, see "The end of a submission on a thread of its own, again":
+   the waits for declared writes and refreshes were not real hazards and went (see "declared
+   writes per submission"), but the frame did not gain: what is left is the reads of title
+   memory inside the heaps declared written whole. Left: those ranges known to the byte, and a
+   write watch asked for the next submission while this one is sent (its journal is one for the
+   process); view the card's own buffers where fills copy them now.
+2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
+   after fxceless c36971b2; not measured here yet), and the passes that run for nothing
+   without rays.
+3. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
+   pipelines were made. A cold start's world is now drawn after 28-40 s of drops, not 57 s (see
+   "A cold start's pipelines"); left: the 1,000 early ones still waiting at 100 s, which a first
+   minute of prewarm from the book in the order draws asked for them (the early list is a set,
+   in no order) would make before the world shows, and `victory warm` before the first launch.
+   The release build's hitches of 100-1,837 ms in `capture.sh` `RELEASE=1` runs were
+   the measuring, not the build: both builds have the world's loading hitches (one of
+   4.7-5.8 s, one of 1.8-2.1 s some 10-20 s later, runs of 100-500 ms frames between).
+   The diagnostics build writes its frame-rate line every 5 s, the release build wrote
+   one a second, and capture.sh measures after three lines agree: release windows began
+   at 59-81 s, inside that loading, diagnostics ones at 86-90 s, after it. With the
+   release line every 5 s too (RTX 4070 SUPER, 2026-11-26, two runs each way, same
+   hour): windows at 81-140 s, after the 2 s hitch; p95 40.3/51.7 ms, p99 54.2/58.6 ms,
+   max 62.0/77.1 ms, no frame over 100 ms, against p95 138.5/57.2 ms, p99 330.5/97.4 ms,
+   max 2,059.7/2,009.0 ms and 57/10 frames over 100 ms in the base's windows.
+   The loading hitches themselves are the first copies of title memory: some 3,500
+   title buffers (`shadow::lookup`), then some 3,500 windows of 256 KiB
+   (`shadow::loose`), each one or two committed buffers made resident and waited for
+   until mapped under the lock of all copies, inside `draw.rs`'s heap buffer pass
+   (4.9 s of it in the first hitch; 11,000 residency waits, 2.4 s). `VICTORY_BUFFER_POOL=1`
+   cuts them from 64 MiB blocks instead (`pool::copy_buffer`, `pool::card_buffer`):
+   diagnostics build, one run each, heap buffer pass 4,940 -> 1,606 ms, most a loading
+   frame took 6,071 -> 3,140 ms, frames over 100 ms 85 -> 46. One release run with the
+   PC paging had a 10.4 s frame 112 s in, not placed: off by default until an A/B.
+   What is left of the hitch: texture and big-buffer residency waits while the card's
+   budget drops, and host lists' buffers (about 400 residency waits a second, steady).
+4. Outdoor flicker: suspected to be one bad indirect record that uses up its list's
+   budget, so that every later draw of it is empty. The log's frame line counts them;
+   `VICTORY_INDIRECT_REST=0` is the experiment.
+5. Memory for a PC of 16 GB and a card of 8 GB. Now 22-24 GB committed, 15-17.5 GB in memory,
+   9.2-9.7 GB on the card (the older 40-46 GB private was before the pools; the map by owner
+   is in *Memory by owner*). Ours to shrink: the windows' blocks (1.3 GB of holes in 3.1 GB),
+   the allocators (680 lists alive at most), the card's blocks of textures (1.5-2.0 GB of
+   holes). Not ours: 8-9 GB of the title's and the driver's. Open: a frame test of
+   `VICTORY_COPY_POOL_APART` / `VICTORY_COPY_POOL_MB` on a quiet PC, and what holds 212 lists
+   in the title's hands at once.
+
+## Memory ways on the RTX 4070 SUPER (2026-11-26)
+
+32 GB PC, Resizable BAR on (BAR1 16 GiB: the CPU maps all 12 GB of the card).
+Measured with 256 MiB copies:
+
+| Way | GB/s |
+|---|---|
+| CPU writes the card's memory through the BAR | 22 |
+| CPU writes shared system memory | 25 |
+| CPU reads the card's memory through the BAR | 0.1 |
+| Card reads system memory over PCIe | 27 |
+| Card copies inside its own memory | 212 |
+
+So: the CPU may write the card's memory directly at about the speed it writes its
+own, but must never read it; the card reads PC memory eight times slower than its own,
+so whatever it reads more than once a frame belongs in the card. The driver maps the
+BAR above 1 TiB (0x2326cec0000), out of reach of the title's graphics memory (40-bit
+addresses): the title's own view stays in PC memory, and we write what changed into
+the card. Windows can go there with `VICTORY_WINDOWS_BAR_MB`; `Play-VIctory.cmd`
+keeps it at 0, since on a card of 12 GB every MB there is one less for textures.
+
+The card's memory is the limit, not its speed. At 3 frames a second in a diag session
+(`--console series-s`) the card stood at 10.5 GB of a 10.7 GB budget, busy at low
+power, with residency waits: paging. The blocks of textures held 7.4 GB for 4.3 GB of
+textures, so 3.1 GB were holes. A texture let go from a full block frees nothing, and
+a block goes back to the system only once it is empty. Eviction counted those holes as
+free and let textures go in age order, from any block. Now it counts the holes as used
+and lets textures go from the emptiest blocks first, and past the eviction line no
+empty blocks are kept in reserve.
+
+## Who writes the title's memory (2026-11-26)
+
+Read from `base-1126-1256` (8.9 fps, 105 ms median frame) and the code:
+
+| Memory | Who writes | Where it is now | What it costs |
+|---|---|---|---|
+| Windows outside buffers (vertex, index, constants of the title's own allocator): 4,350 alive, 1,961 MB | the CPU only (0 MB compared in 0 ranges: no shader write was ever declared) | copies in the PC's memory; 225 of ~9,900 asks in place (116 MB), 9,717 turned down as view memory | write watch 1,357 MB asked a frame, 10 ms waiting for guards, 4.7 ms changing protections (all threads), refreshes 11.2 ms in the lists' steps; the card reads the copies over the bus |
+| Title buffers' copies in the card's memory: 3,688, 840 MB | CPU and shaders | card (VRAM) with a CPU side in the PC's memory | 129 MB a frame sent up in 1,266 ranges, 8,488 pieces compared on the card, 66 MB fetched back (~15 ms on the critical chain in a non-relay capture, see the lazy-copyback notes) |
+| Textures, render targets | the card | VRAM | untracked already |
+
+What the title says about its memory (`note_protection`): of the sizes asked for,
+16 GB reservations are CPU-only (flags 0x21); a 4 GB and a 1.8 GB reservation
+(flags 0x23, protection 0x2004) are the page pool every window lies in, mapped by
+`XMemMapPhysicalPages`; 1.3 GB is write-combined (protection 0x2404, flags 0x283).
+
+**CPU-visible VRAM the title writes into directly is not reachable here.** The
+driver maps the BAR at an address of its choice (0x2326cec0000, over 1 TiB); the
+title's addresses are 40 bits (descriptors carry 40 bits; the BVH builder refuses
+more) and the title gets its pointers from `XMemVirtualAlloc`, which cannot hand
+out a driver's mapping at an address below 1 TiB. Windows in the BAR
+(`VICTORY_WINDOWS_BAR_MB`) are therefore still filled by the CPU from title memory,
+with the write watch and compare that goes with it: 3 of 29 ms of the card, none
+of the CPU's. Not tried, and not verifiable without the game: reserving the address
+space so that the only hole the driver can map into lies below 1 TiB, and handing
+the title that pointer for memory it declares write-combined (the title does not
+read what it declares write-combined; a CPU read through the BAR is 0.1 GB/s).
+
+**What is done instead: use the title's own pages in place.** Windows are
+CPU-write, GPU-read, so a window that the card reads in the title's own pages
+needs no copy and no tracking at all. `inplace` did that for private memory;
+`port` for the 32-bit heap. `VICTORY_PORT_POOL=1` does it for the page pool
+(view memory above 4 GiB) wherever the views show one run of a section:
+
+- a view of ours of the cell (8 MiB, else 1 MiB, else the ask) around the window,
+  opened as a heap, the window a buffer placed in it; windows around it share it;
+- a budget of its own: `VICTORY_PORT_POOL_MB` (default 1024) of pages held by
+  regions at once, 256 regions at most since the start; past either, a window is a
+  copy as before; regions over pages the title maps anew are forgotten and
+  their bytes counted down;
+- windows only. A title buffer's copy stays in the card (skinning list: 50.5 ms in
+  the PC's memory, 4.5 ms on the card);
+- off by default: not run (no test runs before integration). The frame-rate line
+  says what refused the rest: `the pool's windows in place (VICTORY_PORT_POOL=1)`:
+  asked, placed, regions, MB held, and views that hold a part / are of more than
+  one place / are private memory / over the room / not committed or refused. If
+  "of more than one place" is large, the next step is `xmem::arrange` for the pool
+  (as for the 32-bit heap), so that the pages the title maps come out as one run.
+
+VRAM: this adds none (the pages are the title's, in the PC's memory, and the copies
+they replace go). The BAR windows keep a budget: `VICTORY_WINDOWS_BAR_MB`, 0 by
+default, and a fifth of the card's budget must stay free (`shadow::mapped_room`).
+
+## Who holds the private memory (RTX 4070 SUPER, 2026-11-26)
+
+`VICTORY_MEMORY_MAP=1`, run fix2-1126-2156 (21.1 GB committed, 9.8 GB private in memory):
+
+| Holder | Committed | In memory |
+|---|---|---|
+| The title's heaps (console addresses) | 3.1 GB | 1.9 GB |
+| Write-combined blocks of 64 MiB (command allocators' memory, reused, never given back) | 6.7 GB | little |
+| Shared buffers, 32 MiB blocks (host copies' CPU sides, windows, list budgets) | 2.3 GB | nearly all |
+| 1 GiB reservations (command allocators' other memory) | 1.8 GB | nearly all |
+| Upload buffers of lists' scratch (`host.rs`, `upload_buffer`) | 1.6 GB | 0.8 GB |
+| Texture staging (`pool::staging`) | 1.1 GB | 0.5 GB |
+| Process heap segments | 1.0 GB | 1.0 GB |
+
+The driver keeps freed upload allocations committed: what the map tags is a high-water
+mark, far over what is alive (lists' scratch in run s64-1126-2118: 140 MB alive in 2.7 GB). Texture staging
+kept by its texture now goes to blocks of 8 MiB of its own (`pool::staging_apart`).
+
+## The other repositories, compared
+
+Read up to 2026-11-25: Marvisak/VIctory, fxceless/victory-fork, DexNom/VIctory,
+Belobug/VIctory-Belobug-AMD, FQY55kai/ZJOU-VICTORY. What was taken is in the history,
+each commit naming its source. In short:
+
+- Marvisak's commits hardly apply any more; nearly all of what they fix is here, often
+  another way. Taken: nearest normalized codes, d16 views, shader model flags.
+- fxceless: the base. Newest taken: texture read-back, small buffers on the card, hashes
+  over a buffer's own bytes.
+- DexNom: thread counts of ray dispatches, cube gradients, joined sparse ranges.
+- Belobug: pipeline workers for screen passes, the ambient stand-in's idea, pipeline and
+  constant buffer bookkeeping (romainhedouin).
+- ZJOU: render targets not set again; some shader corrections are being looked at.
+
+## Long frames in loading and area changes (2026-11-27)
+
+Runs `s-base`, `s-fast`, `s-mine` (quick-diag, a build of another session beside each, one run
+each; the first 120 s of the log). Frames over 100 ms / 250 ms / worst / time in frames over
+100 ms: base 72 / 32 / 3.3 s / 25.5 s; the fork's loading set 49 / 11 / 5.0 s / 16.6 s; the
+set plus `VICTORY_DSTORAGE_PRIORITY=-1` 49 / 11 / 3.0 s / 15.7 s. Steady (60-120 s) p50 / p95
+42.7 / 79.5 ms base, 40.5 / 72.1 ms with the set. The set is on in `Play-VIctory.cmd`; its
+switches were not isolated one by one.
+
+What the freezes wait on (the present stands behind the submissions, `queue/behind.rs`):
+1. The first pass over the heap's buffer views, at the world's first draw: 56-58k views, 7.3k
+   host copies, 1.3 GB, 1.0-2.1 s in every run on record (the pass's log line, now with
+   `looked_ms`), the worst freeze of each run (2.7-5.0 s with the `MakeResident` of the new
+   blocks behind it). Its time is the slots made and the copies found by the four view
+   threads (spans `heap views: a slot made`, `heap views: the host copy of a view found`),
+   not the creation of the copies.
+2. Loading at 50-58 s (base only): 17 freezes of 350-700 ms with 6-8 `dstorage` workers in
+   'streaming: a request' and no list thread named. The title asks 10,000 requests a second
+   of ~60 KB (54k in 5 s, 3.4 workers of 16 busy); with the fork's set that cluster is gone.
+3. `MakeResident` of new memory (lists, submit, views threads) 0.4-2.7 s in a freeze when the
+   PC has 1.4-5 GiB free; the title's own `XMemMapPhysicalPages` / `CopyPageMappings`
+   100-600 ms (streaming threads, not the presenting one).
+
+Measured and not worth it: making the copies of title buffers ahead, by a thread at below
+normal priority, from the views written while the title loads (3,771 copies, 933 MB made in
+547 ms, a switch `VICTORY_HEAP_WARM`, removed): the first pass still took 1.4 s (1.56 s
+before), the worst freeze 3.0 s (3.3 s): copy creation is 0.15 ms each and not the pass's cost.
+Next step if this is taken up again: the slot make itself (68k `mirror` makes, ~20 us each),
+spread over the loading time or over more threads, not the copies.
+Added: `VICTORY_DSTORAGE_PRIORITY=<-2..0>` (off): no effect of its own seen with the set on.
+
+## Making the title's ray tracing fast on NVIDIA RTX (RTX 4070 SUPER, 2026-11-27)
+
+Starting point with `VICTORY_BVH_BUILDER=1` on `main` (RTX 4070 SUPER 12 GB, driver 621.24):
+- `rt-base` (`diag`, `TIMING=1`): frame p50 85.8 ms (11.7 fps), GPU card time 66-74 ms/frame
+  (~48-50 ms RT: `RaytraceVBuffer` 33.0-41.7 ms, `ScreenProbes_TraceRays` 4.9-6.3 ms,
+  `CopyForBVHUpdate` 0.64 ms, `ConstructBVH4` 0.25 ms), `GetWriteWatch` 10.5 ms, submitting
+  thread 58.1 ms, 37 same-frame dynamic BVH overlaps in `bvh trace`.
+- `rt-off2` (RT off + `ambient.rs` stand-in, `diag`): frame p50 33.4 ms (29.9 fps); `rt-base-shot`
+  (RT on without `TIMING=1`, `diag`): p50 42.3 ms (23.6 fps).
+- The 5 shadow-mask trace programs that do not translate were never created by the title in any
+  run (0 translation failures).
+
+Three switches added (all off by default; RT stays off by default):
+
+1. `VICTORY_BVH_ONE_ARENA=1` (+ `VICTORY_BVH_FAULTS_ALL=<n>`, default 2048): backs raw-address
+   pages with one 1,984 MiB `CreateReservedResource` buffer (`copy = 0`) mapped in 64 MiB default
+   heaps via `UpdateTileMappings`, with direct-dirty dword-run uploads (`shadow::by_address_direct`,
+   no `MEM_WRITE_WATCH` overhead on the directory or unified arena). Tested on RTX 4070 SUPER and
+   WARP with the D3D12 debug layer (`memory::tests::unified_reserved_arena_on_gpu`, 0 errors).
+   Cut `GetWriteWatch` from 10.5 to 4.1-4.8 ms and submitting thread work from 58.1 to 26.9-34.9 ms.
+2. `VICTORY_BVH_FAST_MEM=1`: emits a read-only raw-address fast path for trace shaders
+   (`SLOT_ARENA` root SRV `ByteAddressBuffer` for `copy == 0` pages with non-coherent L1/TEX
+   loads, falling back to the existing UAV heap for `copy != 0`), plus a division-free fault hash
+   (`(page * 2654435761) >> 20` instead of `urem 4095`), and `HostList::arena_use`/`arena_common`
+   resource-state transitions (`UNORDERED_ACCESS <-> NON_PIXEL_SHADER_RESOURCE <-> COMMON`) for
+   L1/TEX coherency across `VICTORY_JOIN_PARTS`. Verified bit for bit over all 311 ray/node cases
+   on both RTX 4070 SUPER and WARP with `VICTORY_D3D12_DEBUG=1`
+   (`emit::intersect_tests::fast_memory_bvh_matches_reference_on_gpu`).
+   Measured in `rt-p3` (`diag`, `TIMING=1`, `ONE_ARENA=1`, `FAST_MEM=1`, `SIZES_SYNC=1`,
+   `FAULTS_ALL=16384`):
+   - `RaytraceVBuffer`: 33.0-41.7 ms -> **1.97 ms** (~19x faster)
+   - `ScreenProbes_TraceRays`: 4.9-6.3 ms -> **1.09 ms** (~5x faster)
+   - `GatherAlphaVBuffer` 0.30 ms, `Primary_GatherVBuffer` 0.22 ms, `IrradianceCache_GatherVBuffer`
+     0.21 ms, `ConstructBVH4` 0.20 ms, `CopyForBVHUpdate` 0.19 ms
+   - Total RT GPU cost: ~48-50 ms -> **~4.2 ms/frame** (>11x faster; total card **27.7 ms/frame**,
+     `rt-p4` **28.4 ms/frame**), well below the 10 ms RT GPU target.
+3. `VICTORY_BVH_SIZES_SYNC=1`: submit-time drain + GPU settle (with cross-queue deferred settle at
+   `present`) when a submission contains `GetBVHCompactedSize` (`mode == 1`) streaming bursts
+   (`>= 8` queries or any zero slot), skipping small steady-state per-frame dynamic BLAS queries
+   (`<= 7` populated slots).
+   - Initial streaming overlaps dropped from 37 (`rt-base`) to 9 (`rt-p3`) and 0/233 in frames
+     1275-1631 (`rt-p4`), and steady-state page faults dropped to 45-59/frame (`rt-p4`..`rt-p6`).
+   - Still open: some later streaming bursts still overlap because the title's main/streaming CPU
+     thread can read the compacted-size slot before calling `list_reset` while the submit thread is
+     settling the prior frame.
+   - Measured dead-ends (removed):
+     - Permanently blackholing pages after `refused_counts >= 3` broke unstreamed pages during
+       loading (pitch-black walls in `rt-p2b`).
+     - Doubling dynamic descriptor slots (`MEMORY_SRV_OFFSET`) wasted 4,096 slots and hit UAV/SRV
+       hazards on builder buffers; falling back to the existing UAV heap fixed both.
+     - Tracking per-structure stability via a shared-slot `pending` check (`rt-p5`) reset stability
+       whenever rotating dynamic meshes shared one slot (15.7 ms/frame steady-state
+       settle stall).
+     - Blocking recording threads in `list_reset`/`set_pipeline` (`rt-p6`) did not catch CPU reads
+       that happen before `list_reset`.
+   - In-run A/B (`rt-ab`, `VICTORY_AB=2,VICTORY_BVH_SIZES_SYNC`): median `-3.20 ms` (`on-off -1.50 ms`,
+     sd 4.60, 5 pairs), with `+144 ms` p90 spikes when steady-state frames synced; running with
+     `SIZES_SYNC` off during loading increased steady-state faults (176.7 vs 45-59) and saturated
+     the GPU (`sm 98.8%`, 66.9 ms `title memory read` settles), confirming streaming-burst sync is
+     needed while steady-state sync must stay skipped.
+
+Final release run (`rt-rel`, `RELEASE=1`, `MEASURE=45`, `ONE_ARENA=1`, `FAST_MEM=1`, `SIZES_SYNC=1`,
+`FAULTS_ALL=16384`): frame p50 **55.7 ms** (18.0 fps), p95 76.1 ms, p99 88.6 ms, max 189.7 ms over
+868 frames, 0 crashes / 0 TDRs. Under heavy PC memory pressure (872 MB RAM free, 54.5 GB commit)
+and 10.3 GB dedicated VRAM (+5.9 GB shared), WDDM paged ~10.4 GB/s over PCIe (`rxpci 5992`,
+`txpci 4393` MB/s, `sm 99.0%`). Visual proof at identical frame 2048 (cell scene):
+`<data dir>\issues\rt-before.png` (RT off + ambient stand-in) vs
+`<data dir>\issues\rt-after.png` (RT on: warm golden bounced GI on walls and bunk bed, warm
+fill/rim light on character, smooth specular on metal rail, crisp wire-mesh glass, ambient stand-in
+cleanly off).
+
+## Ported from maren-halv/VIctory-Fast (RTX 4070 SUPER, 2026-11-27)
+
+VIctory-Fast (GPL-3.0, a VIctory derivative on RDNA 4, no common Git base) was read commit by
+commit for work on the submitting thread. Most of its watch, shadow and descriptor work is in
+this tree already (same upstream, our own memo, lists and refresh code); not ported: the
+allocator-pool caps by private commit (`allocator_pool_caps`, the 22 GiB thrash: we have no such
+threshold, `idle_list_budget` is by RAM and pressure), the seqlock over the longest range copied
+(`Shadow::memo` and `nothing_new_since` answer that without the lock), the lock-free
+`GPU_ONLY_WATCHED` list (no gpu-only copies here), batch heap mirrors and journal scans (too
+large for the diverged code). Ported, each off by its own switch, in one in-run A/B
+(`VICTORY_AB=2`, four switches, 2 s phases, `VICTORY_FRAME_INTERVAL_US=8333`, diagnostics
+quick build, run fastport, 28 pairs after 96 s; frames 35-40 ms, noise sd 1-3 ms):
+
+| Switch | Median | Mean | Pairs better | Now |
+|---|---|---|---|---|
+| `VICTORY_FOUND_KEEP` (threads' remembered buffer finds dropped only on overlap, release or let-go; a `dead` flag on released copies; no bump when a copy is made) | -0.55 ms | -0.57 | 16 of 24 | on |
+| `VICTORY_HEAP_QUIET` (heap pass does not queue the slots it made; slots sorted and deduped) | -0.10 ms | -0.20 | 14 of 28 | off |
+| `VICTORY_COMING_LATE` (wait for the heap pass's refreshes at the submission, not at the title's close) | +0.15 ms | +0.33 | 11 of 28 | off |
+| `VICTORY_NOTES_MAX` (journal parts with no note above the taken asking skipped, `Notes::all_below`) | +0.20 ms | +0.90 | 10 of 28 | off |
+
+Only `VICTORY_FOUND_KEEP` is under the 1 ms bar and still shows a gain; it is on in
+`Play-VIctory.cmd`. The screenshot of the run shows no new artifact. Fixed without a switch:
+`xmem` placeholder holes are a `BTreeMap` and every map, unmap and joining takes out the holes
+that overlap it (VIctory-Fast 63c4b64): a view of several pages left one-page holes inside it,
+which a later map took for placeholders of its own. Not traced to a failure in a run here.
+
+## What holds the card's memory, and the line held lower (RTX 4070 SUPER, 2026-11-27)
+
+From the diagnostics runs memmap2 (9.4 GB in use of 10.9 GB budget) and memon8, and the RT release run `rt-rel`:
+
+| Holder | MB | Note |
+|---|---|---|
+| Blocks of host textures the title fills | 6,656 (5,150 held) | the queue fills to 90 % of the budget, 29,000 title textures (12 GB) still wait; 12,756 of 12,916 copies are shown by a descriptor slot, so the sweep cannot let them go |
+| Holes in those blocks | ~1,500 (1,376 in free ranges; 230 in ranges under 1 MiB, the largest 28 MiB) | only moving slot-shown textures empties a block (not done) |
+| Copies of title buffers on the card | 704 (646 held) | `VICTORY_CARD_BUFFERS_MB=1024` |
+| Host render targets (DLSS in) | ~1,050 | 660 alive |
+| Rest (DLSS, swap chain, descriptors, driver) | ~1,000 | |
+| BVH arena (RT only) | ~830 | 13 chunks of 64 MiB, 13,000 pages held: it is not oversized, the 1,984 MiB is address space only, chunks are made as pages come |
+
+The 6 GB/s the card reads from the PC while RT is off (rxpci 7.3 GB/s in `membase`, 6.0 in `rt-rel`) is
+not paging: it is the card reading the copies of the title's windows outside buffers (vertex, index and constant
+memory the CPU writes, 4,300 windows, ~2 GB, in PC memory the card maps: "PC memory mapped" 5.6-6.3 GB with the
+upload and shared buffers). `VICTORY_PORT_POOL=1` (windows in place, off, not run) and `VICTORY_WINDOWS_BAR_MB` aim at them.
+So the RT frame (55.7 ms with 4.2 ms of RT on the card, sm 99 % in both) is bound by the same work as the rest, not by VRAM paging.
+
+Changes:
+- `Play-VIctory.cmd`: `VICTORY_CARD_BUDGET_MB=6800` (existing switch). The texture line, the sweep and the
+  reserves follow the budget, so the process holds near 8 GB and the RT arena is counted inside it.
+  Costs resident textures (the queue already left thousands waiting).
+- `VICTORY_TEXTURE_MAX_DIM=<texels>` (tiles.rs, off): levels over it are not held by textures made level by level
+  (no tiles, no upload, views start below). Opt-in; not run. Only textures the title leaves partly mapped or viewed from
+  level 0 are made that way, with `VICTORY_LEVELS_ON_DEMAND=1`.
+
+Measured (`quick` build, `RELEASE=1`, 60 s; the earlier numbers are release builds, so frame times do not compare):
+
+| Run | Switches | p50 / p95 / p99 ms | VRAM | PC memory mapped | RAM (private) / commit |
+|---|---|---|---|---|---|
+| vram-rtoff | launcher defaults, budget 6800 | 35.3 / 55.4 / 64.5 | 7.5 GB (was 9.0-10.4) | 5.4 GB | 17.4 (10.7) / 20.0 GB |
+| vram-rton | five BVH switches, MIN_FPS=1; **a build ran during the measure** | 48.4 / 120.7 / 227.2 | 8.6 GB (was 11.0) | 5.6 GB | 18.9 (12.0) / 23.0 GB |
+
+Slot-shown copies and idleness (2026-11-27, read from the code, not run): a shader picks textures from the
+heap by a computed index and nothing on the CPU sees that read; `used` of a copy is stamped only by the pass
+over written slots and by table reads. So "idle" is not known for a copy a title slot shows, and the sweep
+must not null its slot (a texture in view would go blank). What is safe: dynamic slots (up to 2^20 in a ring)
+are made by the list that takes them and given back after its submission, but kept the host texture until
+reused, so the census counts them as "shown by a descriptor slot". `VICTORY_SWEEP_SLOT_SHOWN=1` lets the
+sweep drop those (a slot seen free with the same texture twice, a ring's round apart; descriptor made null,
+host texture retired behind the submissions). Not run; the memory line says how many it let go.
+
+RT on stays 2.5 GB under the 11.2 GB budget. The frame figures of both runs are not a verdict (quick build, the RT run
+polluted); the RT-off p50 against 32 ms of release runs needs a release A/B.
+
+## The held budget turned buffer copies down; the arena's room is kept instead (RTX 4070 SUPER, 2026-11-27)
+
+The launcher's `VICTORY_CARD_BUDGET_MB=6800` above is gone again. With ray tracing on the card still had 9.1 GB in use
+against it, so `shadow::card_room_for` refused every card copy of a title buffer asked for after the world's first frame
+(704 turned down, 200 MB), and the compute passes that read those buffers read PC memory over the bus.
+
+| Run | Budget | Card's frame | One of the builder's dispatches | Buffer copies turned down |
+|---|---|---|---|---|
+| rt-p4 (13:53) | 10,931 MB (system) | 28.4 ms | 0.15 ms | 0 |
+| out-base (15:28) | 6,800 MB (held) | 71.7 ms | 22-42 ms | 704 |
+| st2-load | system | 41-43 ms frame in the window scene | 0.15 ms | 0 |
+
+Without the held budget and with nothing else the card stood at 11.0 GB of 11.1 (st1-fill, 3 fps while pipelines were
+also being made): the texture queue fills to its line and the by-address arena then takes 0.8 to 1.3 GB with no room
+test. `VICTORY_CARD_ROOM_FOR_ARENA=1` (launcher default; `memory::arena_room_kept`) has the queue and the sweep count
+the arena's chunks not made yet as used. Run auto1-1127-1650 with it: 9.9 GB in use of a budget of 11.1, no buffer copy
+turned down, 320 MB still kept for the arena and 1,995 MB for targets at the end. Its frame time (p50 65.9 ms) is no
+verdict: 600 pipelines were still being made through the measure, quick build.
+
+`VICTORY_PIPELINE_SAMPLER_TABLE=1` is a launcher default too: st2-load loaded 2,263 pipelines from the library and made
+246, where runs without it made 1,000 to 1,600 every time (those with static samplers are not stored); no draw was
+refused for its sampler table.
+
+## Frame generation on, no pipeline made outside the library, and settles outside the lock measured (RTX 4070 SUPER, 2026-11-27)
+
+Quick diagnostics builds, ray tracing on, the open world, launcher defaults plus what each row names.
+
+| Run | What | Result |
+|---|---|---|
+| fg1-1127-1703 | `VICTORY_FRAME_GEN=1`, sampler tail 512, `VICTORY_SAMPLER_SUBRUN=1` | 42.8 frames shown for 21.5 rendered; 91 stages left static, 90 pipelines made outside the library (tail 256: 338 and 325) |
+| fg2-1127-1710 | + `VICTORY_FRAME_GEN_UI=1`, tail 1024 | the planes' size warning gone, 2.00 shown per rendered; 644 slots used, 0 static, 0 made outside the library |
+| lock1-1127-1716 | `VICTORY_AB=20,VICTORY_SETTLE_UNLOCKED` | off 52.3 / 51.5 ms median, on 51.9 / 51.1: noise |
+
+`VICTORY_SETTLE_UNLOCKED` stays off: the new line says only submissions hold the submission lock (16 a frame, 33.7 ms),
+settles 0.0 ms, and the submitting thread never stands with an empty line. Its 50 ms frame is its own work (18 ms user,
+8.6 ms kernel in submissions), not a wait for someone else's lock; the card is not the limit either.
+
+## Windows left in the PC's memory, and `VICTORY_WINDOWS_ROOM` (RTX 4070 SUPER, 2026-11-27, read from logs and code, not run)
+
+Where the card reads the PC's memory with ray tracing off (runs gpu1, gpu2, vram1 of 2026-11-27; 20.8 / 20.3 / 21.4 fps,
+rxpci 4.0 / 4.0 / 5.2 GB/s, sm 91-97 % at 75-85 W): the copies' own traffic is 36 MB a frame up and 40 MB fetched, so
+about 165 MB a frame of rxpci is shaders reading PC memory. The heaps that shaders read in the PC's memory:
+
+| Memory | Size | Read by shaders | Bus a frame (estimate) | Source |
+|---|---|---|---|---|
+| Windows outside buffers with no card side | 2,034 MB alive in 4,382 windows; 0.7-0.9 GB of them without a card side | vertex, index, constants of the title's allocator | most of the 165 MB | copystat memory line: host copies 2,571-2,604 MB alive, 1,703-1,941 MB with a card side |
+| Title buffers over the cap or turned down | 0.1-0.3 GB | compute passes | tens of MB | same line, `no card copy` lines (none logged in these runs) |
+| Upload buffers (list scratch, sends) | 123 MB scratch, 47 chunks spare | copy engine, a few root constants | small | memory, what holds it |
+| By-address arena (ray tracing) | 0.8-1.3 GB | rays | on the card unless `VICTORY_MEMORY_CARD_MB` or the room refuses it | `memory.rs`, `shadow::by_address` |
+| CPU sides of card copies, readback, shared scratch | 2-3 GB | the CPU, not shaders | none | |
+
+`VICTORY_CARD_WINDOWS_MB=2048` alone (gpu2) changed nothing: card copies went 1,703 to 1,941 MB, rxpci 3,964 to 4,010,
+because a window is refused once the card is past 80 % of its budget (9.4 GB of 11.0 there), and with ray tracing on the
+arena's chunks (830 MB and up) are counted against the same cap. `VICTORY_WINDOWS_ROOM=1` (off, read once, `shadow.rs`):
+only title windows count against the cap, the line is 97 % as for buffers, the texture queue keeps up to 1,024 MB for
+windows not made yet (`shadow::window_room_kept`), and the cap defaults to 18 % of the budget, at most 2,048 MB. Costs up
+to the same bytes of texture room. Not run: it needs an A/B against rxpci and the frame.
+
+## Write-behind pump (`VICTORY_DIRTY_PUMP=1`, `VICTORY_DIRTY_CHECK=1`; off by default; built, not run in the game)
+
+Not the refresh memo: the front refresh is not changed and asks nothing new. What moves is the copying. Dirty events
+(`dirty.rs`) are an epoch per 64 KiB cell, bumped where a block goes from clean-by-bits to maybe-written (`unpublish`,
+which every clearing of the `PUBLISHED` bit goes through, `wrote`, `landing`, `landed_beside`, the end of
+`kernel_writing`, every change of mapping). One thread (`victory-dirty-pump`, below normal, normal for the length of a
+copy) calls the existing `Shadow::update` on the last refreshed span of every window copy that no shader was ever
+declared to write, once its cells have had no event for `rest()` + 0.5 ms, and certifies the span if the guards then know
+it clean. The sampled check (1 in 64 certified spans copied anyway) stops the pump for good when it finds bytes to copy
+with no event since. Dekker flag `Shadow::pumping` keeps the pump's copy from running beside a first shader-write
+declaration (`Shadow::writing`). The test for it is `watch::dirty_tests` (a store between protect and copy, a resting
+block, every source of an event) and `dirty::tests`.
+
+Expected, from `submit-thread-design.md` (derived, not measured): 3-4 ms of the 7 ms the submitting thread waits in a
+front flush, if the pump takes 70 % of the refreshes that copy. Bar for keeping it on: 3 ms median in a paired in-run A/B
+(`VICTORY_AB=2,VICTORY_DIRTY_PUMP`, `VICTORY_FRAME_INTERVAL_US=8333`), no `missing events` in the pump's line, and no rise
+in the port-6 fault count that costs more than it saves. Note the title's threads pay a fault and a `VirtualProtect` for
+
+Review fixes (same switch): a span the pump cannot certify (foreign, absent, aliased or open blocks) is copied again
+only for an event newer than the one read at the end of the last such copy, or after 64 quiet times, and the wait
+between copies doubles (the pump's own failed covers raise events, read in at the end of its copy). A certified span the
+title writes again within 50 ms of its certificate twice in a row is left to the front refresh for 250 ms; the pump's
+line counts those second faults ("written again soon after"), the hot and stalled visits, and the events of title
+memory. A shader-write declaration by any path (`Shadow::writing`, the picked views too) sets `declared` before waiting
+for `pumping`; `pumping` is cleared by a drop guard; the pump's copy runs its `wide` jobs on its own thread (never in
+the shared queue); the pump takes normal priority for every lock it holds (the copies' list, `memo`, `pending`).
+every block the pump guards that the title then writes again.
+
+## Submission groups prepared beside each other (`VICTORY_PREP_WORKERS`, `VICTORY_PREP_MODEL`)
+
+Status: step 0 and the pieces under the concurrent part are in; the dispatcher that prepares a group on another thread is
+not. Nothing here is measured yet. Design: submit-thread-design.md, "submit groups concurrently with per-group commit
+tickets". Code: `host/prep.rs` (model, tickets), `shadow::Prep` (the number and snapshots of one preparing, in place of
+two process globals for a thread that has one), `watch::alongside` (askings with numbers of their own beside each other).
+
+`VICTORY_PREP_MODEL=1` (or any `VICTORY_PREP_WORKERS` above 1; A/B-able): per group the thread times seven sections of
+`Host::submit` (head: lock, card-step plan, waits for flights; asking; stale pass; refreshes ahead of the steps; the steps,
+fills and last refreshes; snapshots and picked declares; sync list and send) and judges the group against the one before it
+by the design's static admission test (another queue, a wait not met at the join, steps that write title memory in either,
+reads of what the one before writes, refreshes still to come). The frame line "model: X -> Y ms" replays the measured
+sections with 2 and 3 workers in the order `submit` runs them: the head first, in group order (after the group before was
+sent when the group is not admitted), then the asking and the refreshes ahead of the steps as the only sections that overlap
+groups before, then the stale pass (T-C), the steps and declares as one serial chain (T-B holds the whole walk of the steps),
+then the send (T-D); a worker takes a group when the one k before has been sent. The design stops if Y is above 25 ms.
+Read it with the "prep model" lines beside it.
+
+`VICTORY_PREP_WORKERS=2`: the groups still go one at a time, but each takes its tickets in order, with its own `Prep` and
+its asking standing beside others' (the per-range numbers). The result must be the serial run's: A/B against 1 should be
+neutral; a difference is a bug in those pieces, not a gain.
+The group's number is taken with the submission lock held (submit is called from title threads, the lane and the present
+thread: a number taken before the lock would not be lock order, and a later group could wait at a gate for an earlier one that
+waits for the lock). With the dispatcher the numbers must be issued by the one thread that dispatches, in the order it takes groups.
+
+Not written, in the order it is needed: (1) virtual declares, `Shadow::update_around(extra_busy)`: a later group's refresh
+of a host copy must skip the ranges an earlier group's shaders are about to declare (their declare is at T-B, after);
+(2) the plan of card steps (T-A) reads the flights of the group before, so it comes after that group's send, and `run_deferred`
+declares ranges while it walks steps (T-B is the whole walk until those are lifted out of it); (3) the flight goes into
+the line in `send_late` after `submit` returns: T-D must cover it; (4) the dispatcher in `queue/behind.rs` with k
+worker threads, spin-then-park hand-over (`Tickets` has the gates) and `wide_threads() / k` of the pool for each.
+
+## VICTORY_ASYNC_COMPUTE: the title's compute queues on a real compute queue (+0.6 ms, off)
+
+Off by default, read once, live-toggleable; needs the late wait and is a no-op with `VICTORY_THIN=1`. Code and switch doc: `crates/victory-gpu/src/host/async_compute.rs`.
+
+The title's compute queues have so far been run on the one direct queue. With the switch, a title list recorded for a compute queue is recorded as a D3D12 COMPUTE list (the list type must equal the queue type; `examples/list_type_probe.rs` shows both mismatches remove the device) and executes on a compute host queue, with fences between the queues for every hazard the layer makes: textures, the card's hash chain, our steps, tile mappings, memory values. A copy queue retires flights so `host.fence` stays monotone. Moves of textures out of drawing states go to a direct handoff list; compute lists use compute states only. Lists the compute queue cannot take (depth plane twin pass) fall back to direct, sticky.
+
+Why it differs from `VICTORY_UP_QUEUE` (0.00 ms): that moved uploads to a copy queue, which only added a hop for bytes the card already waited on. This moves work the card executes (compute), so it can overlap with the direct queue's drawing; the stats line "async compute per frame" shows title compute calls and their share, waits by reason, handoffs.
+
+Measured on 29/11 (ac2, 37 pairs, works with `VICTORY_THIN=1` since): +0.62 +-0.19 ms p50, submit thread +0.43. The title sends 21 compute submissions (38 lists) a frame, only 11 of them with no wait of their own; our steps on the card add 25 to 30 waits between the queues, and following what the queues share turns `VICTORY_RECORD_BEHIND` off (submit thread 25 ms against 20). To be worth it, the steps of a compute submission would have to be recorded on the compute queue too. A compute list must not be given `PIXEL_SHADER_RESOURCE` as a state (the first run closed lists as invalid by that). Not done: title fences are not mirrored on the GPU; DLSS in compute lists stays with the title's FSR.
+
+## `VICTORY_SHADER_HOT`: fewer barriers and handle loads in the translated programs (2026-11-27, not run on a card)
+
+A census of the translated programs (the translate command, host waves of 32, every program through `dxil.dll`) showed
+where a heavy compute program spends its instructions: group barriers around the exchanges of the two host waves of a
+console wave64 program, and descriptor heap handles made again in many blocks. `VICTORY_SHADER_HOT` (off, read once,
+`emit/mod.rs`; bits 2 fused first-lane exchange, 4 exchange slots taken in turn, 8 handle hoisting, 16 barriers between
+LDS stores of constants; `1` is all) cuts them. It is a translation switch (the shader cache keys on it), so a run
+compares it with another run, not with `VICTORY_AB`. Measured: statically, 5,361 group barriers in the translated
+programs fall to 3,414 (2,849 programs, every variant validated, the same three mesh programs refused as before); with
+the switch unset the DXIL is byte for byte what it was. Run on the hardware device: the chained first-lane reads give
+the console's values in every form (`chained_first_lane_reads_give_the_consoles_value_under_every_hot_cut`). Not
+measured: the milliseconds on the card. Not done: scalarising SGPR-derived values (the host has no scalar unit to
+give; the uniform values already come from root constants and are not recomputed per lane).
+
+## `VICTORY_HEAP_KEEP_FREE`: descriptor-slot resources held without a mutex per slot (not run in the game)
+
+Profile prof2-1128 (ETW, 15 s in the world) put 6.4 % of the list threads' samples in locking the per-slot mutex of the
+descriptor heap's kept resources, 1.5 % waiting and 1.1 % unlocking. With the switch on (read when a heap is made, so it
+cannot flip live) a slot is one atomic pointer: the same resource again is a load, a change is one swap. The recording
+path's "does the slot hold something" check (`kept_present`) is a plain load and takes no lock; the heap-wide pin mutex is
+for the free-slot sweep and diagnostics only. Known cost: while the sweep has a slot pinned, a writer to that same slot
+misses its fast path and the pinner retires its reference on put-back (once per freed slot per sweep). Estimated saving:
+the 9 % of list-thread samples above, less the retire pushes; not measured. To measure: `VICTORY_AB=2,VICTORY_HEAP_KEEP_FREE`
+cannot flip it live, so compare two runs' stats lines (sweep microseconds, retirements).
+
+## Deciding "nothing changed" cheaper (`VICTORY_CLEAN_FAST`, 2026-11-29; A/B measured, default still off)
+
+Profile of a 15 s walk in the world (prof2-1128-0019, 96 s of CPU on all threads): `known_new`
+1.3 % of all samples, `watch::nothing_new` 0.8 %, btree walks of the journal's notes the most
+of the rest, `kernel_written` (`GetWriteWatch`) 0.5 %, `stale_of` 0.6 %. The kernel asking is
+the question itself and stays. `VICTORY_CLEAN_FAST=1` (off by default, flips in a run with
+`VICTORY_AB=<s>,VICTORY_CLEAN_FAST`): a flush's spans are told from each copy's last answer
+(the memo of `VICTORY_REFRESH_MEMO`, whose threads' questions fell from 9 to 0.5 ms a frame)
+in runs of 32 under one look at the journal on the threads, and in a small flush on the
+submitting thread under one look for all its spans, without asking the memo of a large
+flush's spans on the submitting thread first (what made the memo cost it 1.9 ms). The memo's
+look at "was a page noted since" reads one load per 256 KiB (`RECENT_GROUPS`) in place of one
+per 4 KiB, for spans up to 4 GiB in place of 256 MiB.
+
+Two `quick-diag` 60-Hz/no-frame-generation captures alternated the switch every 2 s
+within each run, in the same process. `scripts/capture/abfx.py --bracketed` takes an
+ON phase minus the average of its immediately preceding and following OFF phases,
+after rejecting phases with fewer than 5 frames or more than 10% difference in draws.
+In `ab-clean-fast-1129-0939`, 52 comparable triples gave a median **-0.72 ms**
+in p50 (35/52 better), p90 **-1.75 ms**, p95 **-1.63 ms** and p99 **-1.88 ms**.
+In `ab-clean-fast-repeat-1129-0949`, 54 triples gave **-0.62 ms** (40/54
+better), p90 **-1.88 ms**, p95 **-2.70 ms** and p99 **-6.05 ms**. The fixed
+capture windows contained only 29 and 30 qualifying triples, respectively.
+These are *medians of paired phase-percentile differences*, not the run's p95/p99
+or a proof of uninterrupted smoothness. Whole-run p50/p95/p99 was
+35.7/58.3/87.7 ms and 34.5/66.5/124.7 ms, with 6 and 11 world freezes.
+The two runs had different median draws (6323 versus 4626), and the second
+included an allocation-free `shown_already` change in `xmem.rs`. They confirm
+the sign of the *in-run* effect but cannot be compared as separate baselines.
+The ~0.6-0.7 ms p50 gain is below the 1 ms integration bar; the switch stays
+off by default. Causes of world freezes remain in kernel address-space
+mapping and landing/write-watch contention. Do not describe the switch as a
+60-FPS or freeze fix.
+
+## Claim waits parked instead of yielded (2026-11-28, not measured in a run)
+
+`VICTORY_CLAIM_PARK=1` (off by default, A/B-able in diagnostics builds): a thread that does not get a
+block's claim after 64 spins (`watch::bits::Claims::wait_for`) waits on the claim's word
+(`WaitOnAddress`, 2 ms cap) and the holder wakes it when the claim is let go, instead of
+`SwitchToThread` in a loop. Profile prof2-1128-0019: that loop is `ZwDelayExecution` under
+`Claims::wait_for`, 1.0 % of the title threads' samples (~0.29 s CPU over 15 s) and 1.8 % of
+`victory-heap-sync`'s; those samples go away, and the waiter no longer takes a core while the holder
+(often itself ready, waiting for a core) runs. Not yet run in the game: whether the wake latency costs
+the title's fault more than the spin saved is for an in-run A/B (`VICTORY_AB=2,VICTORY_CLAIM_PARK`;
+the port-6 line counts the parks). Not done: bigger unguard granularity for blocks that fault every
+frame (`VICTORY_GUARD_HOT` already rests them longer) and batching re-protection off the title's thread.
+
+## Smooth Motion (driver frame generation), `victory smooth-motion on|off|status`
+
+Sets NVIDIA's own frame generation for `victory.exe` in the driver's per-application settings, through NVAPI.
+No `VICTORY_*` switch: nothing in this process changes, and the launcher and `play` never call it. The settings
+stay in the driver until `off`, and the profile goes by file name, so the copy `capture.sh` runs at
+`runner\victory.exe` gets the generated frames too. Run `victory smooth-motion status` before a measurement
+(60 fps, no frame generation) and `off` if it says on. Compiled and unit-tested only; never run against a
+driver, and the delete call id is the least checked. `off` deletes the exe's two settings, so a global Smooth
+Motion setting in the driver's base profile would still apply.
+
+## Freeze classes across four recent runs (2026-11-27, freezes)
+
+84 "freeze over" lines in `v2-1127-2257`, `ab-spread-1127-2307`, `ab-ask-1127-2311`, `dt-fix60-1127-2245`
+(count of freezes naming the phase / ms summed in the 50 ms looks): `streaming: a request` 224 /
+75 s (dstorage workers, background, not what the frame waits on); the present waiting for the one
+before 32 / 24.7 s (the consequence); the title's `CopyPageMappings` 45 / 17.0 s and
+`XMemMapPhysicalPages` 30 / 7.4 s (streaming threads: the address-space lock and the remapping
+lock, not CPU); `new memory: MakeResident` 46 / 11.1 s (list, submit, view threads); heap views
+9.4 + 13.4 + 7.6 s (first pass, see above); landing read-backs 4.4 s.
+`MakeResident` counted 111,000 calls and 37.7 s in 4.5 minutes (`ab-spread`), 125,000 from list
+uploads (`HostList::upload`: the zeros of a new texture's levels and the source of buffer to
+texture copies, one committed buffer made, made resident and mapped for each). Added
+`VICTORY_UPLOAD_POOL=1` (off): those buffers are kept in power-of-two classes (64 KiB to 16 MiB,
+256 MiB held) when their list is reset and given to the next ask; the stats line says how many came
+from the pool. Not yet run in the game. The `CopyPageMappings` / `XMemMapPhysicalPages` cost is
+the address-space lock behind the guards and the driver (see `VICTORY_MAP_LEAN` above); no change.
+
+## New card memory waited for, and the idle list pool (RTX 4070 SUPER, 2026-11-28)
+
+Runs at 60 without frame generation, `QUICK=1 AT=150 MEASURE=300 VICTORY_STALL_LOG=1`, diagnostics builds.
+
+- Every buffer we make is made not resident, then made resident and waited for until mapped (`host.rs` `resident`, `mapped`). In upbase-1128-0432 that was 214,000 waits and 60.5 s in a 7 minute run, the longest 636 ms. The diagnostics counter "new memory waited for, by where it was asked for" names the places: about 180,000 came from the buffers each host list makes for itself (the indirect budget in shared and in card memory, the batch buffers), and the list uploads were only about 38,000.
+- The lists were made again because the idle pool was full. `limited_host_ram` (32 GB or less, this PC) held it at 128, and a frame's burst of lists given back went past it: 43,405 let go in the run, each made again with new buffers. `VICTORY_IDLE_LISTS_WIDE=1` keeps 512 outside critical commit (the bytes cap is unchanged; a list let go gives the driver's memory nothing back). wide1b-1128-0522: 78 let go, mapped-memory waits 27.1 s to 9.4 s, p50 31.4 to 30.3 ms, p95 39.9 to 40.2, p99 51.2 to 49.1, max 83 to 77. In-run A/B idlewide-1128-0500: median -0.30 ms over 134 pairs (82 better), p90 -0.05 (the off phases trim the pool back, so the A/B shows only part of it). On by default in the launchers.
+- `VICTORY_UPLOAD_POOL=1`, also with the shared write-back buffers of `CARD_STEPS=2` pooled (up1-1128-0440, up1skip-1128-0448), took 100 of 20,000 list uploads from the pool and did not move MakeResident a second (558 to 585): when a list's deferred work was dropped, its card steps' fills still named the buffer, so it counted two references and was freed. With the steps let go first, pool2-1128-0606 took 19,976 of 20,000 from the pool and the waits for mapped memory went from 9.7 to 1.0 s (p50 30.3 to 29.8 ms, p99 48.6 to 48.2 against spare1-1128-0554). On by default.
+- The spare 4 MiB scratch chunks were held at 128 MB on the same PCs (`SPARE_MOST`, 1 GiB elsewhere): 88,500 made in 7 minutes, about 840 MB of new upload memory a second, each made resident and waited for. `VICTORY_SPARE_CHUNKS_WIDE=1` keeps 512 MB: abspare-1128-0545 median -1.70 ms over 121 pairs (110 better), p90 -4.30; spare1-1128-0554 against wide1b-1128-0522 waits for new memory 135,000 (37.8 s) to 46,000 (15.3 s), max frame 77 to 64 ms, slow copies 105 to 59. On by default. What is left of the waits: about 12,700 unordered-access buffers, and 65,000 read-back buffers made one per copy back (`texback.rs`, `list.rs` `read_back_buffer`).
+- `VICTORY_COPY_SKIP=1` cut the time spent recording format-changing copies (twin and alias) from 23-29 ms to 3.4-9 ms a frame, but two of three runs with it had one 450-550 ms freeze in the window that runs without it did not have (skip1-1128-0325, skip1c-1128-0347). Off until that freeze is explained.
+- `VICTORY_PIECES_PHSO=1` (depth bias, alpha to coverage and constant blend factors read from pipeline pieces, layouts checked against the console's own offline pipeline serializer): the depth-bias refusals went from 4 to 0 and nothing else moved (phso1-1128-0530: dropped draws 236 a frame in both, same picture of the lit cell). The depth-bias scale per depth format is a guess, so it stays off.
+- Slot 0x218 of the device is the console's "make a compute pipeline from pieces". It is implemented; the launchers refuse it with `VICTORY_PIPELINE_PIECES_ONLY=graphics` because it once gave a grey world.
+
+## Compute pieces against the console's serializer (2026-11-28, translator only, not run in the game)
+
+Question: why did compute pipelines made from pieces (`VICTORY_PIPELINE_PIECES=1`, device method 0x218) give a grey
+world, so that the launchers set `VICTORY_PIPELINE_PIECES_ONLY=graphics` and the title goes without them. The calls are
+not a handful: 2,048 to 4,095 per run (graphics, 0x1c8: about 25,000).
+
+What was checked. Compute shaders of our own (47 of them: 20 older ones of the compiler corpus and 27 built for this, over
+`numthreads` from 1x1x1 to 1024x1x1 and 1x1x64, group-shared memory of 4, 16 and 32 KiB, root constants first and last,
+root descriptors, tables, a static sampler, 3D and array views, wave intrinsics, a counter, descriptors and samplers
+loaded from the heaps) were built with the console's offline compiler and put through its pipeline serializer
+(run outside the tree, on a null GPU), which writes the four pieces of method 0x218.
+Each result was compared with the container it came from: our reader of the pieces (`native::pieces::compute`) against
+the container's own native program, field by field, and then both through `emit::translate`.
+The files and scripts live outside the tree.
+
+Confirmed, no mismatch: the packet layout of `compute()` (sides at +0x0c, flags at +0x12, RSRC1 at +0x14, RSRC2 at +0x18;
+the compiler's own report names words 0 to 4 PM4 header, version and signature, program address (zero), thread x and y,
+thread z and wave32, so the flag is bit 4 of the u16 at +0x12; 24 of the 29 `ACCC` compute containers of the title's book
+have it set, the serializer's pieces from our shaders never did, because the compiler cannot be asked for wave32 here);
+user SGPRs (bits 1-5), the group id SGPRs (7-9), thread id components (11-12), LDS in 512-byte granules (15-23, 4, 16 and
+32 KiB came back exactly), VGPRs in granules of 4. The metadata (tag 0x403, records from +0x18, the 0x43 record's hash)
+reads as the container's records; the program key (`program_of_pieces`) equals the container's `HASH` digest in all 47,
+so the hash lists and the book match a compute pipeline from pieces by its program. In 42 of 47 the translation from
+pieces is byte for byte the container's (the other 5 are refused the same way by both: `image_sample_c`,
+`image_gather4_c_lz`, `image_get_lod`, an address loaded from memory, scratch). Differences that change nothing in the
+translation: the VGPR count (granules, 8 against 5), 40 bytes of trailer after the code (a dword 0x8001 and zeros), and a
+layout of one entry for a table parameter where the container has one a range.
+
+The mismatch. Heap pointers. The container's layout has a `ResourceHeap` entry for a program that loads descriptors by
+index (`ResourceDescriptorHeap[i]`) and a `SamplerHeap` entry for one that loads samplers (`SamplerDescriptorHeap[i]`);
+the pieces' records name neither. 1,649 of the 2,763 compute programs of the title's containers in the book of earlier
+runs have the first, 1,173 the second. Both are the last user SGPRs in all 2,763 (sampler heap the last; resource heap
+the one before it, or the last without a sampler heap), and in the pieces from our shaders with either or both. The
+records do mark the loads: a 0x42 record with byte 8 = 2 (1 for a view bound through a table or a root parameter), byte 9
+the class (0 SRV, 1 UAV, 2 CBV, 3 sampler), byte 10 the resource kind, bytes 4-7 the code offset. What the reader did with
+that, per shader (b1, b5, b6, b7, b9 of the set above):
+- no `ResourceHeap` entry: the heap's base is unknown to the translation, which is refused ("an address with two computed
+  terms"); a sampler heap in a compute program was refused outright. So a bindless compute program from pieces never
+  translates, and a pipeline of it is refused at creation (`VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1`) or handed out
+  and dropped at its first dispatch. About 60 % of the title's compute programs are of this kind;
+- a root constants parameter that comes last before the heap pointers was sized to the end of the user SGPRs
+  (`size_constants`), so it took the pointer for a constant (5 dwords against 4, 3 against 2).
+
+This is a candidate for the grey world and not a proof of it: with the bindless passes missing and the others running, a
+frame has some of its compute passes and not their producers. Nothing here ran in the game.
+
+The fix: `VICTORY_PIECES_COMPUTE_FIX=1` (off by default, read once through `asked_for!` in `victory-gpu` `pipeline/pieces.rs::compute_container`, so it joins `VICTORY_AB` in a
+diagnostics build, and passed to `native::pieces::compute_with`). A compute program made with it carries a flag in its part's head (bit 1 of the byte at +5, so
+the translation cache keeps the two apart), and its reader gives the heap pointers their entries from the 0x42 records:
+sampler heap at the last user SGPR, resource heap before it, a root parameter that reaches into them refused. With the switch
+on, the 47 shaders translate to the same DXIL as the containers (bindless ones included; user data, samplers and root
+bindings equal); unit tests: `compute_packets_read_as_the_serializer_wrote_them`, `heap_pointers_are_the_last_user_sgprs`,
+`heap_pointers_are_left_alone_without_the_fix`, `a_parameter_in_the_heap_pointers_user_sgprs_is_refused`. With the switch
+off the part's bytes and the reader are as before.
+
+The same for vertex and pixel programs: `VICTORY_PIECES_GRAPHICS_FIX=1` (off by default, read once per pipeline through `asked_for!` in `pipeline/pieces.rs::graphics_parts`, passed to `Graphics::vertex_with` and `pixel_with`). It sets the same flag in the part's head, and the reader gives the heap pointers the last user SGPRs (sampler heap the last, resource heap before it) after the checks that already keep the vertex program's s0-s2 free. Motivation: about 789 of 931 "does not translate" warnings in live-main-1128-1251 were "an address with two computed terms" (vertex 348, pixel 92) and "an address not from a root parameter" (pixel 341, vertex 8). Compiled, unit tests on constructed bytes (`graphics_heap_pointers_need_the_fix`, `graphics_fix_is_a_flag_of_the_part_alone`); not run in the game, and that a graphics stage keeps its resource heap pointer before the sampler heap's, as compute does, is carried over and not checked against a graphics container.
+
+Not verified: that the title's own 0x218 pieces (which this machine's runs only dumped, never kept) have these records and
+this order, or that compute from pieces is grey for this reason; the pieces of an `ACCC` payload (the serializer writes
+the NewBE program even from a container with only the other compiler's, so no ACO pieces were obtained); wave32 compute
+(never produced by the compiler here); scratch and `image_sample_c`-like programs, which both paths refuse; programs the
+title builds that none of the 47 resembles (indirect arguments, raytracing). The next step is a run with
+`VICTORY_PIPELINE_PIECES_ONLY` unset and `VICTORY_PIECES_COMPUTE_FIX=1` on one warm cache, in-run (`VICTORY_AB=2,VICTORY_PIECES_COMPUTE_FIX`, diagnostics build; it acts when a pipeline is made, so only pipelines made after a
+flip differ, and a cold phase needs a warm cache first) against the same build with the fix off, with the screenshot judged on the interior and the log's refusal tally ("pipelines from pieces: calls
+refused by reason") read first: compute refusals for "an address with two computed terms" should be gone.
+
+## Locks of the list threads left out, and fewer list threads (RTX 4070 SUPER, 2026-11-28)
+
+The profile of the player build (profnew) put about a third of the list threads' time in lock traffic: futex waits, `Mutex::lock` and `unlock`, and `Arc` counts. `VICTORY_HEAP_LOCK_LEAN` (branch `heap-lean`, not merged) gave each list thread its own memory of a texture's host copy and skipped the host-written set, the placed-texture table and the texture queue when nothing would change. In ablean-1128-0716 (in-run A/B, 60 fps without frame generation, 126 pairs) it left out 838,000 lock takes a frame and the frame moved +0.10 ms at the median (48 of 126 better, p90 +0.45 ms). The locks are taken often but are not where the frame waits. A hit still raises two reference counts on the same hot lines, so that part of the cost stayed. The patch is kept outside the tree (`heap-lock-lean-0ed9cd4.patch`).
+
+`VICTORY_THIN_THREADS` at 8, 4 and 6 in separate runs at AT=150 (thin8-1128-0644, thin4-1128-0652, thin6-1128-0700): p50 30.5, 29.9 and 29.8 ms, p95 39.4, 44.0 and 38.7 ms. The differences are under the 1 ms bar for separate runs, and 4 threads made p95 worse. The default stays at 8.
+
+## The console's core split, and short write-combined ranges sent back (RTX 4070 SUPER, 2026-11-28)
+
+`VICTORY_CORE_SPLIT` gives the last physical core to victory-submit and victory-send (level 2 also to the relay and the late wait) and keeps the title and our other threads off it, the way the console keeps one core for the system. It is read at load, so it was run separately at AT=150, MEASURE=300: cs0-1128-0741 p50 30.0, p95 39.1, p99 48.5 ms; cs1-1128-0749 29.9, 42.2, 50.1 ms; cs2-1128-0757 30.2, 41.6, 49.2 ms. The median did not move and p95 got 2.5 to 3 ms worse. On this PC the frame is short of cores, not of a quiet one, and taking a core from the rest costs more than it saves the submitting thread.
+
+`VICTORY_WC_NO_BACK_RANGE_KB` (a short declared range goes back to the title even inside a large copy) was flat in the A/B run 1128-0731: median 0.00 ms over 128 pairs, 63 better, p90 +0.25 ms. Both stay off.
+
+## Read-back and hash buffers used again, and what the relay waits for (RTX 4070 SUPER, 2026-11-28)
+
+Every copy back to the title made its own read-back buffer (`Host::read_back_buffer`, a committed resource made in the driver call on the recording or closing thread), about 65,000 a run. `VICTORY_READBACK_POOL` keeps them in the upload pool's size classes and hands one out again after its list was reset; a copy whose box does not cover the footprint exactly still gets a new, zeroed buffer, so the title never sees an older copy's bytes. Two in-run A/Bs at 60 fps without frame generation: abrback-1128-0812 (129 pairs) median -0.10 ms, p90 -0.30 ms, 73 better; abuav-1128-0835 (131 pairs) median -0.20 ms, p90 -0.10 ms, 80 better. 4.2 to 4.9 buffers a frame came from the pool and none were made. The gain is under the 1 ms bar but kept its sign in both runs, so the launchers turn it on. Slow twin and alias copies did not fall with it (35 against 37 over 2 ms in abrback), and the longest went from 6.8 to 3.6 ms.
+
+`VICTORY_UAV_POOL` cuts the copies' hash buffers from the card buffer blocks. Once the world is loaded only 0.1 to 0.2 such buffers a frame are made; about 80 % of `uav_buffer`'s 13,500 waits happen while loading (indirect batch and hash buffers). In abuav it cut none in the window and read -0.10 ms (noise). It stays off.
+
+The relay's long waits (25 of 68 long frames in stutter60e-1128-0154) are its own copy-queue fetch of the pieces shaders wrote, about 41 ms in those frames against 3.3 ms on average. At the same times victory-card-awake's tiny fence wait stood 402 ms, so the card or its scheduler stalls as a whole and the relay is one victim. Every relay wait is required: the title may read those bytes as soon as it sees the fence. The 8 freezes of abrback all fell in the first 25 s of the window, with the title's `CopyPageMappings` and `XMemMapPhysicalPages` and our synchronous `MakeResident` (up to 959 ms on victory-submit).
+
+## Everything that gained 0.1 ms, tried again (RTX 4070 SUPER, 2026-11-28)
+
+The owner asked for every switch that had shown a gain to be turned on. The five live ones were run together in abfast-1128-0950 (in-run A/B, 76 to 82 pairs each). Against abnight1-1128-0311 earlier in the night:
+
+- `VICTORY_POOL_CRITICAL_KEEP`: median -0.15 ms, p90 -0.10 (abnight1 -0.10). Same sign twice: on in the launchers.
+- `VICTORY_HOST_READ_WAIT`: median -0.10 ms, p90 -0.05 (abnight1 -0.10). Same sign twice: on.
+- `VICTORY_TITLE_RECORD_PRIORITY`: +0.20 ms (abnight1 -0.40). The sign flipped: off.
+- `VICTORY_CARD_GATHER`: 0.00 ms, p90 +0.70. Off.
+- `VICTORY_UAV_POOL`: +0.15 ms (abuav -0.10). Off.
+
+`VICTORY_THIN_THREADS` is read at load. With six list threads, thin6-1128-0700 measured 29.8/38.7 ms (p50/p95) and allon-1128-0956 (all five above on as well) 29.2/38.8 ms, against 30.5/39.4 (thin8-1128-0644) and 30.0/39.1 (cs0-1128-0741) with eight, all at AT=150. The launchers now use six. Each of these is under the 1 ms bar; they are on because the owner asked for every consistent gain.
+
+A design panel (five approaches, three judges, plan outside the tree) found about 2.7 ms of credible cuts in total on the present architecture: the submit thread's structural pieces (refreshes about 8 ms, write-watch asking 4.4 to 5.4 ms) and about 15 to 17 ms of the title's own card time stay. 16.7 ms needs the CPU to stop checking and copying title memory every frame, which none of the designs reaches.
+
+`VICTORY_LIST_SUMMARY` (what a list touches summed once at its close, host/summary.rs) was the first step of the design panel's plan and the largest median gain of the night: lsum60-1128-1004 -0.60 ms (35 of 45 pairs better) and lsum60b-1128-1010 -0.70 ms (46 of 59), with about 1,700 summaries used a frame and none made late on the submitting thread. p90 was worse in both (+0.10 and +0.60 ms). It is on in the launchers at the owner's request for every consistent median gain; the p90 cost is noted where it is set.
+
+`descriptor::host::tests::views_off_their_elements_get_a_copy_of_their_bytes` failed once in the workspace gates while a game was starting on the same card, and passed three times alone. A card test run beside a game is not a result.
+
+## Where the 60 fps frame waits: three probes in one run (probes-1128-1052)
+
+A quick-diag build on integ-main, launcher defaults of 28/11 plus `VICTORY_GPU_TIMING_LISTS=1`, at 60 fps without frame generation: p50 31.0 ms. It ran `VICTORY_AB=2,VICTORY_PULL_BOUND,VICTORY_BURN,VICTORY_CARD_BURN_US` with 71 pairs.
+
+- **CPU room (`VICTORY_BURN`, two spinning threads, 42.8 ms of CPU a frame):** median +1.40 ms, 55 of 71 pairs worse. That is about 0.7 ms per logical CPU taken away. CPU starvation is real but shallow. It is below the 1.5 ms per CPU the audit set before the descriptor redesigns are worth building.
+- **Card room (`VICTORY_CARD_BURN_US`, a 3.2 ms dispatch on 0.68 of the frames, about 2.2 ms of card a frame):** median +0.80 ms, 49 of 71 worse, p90 +2.3. About a third of added card time reaches the frame, so the card is partly on the chain.
+- **Per-list card time (`VICTORY_GPU_TIMING_LISTS`):**
+  - the direct queue is busy 23.96 ms a frame, 72 % of the time, over 208 lists a frame;
+  - the longest list takes 5.0 ms and holds the compute programs two of them, the latter the hottest program of the shader census.
+  - This is the first card figure taken without splitting submissions, and it says the card alone is above 16.7 ms.
+- **Refreshing bound runs (`VICTORY_PULL_BOUND`):** median -0.30 ms (noise). It left only 2.9 MB a frame as it was. The bytes are elsewhere: 28.7 to 32.0 MB a frame (4.9 to 6.1 ms) are taken into card copies that shaders write, which is the written-whole heap of the audit's first redesign.
+- **Consequence:** 60 fps needs the card cut by about 30 % as well as the CPU chain. Card work (the shader census's 1-2.5 ms, our own passes) is no longer "only after the CPU".
+
+## Declared writes bound by the title's protections (built, not run in the game)
+
+`VICTORY_DECLARE_BOUND=1` (off by default, A/B-able in a diagnostics build) cuts the ranges
+"under flights' shader writes" of a copy in the card's memory to the bytes whose allocation
+the title let the GPU write (console bits 0x2000 and 0x10000; 0x8404 is read-only, 0x2404 is
+written). The rest of the declared view, the title's constant rings in the same heap, is
+refreshed as a copy no flight holds, under the CPU side's lock, and the landing skips it as
+it skips anything noted to go up. The compare after a flight still covers the whole view and
+is the miss detector: `declared writes (...)` in the frame line counts bytes it found
+changed in a read-only class. The census (`VICTORY_DECLARE_CENSUS=1`, diagnostics builds)
+counts pages under flights with a shader write landed in 600 frames (a), fill sources the
+same (b), pieces fetched in granules not changed before (c), and by class and 64 KiB block of
+the big heap the bytes sent up, fetched, constant buffer reads and blocks both sent and
+fetched. Stop rule from the audit: (a) or (b) over 1 %, (c) at 1 piece a frame after
+warm-up, or blocks shared by shader and CPU writes means the coupling is real. The bit
+values are a reading, not a header: the miss counter is what tests it.
+
+## Pipeline pieces: refusals taken by default (2026-11-28, compiled and unit tested, not run in the game)
+
+Run base-b-1128-1344 (warm, main a56e617). The "calls=" figure of a pieces refusal is the index of the call that first logged it, not a count. Per reason:
+
+- Cull distances in `PA_CL_VS_OUT_CNTL` (bits 8-15 beyond the clip bits, e.g. 0x1400f00 with `SPI_SHADER_POS_FORMAT` 0x44), `DB_SHADER_CONTROL` EXEC_ON_HIER_FAIL / EXEC_ON_NOOP and a MASK_EXPORT_ENABLE with no mask channel (Z format 0 to 2) are read by default. Source: public radv register writes (`amd-pm4.md` A1 to A3); the consumers are the vertex signature's `SV_CullDistance` rows and the pixel part's `DB_SHADER_CONTROL`, which translation reads only for DEPTH_BEFORE_SHADER and Z_EXPORT_ENABLE. Off with `VICTORY_PIECES_PUBLIC=0` (it was `=1` to turn them on). A real mask export (Z format 3, 7, 9) stays refused.
+- Input element word 0 (semantic index, captured 0 and 1 on two elements of one name) and word 2 (slot, captured 1 to 8 with offset 0) are read by default, as D3D12's element description orders them. The index goes to the vertex signature rows and the host's `SemanticIndex`, the slot to the part's fetch records and the host's `InputSlot`. Words 4 and 5 (class, step rate) stay refused, as does a duplicate name and index. Off with `VICTORY_PIECES_ELEMENT_WORDS=0`. Risk: a title that draws a slot above 0 without binding it (the host binds what the title's own vertex buffer call gave).
+- Not settled, still refused: `SPI_SHADER_COL_FORMAT` UNORM16_ABGR (5) and SNORM16_ABGR (6) (the lowering has no `v_cvt_pknorm_*`; the captured 6 goes with an R16_UNORM target where the public driver picks 5); `SPI_PS_INPUT_CNTL` FP16_INTERP_MODE (the register is clear, how the title packs the vertex side is not); a stage in the first extra slot (+0x68; the public sources do not name the stage and the translator has no hull, domain or geometry stage).
+- Dual-source blending (`CB_BLEND_CONTROL` 0xe0010f01, One + Src1Color) decodes and maps (`VICTORY_PIECES_DUALSRC=1`), but the host keeping `SV_Target1` beside one bound target was never run in the game, so it stays a switch.
+## VICTORY_WAIT_RESIDENT=0 (28/11, freeze-prof-1128; corrected 28/11)
+
+Single runs of about 90 s with a 20 s window, with ETW on, no `AT`, no `VICTORY_AB`, and 2,200 to 32,900 pages/s of paging. Between runs of one configuration p99 moves from 54 to 69 ms, so differences inside that range are noise. The numbers are kept as measured; the conclusions drawn from them earlier were not proven.
+
+- Baseline (WAIT_RESIDENT=1, then default): p99 57.2 ms, max 211.0 ms, 4 freezes (MakeResident 906 ms, VirtualProtect 53 ms, XMemMapPhysicalPages 101 ms).
+- WAIT_RESIDENT=0 (freeze-nowait-1128-1128-1746): p99 54.2 ms, max 59.6 ms. Those figures hold only inside the 20 s window. The watchdog writes two lines per freeze ("frozen" and "freeze over"), so the earlier "2 freezes" was one freeze counted twice: **1 freeze, 1,109 ms, during loading** (at 37 s, world from 42 s), outside the window. Its longest phase is "a present waits for the one before it to be sent" (976 ms), which is the consequence of what sits under it, not a cause.
+- The MakeResident freeze did not appear in this run. One run does not prove it is gone.
+- The default stays 0 in Play-VIctory.cmd, play.rs SETTINGS and play-foxhound.ps1 until an in-run comparison shows otherwise.
+
+## Combos tested over WAIT_RESIDENT=0 (28/11, freeze-prof-1128; corrected 28/11)
+
+Same caveats as above: single runs, ETW on, no in-run A/B. "WAIT_RESIDENT=0 alone is the best" is not proven.
+
+- Count "freeze over" lines only. Real counts: freeze-nowait 1 (load), freeze-async 5 (2 load, 3 world), freeze-nowaitpresent 7 (1 boot, 5 load, 1 world). The "11", "13", "15", "25" freezes quoted earlier were probably counted over both lines per freeze, or came from other scenes; they were not recounted and are not comparable.
+- HEAPS_ON_CARD=1 (p99 69.1) and REFRESH_SPLIT=1 (p99 57.7) are already the launcher defaults, so these runs are the same configuration as the base. They show the noise between runs (p99 54 to 69 ms), not a regression.
+- ASYNC_SUBMIT=1 does nothing with VICTORY_THIN=1 (code), so its p99 78.5 and its freezes are noise.
+- JOIN_PARTS=0 (p99 43.5) ran another scene: 2,169 draws against about 6,000. Not comparable.
+- A p50 of 37.0 ms as the base came from a 6,000 draw scene with PROFILE=1; the 30 ms runs had 4,400 to 4,930 draws and no ETW.
+- SUBMIT_FRAMES=2 (p99 58.7), PORT_POOL=1 (p99 80.4), THIN=0 (p99 103.7), LIGHT_REFRESH=0 (p50 61.4) and DIRTY_PUMP=1 (p99 266.2) are single runs; none was repeated, so none is shown to be worse than the base.
+- "The remaining freeze is architectural" was not shown. Each freeze names a different phase under the present wait: CopyPageMappings, the heap pass for textures, new card memory taken, landing read-backs and "landing: fetching pieces" with the host's Present for equal times (1,124 and 1,679 ms in the world). report.py now lists boot, load and world freezes with their three longest phases, and `BASE_DRAWS` marks another scene.
+
+## Title's CopyPageMappings / XMemMapPhysicalPages against the landing (A2, 28/11)
+
+Freeze logs freeze-nowaitpresent-1128-1128-2011 and freeze-async-1128-1128-1751: the title's mapping thread stands in "the title's CopyPageMappings" 150 to 707 ms, and `victory-relay` stands in "landing: read-backs, telling the title" for the same time. The mapping thread is "waiting for a push lock" (kernel wait reason 28, the process's address-space lock), never on one of ours; the relay is in no named kernel wait.
+
+Lock chain: the mapping call holds `watch::MAPPING` for writing (`title_memory_remapping`) and `xmem::PHYSICAL` across its system calls (unmap, cut, map, commit). The relay's texture read-backs (`texback::land`, the ocean's height maps every frame) take `MAPPING` for reading, so they wait for the whole change; every fence signal the title waits for sits behind them in the line. The kernel lock itself has other holders (guards' protection changes, write-watch asking, DirectStorage); which one is not known until a log with the new phase names names it (xmem system calls, the views' lock, the mapping lock, the read-backs' tickets, each step of the landing).
+
+New: always-on phase names for those waits; `VICTORY_REMAP_LAND_LATER=1` (texels of a read-back that meets a change of mapping are kept and tiled by the next landing, in order; off by default; not run in the game); `VICTORY_MAP_SAME=1` now skips identical remaps in `XMemMapPhysicalPages` and the page-mapping copies too (was `change` only; not run in the game, and how many calls are identical is not measured).
+
+## Pipeline pieces: 16-bit half and the extra stage (2026-11-28, compiled, not run in the game)
+
+- `VICTORY_PIECES_FP16_HALF=1` (load time, off by default) reads `SPI_PS_INPUT_CNTL` FP16_INTERP_MODE with ATTR0_VALID alone (captured 0x1080003, the radv `float16_shaded` value) as one 16-bit row of four low halves, no second row; ATTR1_VALID alone stays refused. Which half the title's vertex code leaves its channel in is not confirmed by an oracle, so the switch stays off until a run shows the parameter right.
+- The 11,000 or so refusals "stage in the first extra slot (+0x68)" have no vertex stage: by elimination (D3D12 has no vertex-less graphics pipeline but the mesh one; the title has 666 mesh against 241 vertex programs; the packet's fixed block is 0x170 bytes, as the console's serializer gives for a pipeline with a geometry stage, against 0x11c for vertex and pixel) they are mesh programs. They are counted under their own reason. Still missing to make them: the thread-group size, vertex and primitive counts, topology, per-primitive outputs (the pieces' metadata has none of the stock container's mesh stage data) and the packet layout for this stage. The serializer's mesh entry point crashes offline (access violation in `PhSO_xs.exe`, no blob), so the layout cannot be had from it. The first 32 refusals, then one in 512, log the program's hash with the packet's words (`E-PIPE-PIECES-NOT-MADE-HOST`), to be set against the title's stock mesh containers of the same hash.
+
+## Plan of 28/11: refuted or blocked (compiled branch, nothing run in the game)
+
+- The 1.1 and 1.7 s Present freezes "in the world" (freeze-nowaitpresent-1128-1128-2011, freeze-async-1128-1128-1751) were the capture's own screenshot; `capture.sh` now takes it after the measure.
+- `VICTORY_DECLARE_BOUND` has nothing to cut: the title never marks the read-only classes. Store extents depend on ring constants the CPU writes after the record; a recorded frame and `replay --slots` are needed.
+- "An address not from a root parameter": all 2,087 stock vertex, pixel and mesh containers translate; the failures are of containers built from pieces.
+- Two tests of `victory-shader` (`early_depth_is_given_where...`, `the_consoles_early_depth_test_is_declared...`) fail on main too, since af0568c8 counts EXEC_ON apart.
+## FPS at dusk, 29/11 (RTX 4070 SUPER, the street save, 60 fps without frame generation)
+
+How it was measured: `--features ab` builds (the player's build plus `VICTORY_AB`), phases of 1.2 s switched at random, many switches in one run (`scripts/capture/abmany.py` fits them together), the same save and place, 60 s of measure. One run gives a switch to about +-0.2 ms. The scene started the day at 31 to 34 ms p50 and is at 26.0 ms (38.5 fps, d5-1129-1625) with the launcher's defaults of this section. Builds of other agents ran beside most runs; they cost 1 to 3 ms, so levels of different runs are not compared, only pairs within one.
+
+What gained, on in all launchers (p50 of pairs unless said; the number of runs in brackets):
+
+| switch | gain |
+|---|---|
+| `VICTORY_COMPARE_HOT` (the compare of copies in card memory hashes what changes, the rest once a frame) | -2.7 ms (2) |
+| `VICTORY_AWAKE_REST` (no keep-awake dispatches while the card works) | -1.4 ms (6) |
+| `VICTORY_RECORD_BEHIND`, `VICTORY_SENDS_BEHIND` (the send thread records our lists) | -0.8 and -0.6 ms, submit thread -1.7 and -0.7 |
+| `VICTORY_LIST_HOLDS`, `VICTORY_TABLE_ENTRY_ONCE`, `VICTORY_TABLE_NAMED` (list threads look things up once) | -0.6, -0.6, -0.4 ms; -16, -9, -7 ms of their CPU |
+| `VICTORY_CLEAN_FAST`, `VICTORY_JOIN_FLAT`, `VICTORY_UNDER_SPREAD` (submit thread) | -0.6 ms; submit -0.5, -0.6, -0.6 |
+| `VICTORY_BUFFER_COPY_FAST`, `VICTORY_LOOSE_READ_FIRST`, `VICTORY_LOCK_SHARDS` (window asks) | -0.3 ms; -2 to -3 ms CPU |
+| `VICTORY_RETIRE_BATCH`, `VICTORY_CLAIM_PARK` | -0.2 ms each; CPU -7 and -4 ms |
+| `VICTORY_INPLACE=0` (private title memory in windows over the bus's writes, not read in place each time) | 29.8 -> 28.1 ms, PCIe receive 7.0 -> 5.6 GB/s (c1, c2; separate runs) |
+| `VICTORY_REFRESH_MEMO`, `VICTORY_OPEN_RUNS` (d2-d8, separate phases, noisy) | -0.8, -0.4 ms |
+| `VICTORY_SCRATCH_BAR_MB=1024` | 3.1 GB less PC memory, no paging |
+| `VICTORY_WATERFALL_FORMS` (a loop proven once stays proven in a program's other forms) | decal pass 148 -> 40 group barriers |
+
+The bug behind half of the day's numbers: the pool of send memory was emptied by what was made ahead, so the submit thread made committed resources in the frame (11 % of it). Fixed in `send.rs` (6ed55325).
+
+Flat or worse, off or removed: `WIDE_CREW` (a crew of kept threads: +0.10 +-0.47 ms, removed), `WIDE_ADAPT` (submit +1.2), `WIDE_LAZY_WAKE` (submit +1.0: waking late loses the parallelism), `SWEEP_SPREAD`, `ASK_RUNS_MERGED`, `MAPPING_SPIN`, `SPAN_LIGHT`, `SPANS_BORROW`, `LIST_MORE` (+9 ms CPU), `SUBMIT_HIGH`, mimalloc (28.3 against 28.6 ms, mi1 and mi0), `INPLACE_CARD`, `LT_VIEW_CACHE`, `LT_FIRST_USE_MEMO`, `LT_RETIRE_COARSE`, `TITLE_RECORD_WIDE` (+1.2), `EARLY_QUICK`, `HEAP_BUFFERS_MEMO`, `CARD_GATHER`, `STEPS_INDEX`, `LIST_HIGH`. `LT_NO_CENSUS` takes 3.2 ms of list CPU out of an `ab` build only, so a release build is faster than the numbers here.
+
+What is wrong to do, learned here:
+
+- `VICTORY_WAVE_WIDE_LAST=1` let programs run that nothing else translates (wave-wide branches, two group barriers each): 51 ms against 26 (d2 and d3 against d5), the card busy 90 % at 85 W with almost no memory traffic. Leaving only that program out (d4) did not give it back, so more than one program spins. Off; that program is in `VICTORY_LEAVE_OUT`.
+- The 20 programs that ended in "no wave32 lowering" (translate list of 30/11) all stop at the same check, before the idiom of the local-waves form is looked at: the group is over 32 threads, it has LDS, and an LDS read and a write stand in one lane-branch region, where no group barrier can. `VICTORY_WAVE_WHY=1` now lists those regions (`WAVE64-LDS`). Only the wave-wide form (`widen`) translates them, and with `VICTORY_WAVE_WIDE_LAST=groups` all 20 translate, validate and make a pipeline (static counts of group barriers in the DXIL: 27 to 582, most in loops). Fourteen of them dispatch a group per emitter or per decal trail (or one group over one table), and are on by digest (`WIDE_PER_INSTANCE` in `emit/mod.rs`): the six dynamic-model emitter programs, a dynamic-edge count program, six decal trail programs and the decal heap defrag in groups of 128. Compiled and listed with `translate --validate --pipelines`; not run on the card, so their cost is an argument (small dispatches), not a number. Left out: the two hair shadow masks and the two water volumetrics (a group per 8x8 screen tile, real wave sums across the tile), and the two decal programs in groups of 512 (spinning meetings, unchecked). A bisect of the 25 ms is still open: run with `WIDE_LAST=1` and leave single digests out with `VICTORY_LEAVE_OUT`.
+- Telling the title a fence value early (`TELL_EARLY`) gained 1 ms and made lights flicker. It is out.
+- `Play-VIctory.cmd` edited while a game runs in it makes cmd.exe read from the wrong place; edit it between captures.
+- A "placebo" switch in every screen says what a pair is worth: with builds beside the run the noise of a pair is 2 to 3 ms, so a screen needs about 40 pairs to see 0.5 ms.
+- Changing the translator makes the first run cold (2 to 4 minutes at 60 fps of loading screen); the keys that pass the title's menus must go on longer (`KEYS_UNTIL`).
+
+Where the frame stands at 26 to 28 ms: `victory-submit` is the frame (its cycle is the period; 20 ms of CPU, the rest waits, most of them for the card). The list threads (95 ms a frame over six) are on its chain too: `LIST_FEWER` cost 4.4 ms. An added millisecond of card work costs 0.6 ms of frame, so the card is on the chain. The bus carries 5.6 GB/s, 225 MB a frame of it was the in-place windows.
+
+## FPS on the evening of 29/11: the ledger (same method as "FPS at dusk")
+
+Read this before measuring anything: a switch listed here was measured or tried. Level of the day: 26.0 ms (38.5 fps) in the release build (rel2), p95 34.7. Add a line per run, also for what failed.
+
+On (p50 of pairs):
+
+- `VICTORY_DECLARE_LEARNED` (a declared write covers only the 64 KiB pieces the compares ever saw change): -0.59 +-0.18 ms, CPU -3.5, submit -0.6 (h1, 33 pairs).
+- `VICTORY_CARD_BEHIND` (the copies in card memory are prepared by the send thread): -0.36 +-0.21 ms, submit -1.2, CPU +1.7 (j1, 37 pairs).
+
+Off, measured flat or worse (do not try again without a new reason):
+
+- `FRONT_AHEAD` (refreshes ahead of the submitting thread): +0.32 (f2) and +0.63 ms (i1): submit -1.1 and CPU +5.5. The cores are the limit, so moving work to another thread costs more than it gives.
+- `FAULT_AHEAD=4`, `FAST_POLL=8`: -0.02, -0.04 (h1). `TWINS_WRITTEN_FLAG`: -0.04 (j1).
+- `UNDER_SERIAL` -0.14, `UNDER_CHUNK` -0.03, `RESET_AT_LAND` +0.21, `TAKE_COPY_POOL` +0.24, `CUT_FOR_APART` +0.26 (m1, 37 pairs, noise 1.6).
+- `ASYNC_COMPUTE` +0.62, `LT_VIEW_CACHE`, `LT_FIRST_USE_MEMO`, `LT_RETIRE_COARSE` 0.0 (ac2).
+- `TITLE_WIDE` (the title's threads on every processor): +0.18 (d4), -0.07 (d8). `TITLE_RECORD_WIDE` -0.08 (d4), +1.17 (d8).
+- Ablation (abl2, branch claude/ablate): leaving out the stale test or the refreshes ahead of a submission does not shorten the frame (-0.04, +0.18). Cutting the CPU of victory-submit by 1 ms gives 0.3 ms of frame.
+
+Runs that gave nothing: e1 (cold cache, never in the world: use `KEYS_UNTIL=200` after a translator change), f1 (crash of the first FRONT_AHEAD, a lock taken twice), g1, g4 and ac1 (never in the world).
+
+What the frame waits for (ETW p6-1129-1804, 29.4 ms with the trace on; critical path 63 % running, 24 % runnable without a core, 13 % waiting):
+
+- victory-submit is 72 % on a CPU and 21 % blocked (the largest wait is the join of the refreshes), yet it is only 4 ms of the critical path; the title's own threads are 6.4 ms running and 4.6 ms waiting for a core.
+- title-main waits about 9 ms a frame for one of its own threads, which waits for the title's workers and for mapping and unmapping of views.
+- A kernel worker is 4.5 ms of the path. It is Windows rebuilding large pages (`MiRebuildLargePages` -> `MiTradePage` -> `MiTrimSharedPage` -> `MiTrimSection` -> `MiViewMayContainPage`): to move a page of our section it walks every view of the section, and the title's 6 GiB section has about 100,000. It held a core for 11.4 of 16.8 s, and mapping calls of the title wait for it. It comes and goes between runs (p4 and p6 have it, p2 and p5 do not), so it explains part of the drift between runs that were alike.
+- `VICTORY_SECTION_MB=16` (a section of 16 MiB each instead of one of 6 GiB) cut it to 1,295 samples from 11,191 (p7-1129-1823 against p6); frame p50 28.7 against 29.4 ms with the trace on, one run each, so the gain is not proven. Memory in use was 18.0 GB against 15.7, not explained. Next: a pair of runs without the trace.
+
+Later the same evening (quick builds, level 26 to 27 ms):
+
+- `SECTION_MB=16` on by default: two runs each, p50 27.7/p95 54.8 without, 27.4/37.8 with (sec0, sec16).
+- Causal slopes (burn1, 29 pairs, a spin of 100 us put in a thread): submitting thread +2.5 ms of work gives +1.19 ms (0.48 per ms); list threads +25 ms gives +0.76 (0.03 per ms of CPU, the same slope as CPU anywhere); the title's render thread +1.6 ms gives +0.10; the landing thread +1.3 ms gives -0.10. Card time has 0.36 per ms (earlier runs). So the frame is the submitting thread, the card and the CPU total, in that order; the title's render thread and the landing are off the chain. 16.7 ms needs all three cut a lot.
+- `FRONT_JOINT` (one pass of refreshes for the groups standing in the line): +2.15 +-0.18 ms, submit +2.97 (fj1, 27 pairs). Why (fj2, diagnostics): 5.5 passes a frame over 9,400 distinct copies, only 1.2 times fewer than asked one by one. Groups: 20 a frame, 17 ended by another queue's entry; parts not joined: 7.8 memory value not met, 4.1 nothing behind, 2.8 reads what is written, 2.0 most parts, 1.0 most lists.
+- `FRONT_AHEAD` again (fa1, diagnostics): 62 of 254 lists begun ahead, 16 to 19 ms of other threads, and the submitting thread still had 7,000 to 8,000 of 10,000 spans to do; 2,300 to 2,900 folds are of copies shaders write.
+- ag1 (35 pairs, nine switches): `PRESENT_BEHIND` -0.14 (p95 +2.0, off), `TABLE_REST` -0.13 (0 hits, CPU +5.9: does not work), `STEPS_LEAN` +0.03 (submit -0.41 +-0.13, on), `LATE_POKE_BATCH` +0.05, `HEAP_PASS_CLAIM` +0.13, `VIEWS_PERSIST` +0.17, `TABLE_KEY_WANTED` +0.19 (submit +0.5), `HEAP_KEEP_FREE` +0.20, `MAP_RUNS` +0.25 (p95 +2.0).
+- `JOIN_QUEUES` with `JOIN_PARTS=16 JOIN_LISTS=96 STEPS_LEAN=1` (jq1, 29 pairs): -0.21 +-0.17 ms, p95 +1.06 +-0.68, CPU -1.2, submit -0.98 +-0.11 (16.4 ms of CPU a frame).
+- Profile-guided build (scripts/pgo.sh): f-pgo1 29.2 against f-head1 30.0 ms p50, pgo1 29.7 against 32.1; p95 worse. For a final build only.
+- Where the list threads' 103 ms of CPU a frame go: `State::tables` 62 % (6,000 fresh tables, 40,000 named slots a frame; 17 us a draw), `make_listed_with` 27 %, drop of the tables' parts 12.6 %, locks 13 %.
+- The card: our own passes are some 2.5 ms of 24 to 25 ms busy; the title's are 13.9 ms in 6,000 indirect commands and 6.5 ms in 1,171 dispatches; 137 MB a frame of shader reads cross the bus.
+
+The title's own numbers (quality.rs), late that evening:
+
+- lod1 (27 pairs, level 27 ms): `LOD_SCALE=0.5` -2.95 +-0.44 ms, p95 -7.6, CPU -42, draws -985 of 4,632. The foliage class -0.43 +-0.43, a second class -0.47 +-0.42, `CASCADES_MAX=2` -0.04 (no effect on draws).
+- vb1 (40 pairs, base LOD 0.5, level 24.5): LOD 0.3 against 0.5 -0.86 +-0.17 (draws -467, CPU -16); vehicle LOD bias, decals, particle shadows, volumetric raymarch, particles + ambient: all within +-0.11 (decals -150 draws, not seen in the frame).
+- Plain runs (one each, LOD 0.5): set1 24.3, set2 24.1; LOD 1 26.1 (4,837 draws); LOD 0.3 23.9; groups of `TITLE_SETTINGS` (mirror, water, shadows filter, motion blur, GI and others) 23.8 to 24.9: flat. `textureQuality`, `volumetricsQuality`, `waterQuality`, `anisotropicFiltering`, `grassLod` have no reader; shadow size 1 is already the smallest.
+- fb1 (45 pairs, base LOD 0.5 + STEPS_LEAN, level 24.1): `JOIN_QUEUES` (parts 16, lists 96) -0.41 +-0.14, p95 -0.99, CPU -3.6, submit -0.87: on. `TABLE_LEAN` -0.21 +-0.14, list -2.6: on. `VIEW_SERIAL` -0.16, p95 +1.07: off. `TABLE_REST` (new key) -0.05, `GROUP_PASS` +0.11 (ours -1.2), `LAND_SERIAL` +0.12: off.
+- The card at LOD 0.5 (gt1, diag, `TIMING=lists`): 16.4 ms of lists busy a frame; at LOD 1 17.2 (gt2). `TIMING=lite` (gtl): 112 commands are 11.5 ms, the longest 1.1 ms; nothing stands out. Windows are already in card memory the CPU maps (2.1 GB).
+- The submitting thread stands 0.0 ms with nothing to do (gtl: 28.3 of 28.4 ms in the diagnostics build): it is the frame there. Its parts: steps of the lists 13.4, card copies 6.1, asking the write watch 3.1, bytes under flights' writes 2.4, planning 1.9.
+- p8 (ETW): that thread 69 % on a CPU, 23 % blocked (joins of the pool 2.4 ms a frame, the sender before a present 1.6); 517 wakes a frame. The title's recorders are preempted 23 % of their time, but their priority and processors were measured flat twice.
+- A frame at LOD 0.5 (replay capture): 3,860 indirect calls (2,200 the G-buffer, 574 shadows, 330 depth, 206 a 64x64 cube, 190 at 480x270), 2,002 dispatches of which some 640 ours, 1,300 barrier calls. The replay hangs the card (ClearUnorderedAccessViewUint is not recorded).
+
+The fences at the send (`VICTORY_EARLY_SIGNAL`), late that evening. Base of all these runs: LOD 0.5, STEPS_LEAN, JOIN_QUEUES 16/96, TABLE_LEAN; level 24.0.
+
+- b0 (that base alone) 24.0 ms p50, p95 34.1; all1 (+LIGHT_LOCKS, SECTION_CONTIGUOUS, XMA_IDLE_WAIT=6, PIPELINE_WAIT_SELF) 24.7/35.6: flat. ln1 24.2/36.2: the submitting thread works 921 to 950 of 1000 ms.
+- es1 (value 2, 19 pairs): p50 +0.09, p95 -4.57 +-0.74, submit CPU +1.93. es2 (value 1, 15 pairs): p50 +0.35, p95 -5.96 +-1.52, submit +2.2 (the wide threads give it back, -3). Why: the title and the submitting thread took turns through the title's fence waits; with it the title is ahead and waits 9 ms a frame at presents and 6 for room in the line.
+- es3 (19 pairs, EARLY_SIGNAL in the factorial): PRESENT_BEHIND -0.53 +-0.15, FRONT_AHEAD -0.04 (CPU +5), GROUP_PASS +0.17. Best group EARLY_SIGNAL + PRESENT_BEHIND: mean 23.75 ms against 26.0 without either.
+- es4 (20 pairs, EARLY_SIGNAL and PRESENT_BEHIND on): SUBMIT_HIGH -0.39 +-0.13; UNDER_SERIAL, UNDER_CHUNK, WIDE_JOIN_ATOMIC, WIDE_LAZY_WAKE, WIDE_CHUNK, SUBMIT_SCRATCH all within +-0.22; BURN_SUBMIT +2.32 ms of CPU gives +1.38 (0.6 per ms, was 0.48). Run level 23.1 ms, p95 30.1.
+- fk1 (with the bound of one frame, 16 pairs, agents' builds beside it): EARLY_SIGNAL -1.13 +-0.24, PRESENT_BEHIND -0.19 (p95 +2.2), SUBMIT_HIGH +0.27; flicker meter 0.011 against 0.005 grey levels: no flicker.
+- es5 (21 pairs, builds beside it): WIDE_SPIN_ON +0.81 (CPU +21), JOIN_MORE +0.45, WIDE_MORE, LAND_SERIAL, VIEW_SERIAL flat.
+- esd (diagnostics, all of that): 25.0 ms, p95 28.9; 13.3 groups a frame; the submitting thread worked 23.9 ms: asking 3.4, bytes under flights 4.4, steps 11.1 (refreshes 6.1, 60 made one at a time before shader writes 2.4), card copies 2.4, planning 1.3; the card idle 5.7 ms. 9.8 groups end as the next part reads what they write.
+- es6 (26 pairs): `ASK_BESIDE` -0.09, `STALE_LEAN` -0.03, `STEPS_WALK` 0.00, `WRITES_FRONT` +0.08 (p95 +1.1), `REFRESH_PIECES` +0.19; the submitting thread's CPU unchanged by all five: removed again (commits 5434d963, 97756a75, reverted).
+- es7 (25 pairs, level 23.2, p95 30.6): `JOIN_READS` -0.39 +-0.13, p95 -1.92 +-0.64, submit -0.18: on. `JOIN_QUEUES` -0.77 +-0.13 (it was -0.41 before the fences at the send), submit -0.64. `TABLE_LEAN` +0.16 +-0.13, list CPU -2.2. Best group JOIN_READS + JOIN_QUEUES: mean 23.6.
+- p9 (ETW, 588 presents in 17 s): the submitting thread 77 % on a CPU, 21 % blocked; 496 wakes of other threads a frame by it. Of its CPU: refreshes in front 19 %, bytes under flights 18.9 % (10.3 % before the fences at the send: more flights in the air), asking 13.8 % (GetWriteWatch 11), steps 12.7, plan of card steps 7.7, card copies 7.1. The kernel side of its fork-joins (wakes and waits) is some 19 % of it, 3.6 ms, but every other way to fork measured flat or worse (es4, es5).
+
+- dl1 (the launcher's defaults at 868de20e, plain quick build): p50 22.7 ms (44.1 fps), p95 28.3, p99 36.0, no freeze, no warning.
+- lc1 (20 pairs, level 23.5): `LANE_CORE` (the submitting thread alone on a physical core) -0.12 +-0.14, p95 +2.9, CPU -15.6, submit -1.67. ht1 (24 pairs): `HELPER_TOP` (its helpers at time-critical priority) +0.09, p95 +3.1, submit -1.5; `LANE_CORE` +0.15. Both removed. `SUBMIT_HIGH` -0.02 in lc1, p95 +1.17 +-0.75.
+- dp1 (21 pairs, level 23.1): `DECLARE_PAGES` (a declared write covers only 4 KiB pages the landings ever saw change, +-1) -0.18 +-0.15, ours -0.57, 0 misses: on. Slopes: `BURN_LIST` +25.6 ms of CPU gives +0.42 (0.017 per ms); `BURN_CARD` +4 ms of the card gives +0.44 (0.11 per ms, was 0.36). So the card is no longer the wall, the list threads are not either: what is left is the time the submitting thread takes from group to group (0.6 per ms).
+
+After the power cut of 21:07 (the PC lost power, no bugcheck; Process Lasso came back with the boot and was stopped again; the dev drive E: did not mount, builds went to D:):
+
+- p10 (ETW, defaults of 868de20e + `DECLARE_PAGES`): the submitting thread is the frame: 17.9 ms of CPU and 4.5 ms standing of 22.8 (1.66 at the join of the refreshes, 1.05 at the one under flights, 0.28 fills, 0.16 takes). Of its CPU: refresh_front 19.3 %, ask_once 14.3, run_deferred 11.1, card_before 10.2, stale_from_spans 10.1, card_steps 5.9, cut_for 3.9, take_along 3.2, group_reads 3.1, copy_spans 2.7, unfold 2.2. The card: 100 W of 220, 77 % busy, 6 ms idle a frame, 4.7 of them behind that thread.
+- `CARD_BEHIND` did nothing any more: with larger groups nearly every group has a copy at its place (26 a frame) and such a group prepared its card copies itself.
+- fa3 (27 pairs, new base): `FRONT_AHEAD` +0.30 (CPU +5.9, ours +7.8, submit -0.73): off. `DECLARE_PAGES` +0.14, `CARD_BEHIND` -0.08: flat.
+- What offloading the lane teaches (LANE_CORE, HELPER_TOP, PLACED_BEHIND): its CPU falls by 1.5 to 2 ms and the frame does not move, because it then stands for what was handed over. Only work taken away altogether, or an exact test in place of a wait, shortens the frame.
+- `VICTORY_MARKS` (crates/victory-gpu/src/fresh.rs): the title has handed over the whole frame when the lane begins it, and each of the ten groups asked about and refreshed the same copies again (the title's 182 MB heap 18 times a frame, 4.75 ms). A copy whose last pass is younger than the title's call is left out. Diagnostics: dg1 (without) lane 24.5 ms of 25; dg4 (with, and `PLACED_BEHIND`) lane 18.7, frame p50 21.2 ms (47.2 fps), card idle 2.9 ms, the 182 MB heap off the list of the dearest copies.
+- mk2 (22 pairs, quick build): `MARKS` p50 -0.23 +-0.22, submit -1.98, but p95 +5.44 +-0.74; `PLACED_BEHIND` p50 -0.05, submit -1.47, ours +2.07. **The owner saw textures flicker in this run**: one of `MARKS`, `PLACED_BEHIND`, `DECLARE_PAGES` (all three were on) shows old bytes. All three are off in the launchers. Flicker meter: fk3 (defaults of the same build, all new switches off) 0.006 grey levels, clean; fk2 (MARKS, PLACED_BEHIND and DECLARE_PAGES flipped) 0.064 in the phases with and without each, so the meter does not name one and stale bytes outlive a phase: run each alone. fk2 p50: MARKS -0.73 +-0.18 (p95 +10.9), PLACED_BEHIND -0.17, DECLARE_PAGES +0.07.
+- Where to look for the flicker of `MARKS`, in this order: (1) `fresh::by_eop` says "the card's order" for a label the CPU set again to the value a bottom-of-pipe write had put there: raise for every value wait met in memory instead (the counter "raised by values" was 413 a second without it, 49 with it, and most of the gain came with it); (2) the span a pass takes is widened to the last one's (`Taken::span`) for copies not asked of the kernel; (3) `by_queue` for fences; (4) our writes not noted with `fresh::own` (memory written by the kernel for DirectStorage after the title's call). Test each with `flick.sh`, one at a time.
+- Agents' branches merged, all off by default, compiled, none run in the game yet: `STALE_BESIDE` (the pass under flights on a thread of its own), `FILLS_BESIDE` and `WRITES_BESIDE`, `PLAN_ONCE` (check with `PLAN_CHECK=1`), `TABLES_FAST` (texture views persist across recordings), `REST_LEAN` (descriptor pools, XMA idle wait 6 ms). Next run: all of them in one factorial.
+- Once the lane is under 19 ms the card is the next wall (18 ms busy of 21.2).
+
+Not measured yet: `FAST_EVENTS=1` (load time, separate runs), `PAIRED_LANES=1` (load time, `KEYS_UNTIL=200`, look at the picture), `FILL_TITLE`.
+
+### Follow-up on 29/11: isolated MARKS and capture fidelity
+
+The main checkout was behind the reported head; it was fast-forwarded to `acd2d176`. The unmodified head was built from the clean `fps-optimization-aggressive-fc0ec9` worktree with `--profile quick --features ab`, and the candidate in another target directory. E: was still absent, so both builds used D: for their intermediates. No builds ran beside these captures. ProcessGovernor was stopped. Frame generation was off, the interval was 16.667 ms, and each process restored only the benchmark save.
+
+These runs used 90 s before the measure, then 60 s with a 160x90, 30 Hz grey desktop recording. The three suspected switches and the six untested agent switches were explicitly off except for the switch named below. `VICTORY_PLACEBO` supplied phase markers only. Frame times here include recording overhead and are not final release evidence:
+
+| capture | configuration | p50 / p95 / p99, ms | whole-window flicker | first 20 s flicker |
+|---|---|---|---|---|
+| `iso-base1-1129-2249` | original, all suspects off | 25.3 / 38.7 / 52.0 | 0.005 | 0.0046 |
+| `iso-marks1-1129-2252` | original, MARKS alone | 24.6 / 43.5 / 49.9 | 0.129 | 0.0946 |
+| `iso-marks-fixed1-1129-2257` | MARKS with conservative wait provenance and kernel completion notices | 24.2 / 43.0 / 50.9 | 0.052 | 0.0120 |
+
+The owner identifies hair, bushes and tree leaves as the visible flicker. The original MARKS run raises the reduced-screen meter without PLACED_BEHIND or DECLARE_PAGES, but the later native-resolution check below disproves treating the all-off meter as a clean image. The first correction reduces the meter but does not qualify MARKS to be enabled. Video inspection found that the title changes camera views after about 25 s of the measure once the menu-key script stops. The first 20 s hold the initial view in all three runs; the last column applies the same reversal meter to that interval. Later camera views differ, so whole-run frame levels are not a controlled speed comparison. Subsequent runs keep the synthetic menu/sprint button pulses through the measure and disable physical mouse input in the benchmark process to keep its view stable; this must be checked from the resulting recording.
+
+The first MARKS correction removes historical GPU-value provenance (`by_eop` and `by_queue`): a CPU may publish the same value again after newer data. It also invalidates the affected aliases when kernel/DirectStorage writes finish, including paths without page/texture notices. The GPU's own landing path retains its self-copy exemption. Two queue regression tests and the completion/alias regression test passed. A further race was found while reviewing the join: its provenance query and the query that accepts the wait were separate, so publication between them could consume a wait without advancing freshness. The acceptance must carry the observation that allowed it to proceed; its fix and runtime validation are in progress.
+
+Replay now records and plays both ClearUAV forms with the CPU descriptor snapshot, the GPU heap version, resource, raw values and rectangles. The GPU integration test reproduced the cleared buffer and texture exactly on the high-performance adapter, including repeated replay; 30 replay module tests passed. Old captures with omitted ClearUAV or enhanced Barrier calls are refused before GPU execution. Enhanced barriers were not recorded in that old game dump, which remains unusable for trustworthy GPU timing; the ClearUAV fix alone is not proof of its TDR's cause. The enhanced support implemented later below requires a fresh capture.
+
+The next candidate closes the wait observation/acceptance race at both the head and the join. Remapping now invalidates MARKS after the mapping callback and again when the physical alias is registered, outside the guard lock. A retained `Arc<Shadow>` previously kept certifying the old backing. `armed` also follows the actual switch interpretation and A/B membership; previously an A/B-only MARKS could skip work without collecting its ownership notices. Twelve queue tests, two stale-page tests and two kernel/remap notice tests passed. The notice tests also passed in a fresh process with `MARKS=0` and MARKS named only in `VICTORY_AB`.
+
+With key pulses maintained through the measure, the video confirmed a stable view throughout `still-base1`. All runs below still include the grey recording. The pixel column is the existing `flickpx.py` reversal sum per recorded frame in its fixed game-region ROI; it is a second check, not a spatially registered image comparison:
+
+| capture | configuration | p50 / p95 / p99, ms | tiled flicker | pixel reversal sum |
+|---|---|---|---|---|
+| `still-base1-1129-2310` | original, suspects off | 23.9 / 32.7 / 41.8 | 0.012 | 723.6 |
+| `still-marks-fixed2-1129-2314` | all MARKS fixes, MARKS alone | 24.2 / 41.0 / 47.3 | 0.038 | 1317.4 |
+| `still-placed1-1129-2317` | original, PLACED_BEHIND alone | 24.4 / 40.1 / 45.5 | 0.036 | 1467.9 |
+| `still-pages1-1129-2320` | original, DECLARE_PAGES alone | 24.0 / 33.0 / 42.3 | 0.015 | 914.5 |
+| `batch-check1-1129-2324` | candidate, six pending switches plus two below and DECLARE_PAGES; PLAN_CHECK=1 | 24.2 / 34.8 / 43.1 | 0.036 | 1826.8 |
+
+No crash, freeze or PLAN_CHECK divergence was reported in these five runs. They do not establish a speed gain. MARKS remains off: its tail and the visual meters still fail the comparison. PLACED_BEHIND is not approved either. DECLARE_PAGES was close to the base in this scene, but remains off pending a useful measured gain and validation; its learned write bounds still have the limitation above. The batch's visual variation needs isolation before its switches can be enabled.
+
+Two additional candidates are off by default and live in the A/B: `STALE_PAGES_LINEAR` walks the ordered, unique write journal with a cursor instead of a binary search per page; its pure test matched the prior algorithm for 31,488 combinations plus an empty copy. `COMPARE_QUIET` omits only clocks/counters consumed by `host::late_line`, only outside diagnostics, with one decision carried through each merge's jobs. It does not remove comparisons, copies, budgets or stamps. Independent code review found no open issue in these changes or the remap lock order. No speed gain is claimed for them yet.
+
+The factorial must run without PLAN_CHECK to measure PLAN_ONCE's production cost. With REST_LEAN=1 in the environment, XMA idle 6 ms is fixed at startup; its live factor measures descriptor-pool scheduling and the slowmake watchdog clocks, not the audio setting. A workspace rustfmt check reported broad differences in untouched baseline files; no bulk formatting was applied.
+
+`factors1-1129-2330` completed 200 s of measure, with the stable camera and grey recording, PLAN_CHECK off and MARKS/PLACED_BEHIND fixed off. It had 7,804 measured frames: p50 24.4 ms (41.0 fps), p95 35.5, p99 43.5, maximum 60.9; no freeze or crash. The fit below uses 49 median pairs and 50 tail/CPU pairs after phase 30; uncertainty is one standard error. The early partial result for STALE_BESIDE (-0.43 ms, 19 pairs) did not hold at that size in the complete run:
+
+| factor | p50 effect, ms | p95 effect, ms | submit CPU effect, ms |
+|---|---|---|---|
+| STALE_BESIDE | -0.16 +-0.09 | -0.02 +-0.68 | -0.96 +-0.10 |
+| FILLS_BESIDE | +0.12 +-0.10 | -1.46 +-0.74 | -0.57 +-0.11 |
+| WRITES_BESIDE | +0.48 +-0.10 | -0.13 +-0.77 | +0.29 +-0.11 |
+| PLAN_ONCE | +0.10 +-0.10 | +0.05 +-0.74 | -0.03 +-0.11 |
+| TABLES_FAST | +0.04 +-0.10 | -0.09 +-0.74 | -0.14 +-0.11 |
+| REST_LEAN (live part only) | +0.16 +-0.10 | +0.98 +-0.74 | +0.26 +-0.11 |
+| STALE_PAGES_LINEAR | +0.19 +-0.09 | -0.78 +-0.71 | +0.15 +-0.10 |
+| COMPARE_QUIET | -0.05 +-0.10 | +0.13 +-0.73 | +0.08 +-0.11 |
+| DECLARE_PAGES | -0.02 +-0.10 | -0.62 +-0.78 | +0.25 +-0.11 |
+| PLACEBO | +0.00 +-0.10 | -0.01 +-0.73 | +0.20 +-0.10 |
+
+No switch earned a default change. WRITES_BESIDE is a regression here. STALE_BESIDE again takes work off the submit thread without a useful proven frame gain. The two new shadow.rs experiments (STALE_PAGES_LINEAR and COMPARE_QUIET) were removed after this result; their equivalence tests passed before measurement, but there is no benefit to keep. Tiled reversal mean was 0.030 (worst tile 0.486); individual factor differences were small and do not resolve the batch's visual variation. A true release build without video overhead is the next level check; these quick/ab results do not establish 60 fps.
+
+### Native-resolution check and release level
+
+`rel-union1-1129-2342` used the true release profile (thin LTO, one codegen unit, with the A/B feature), no video, PREP_WORKERS=1, and the three suspects and pending agent switches off except STALE_BESIDE in the A/B. It measured 23.2 ms p50 (43.1 fps), 33.0 p95, 39.9 p99 over 5,359 frames, no freeze or crash. From phase 74, 42 comparable pairs gave ASK_UNION -0.03 +-0.10 ms p50 / +0.42 +-0.66 p95, STALE_BESIDE +0.08 +-0.11 / +1.41 +-0.75, placebo -0.06 +-0.11 / -0.17 +-0.75. Neither switch is enabled. ASK_UNION preserves the fallback for a kernel refusal, but its bookkeeping change did not shorten this frame.
+
+The release screenshot exposed a capture defect: the launcher opened a live log window over the game. The 160x90 desktop recordings and fixed pixel ROI included that terminal and other desktop changes. Their reversal values are observations of the screen, not proof of mesh correctness or the cause of flicker. capture.sh now leaves the log in its file and defaults LOG_WINDOW to 0, retaining an explicit override. New visual captures crop the game client at native size; the old meters must not be used to approve image quality.
+
+`paired-before1-1129-2354` recorded 20 s of the 1904x1040 client at 60 Hz, with the three suspects and all new performance candidates off, PAIRED_LANES=1 and SHADER_HOT=0. Consecutive native frames at 4 s show the whole hair mesh disappearing and returning; the palm canopy disappears in the same frames while its trunk remains. This is direct evidence of severe flicker with MARKS, PLACED_BEHIND and DECLARE_PAGES off. The run had no freeze/crash; its 24.8/41.7/47.1 ms frame quantiles include video overhead and are not a performance comparison.
+
+An additional relay defect was corrected before that capture: a bottom-of-pipe prediction remained in in_hand after its value was published and woke the title. The title could reset/reuse the label while the old prediction still accepted the next wait. Each relay write now retires its own prediction before publication, with LINE released before writing/waking. Five relay tests passed, including real 32/64-bit publication/reset, and independent review confirmed the one-to-one write order. The current visual defect persists with that fix.
+
+DECLARED_SUMMARY is a new off-by-default A/B candidate: it keeps original GPU-write tuples in the existing per-list summary and visits those instead of every step at submission. It preserves copy identity, order, duplicate handling and dynamic learned ranges, and falls back for missing/incomplete summaries. Twelve summary tests passed, including three new cache/fallback/invalidation cases; no performance result yet. MARKS also remains off: with VIEW_GUARD=0 its alias enumeration has a residual correctness limitation, and none of the preceding tests authorize that combination.
+
+The paired shader audit found a separate contract violation: a per-lane block guard can exclude the source lane of a later WaveReadLaneAt. The [DirectX contract](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/wavereadlaneat) leaves an inactive-source result undefined, whereas the [AMD RDNA2 ISA](https://docs.amd.com/api/khub/documents/Et~wpu9g~Ffl7d9q0QZ~Og/content), section 12.12, specifies that V_READLANE_B32 ignores EXEC for its register read. Two synthetic GPU tests failed with the old guard (inactive lanes 31/63, and a disjoint producer region); a third first-lane control passed. Replacing the block guard with WaveAnyTrue(m[0] | m[1]) made all three pass on the high-performance adapter, preserving the original bank masks for stores and atomics. Independent review checked the native instruction offsets and expected results. The broader wave64_tests module passed 33 tests, with three existing cases returning early for unsupported wave64 programs. Shader Host now selects the high-performance adapter, matching the main GPU host, with the previous default as fallback. The current gt.sh forces PAIRED_LANES=0, but it was modified after the old GPU measurements, so its present contents do not establish the flags of those older runs.
+
+`paired-after1-1130-0006` proves that the guard fix is not sufficient to fix the visible defect. The native video still shows a whole palm canopy disappearing and returning in consecutive frames. The user independently reported severe flicker in the opening flight over the beach and in the stationary scene. The hair region was covered by the browser during this recording, so it supplies no hair comparison. The external video helper will keep the owned game window above other windows only during its 20-second recording and restore its prior topmost state afterward.
+
+That run was the first scene warmup after the shader source change. The global preload contained 185,478 pipelines and estimated another 17 minutes; its owned process tree was stopped after shader translation and 221 seconds of partial pipeline warming. The launcher's PRELOAD_ONLY block incorrectly returned success because of early expansion of ERRORLEVEL; the printed "preloaded" line is not evidence of completion. The scene measured 23.5/34.9/44.0 ms p50/p95/p99 over 5,241 frames, no freeze or crash; this includes video and warmup and is not a final performance level. In 40 A/B pairs wholly within the measurement window after excluding the first 30 seconds, DECLARED_SUMMARY was +0.01 +-0.11 ms p50, -0.15 +-0.85 p95, -0.01 +-0.09 submit CPU, +0.27 +-1.14 total CPU; placebo was -0.02 +-0.11 p50. There is no demonstrated gain and it stays off.
+
+Reanalysis of `rel-union1-1129-2342` using only complete phases inside its exact measurement window retained 54 pairs: ASK_UNION -0.06 +-0.08 ms p50 / +0.71 +-0.67 p95; STALE_BESIDE +0.12 +-0.09 / +0.81 +-0.71; placebo +0.01 +-0.09 / -0.15 +-0.71. This agrees with the earlier 42-pair conclusion: neither is enabled.
+
+### Paired isolation and loop regression
+
+`paired-off1-1130-0017` changed PAIRED_LANES to 0, with the same shader-hot and suspect switches off. Hair and the palm canopy are present and stable in the consecutive native frames at 4 seconds. The character moves later in the video, so the quantitative comparison uses only the first 8 seconds. A 170x130 crop of the canopy at client coordinates (1550,360) was scored by its mean green-minus-red value: the visible foliage and the exposed sky form separate ranges in the paired-on clips. At a threshold of -23, the two paired-on videos had 139/480 and 103/480 samples below the threshold; paired-off had 0/480 (minimum -18.82). This is a diagnostic for that region, supported by the native images, not a general quality gate. It strengthens the link to paired translation; the alternative path still needs full pass-coverage validation before it could become a default. The run measured 23.1/28.3/35.8 ms p50/p95/p99, no freeze or crash; its video and first-use compilation make it unsuitable for claiming a paired performance gain.
+
+Two more synthetic paired tests then reproduced independent failures on hardware, with the three earlier tests still passing. A dynamic READLANE index must use its low six bits: indices 64/95 with seed 100 produced 132/163 instead of 100/131. In a loop where each lane exits after 64-lane iterations, a still-active lane must read the final saved VGPR of a lane that already exited. Instead, lane 0 read 195/227 rather than 164/164 with seed 100: exited lanes' arithmetic continued changing their register values. The test includes partial and empty outer masks and wrapping seeds; offsets and oracles were independently reviewed. These results precede the corresponding production fixes.
+
+The no-gain DECLARED_SUMMARY experiment was removed, including its helper, metadata and three tests; the summary module is again unchanged from HEAD. The other host correctness fixes remain. PRELOAD_ONLY now uses `exit /b` without early expansion of ERRORLEVEL: a fake child returning 37 reproduced the old launcher returning 0, while the corrected block returned 0, 37 and 123 exactly. No game was needed for that launcher check.
+
+### Follow-up on 30/11: corrected paired regressions, live defect still open
+
+Three confirmed paired translation defects now have production corrections:
+
+- The joint block guard uses `WaveAnyTrue(m[0] | m[1])` so lanes needed as READLANE sources remain present. Stores and atomics still use the original per-bank masks.
+- READLANE indexes use `index & 63`, including dynamic scalar indexes, before selecting a bank and physical lane.
+- Cross-lane reads in divergent loops preserve dormant VGPR values after a lane exits. The paired lowering retries with wave-wide control where needed, retaining masked register writes and the loop's saved values; arithmetic in later iterations must not overwrite the register a still-active lane reads from an exited lane.
+
+The two added regressions failed before the latter two corrections in retained command session 34910, while the three earlier paired cases passed. After the corrections, all five paired GPU regressions passed in session 62184. The broader `wave64_tests` suite reported 35 passed in session 82116; three already-existing cases returned early because their programs were not supported as wave64, so those three are not hardware coverage. The paired tests were reviewed independently, including native instruction offsets, masks and byte-exact oracles. They establish the synthetic translator fixes; they do not establish that the title's flicker is corrected.
+
+`paired-loopfix1-1130-0028`, with the paired fixes, still has visible flicker, also reported by the owner. Its existing `report.md` and `issues/paired-loopfix1-run.txt` agree on p50/p95/p99 **26.1 / 34.5 / 46.5 ms**, maximum 73.1 ms, over **1,669 frames** in the 145-190 s measurement window. There was no recorded freeze, crash or device loss. This was a diagnostic run with scene warmup and a 20-second, 60 Hz recording of the 1904x1040 game client; it does not approve a final FPS level or a speed gain. No GPU timing line was captured in that window. Evidence remains outside the repository at `<data dir>\profile\paired-loopfix1-1130-0028` and `<data dir>\issues\paired-loopfix1-run.txt`.
+
+The owner requested a concrete link from the disappearing meshes to runtime log evidence. The next investigation must identify the responsible live draw, pipeline and inputs in affected frames. Additional synthetic shader hypotheses alone do not identify which recorded operation removes the hair or canopy.
+
+An opt-in indirect probe is implemented, off unless `VICTORY_INDIRECT_TRACE=<folder>` names an external folder. `VICTORY_INDIRECT_TRACE_FILTER` selects shader hashes, `pso:hex`, or `*`. A `go` file starts the bounded window; `started.txt` records its first frame label, exclusive end label and Unix time. The `FRAMES`, `SAMPLES`, `PER_FRAME` and `RECORDS` suffixes under `VICTORY_INDIRECT_TRACE_` default to 8, 64, 8 and 4, with caps of 32, 256, 32 and 16. Log records carry recording and consumption frame labels, list/recording identity, indirect ordinal, pipeline/shader identities, raw source arguments at consumption, executed arguments, source/executed counts and truncation. They also flag zero, invalid-under-guard, changed/clamped, reuse and ambiguous associations. The raw source is sampled at consumption; it is not necessarily the input previously read by a batched/windowed clamp. Optional `VICTORY_CAPTURE` images can cover the same recording-label window and can add a present wait. These labels and bounded samples must be checked against the actual faulty image before assigning a mesh cause. At this entry the candidate filters had not been demonstrated in a live trace; the targeted results and explicit present identity are recorded below.
+
+Enhanced replay support is also implemented: GLOBAL and BUFFER groups preserve original group/barrier order, sync/access scopes, resource identity, offset and size. The player requires device support and rejects TEXTURE or unknown groups before creating the replay device, including unsupported layout changes observed before arming. Listing, flow, timings and barrier-only paths retain enhanced commands; legacy barrier merging cannot cross them, and clamp batching leaves those lists intact. New wire/preflight tests and a synthetic record/replay dependency fixture are in place; the fixture checks the buffer bytes copied after a compute-to-copy BUFFER barrier, plus mixed GLOBAL/BUFFER groups and both whole-buffer size forms. Static review found no blocker. At this entry the probe and enhanced replay gates are running sequentially in session 94169; their test/build results and live capture/replay validation are still pending. Neither diagnostic implementation is evidence that the game defect or the 60 FPS goal is resolved.
+
+### Live D3D12 errors, recorder memory pressure and corrections
+
+Session 94169 completed: three probe tests, 32 replay tests and the synthetic record/replay integration test passed; the enhanced GLOBAL/BUFFER fixture ran on hardware and its image and buffer oracles matched. The quick-diag executable built. The integration fixture still emitted D3D12 538 and 1003, so passing its byte oracles did not constitute a clean debug-layer gate. Its older `--one-submit` experiment also emitted 527 because removing submission boundaries removes implicit state decay; that mode is not approved for real-capture diagnosis.
+
+`indirect-live1-1130-0051` used D3D12 debug, the bounded indirect probe and a two-frame recorder. The owner reported no hair or foliage flicker, but about 23 FPS. Its measured 338 frames had p50/p95/p99 44.5/54.2/62.3 ms. These are instrumented timings, not a release regression measurement. The submission thread took about 42.3 ms per frame while reported GPU SM activity averaged 17.4%; the recorder drains submissions. Clean visuals under this scheduling are a synchronization clue, not proof of a fix. A native 1904x1040 video is in the external run folder.
+
+The probe sampled 256 calls in frames 3786 through 3793, with no ambiguous association, truncated sample or invalid-under-guard arguments. There were 126 samples containing zero records and one raw/executed difference. That difference was a vertex/pixel draw, raw `[3,0,0,0]` versus executed `[3,238,0,0]`, with a previous clamp pass. The source was sampled at consumption, after that pass, and `clamp_input_unverified` was true: this does not establish a clamp defect. The broad filter also saw compute work; a shader census entry is not by itself proof that an indirect draw consumes it. Parsed summaries and transitions remain outside Git with the video.
+
+The run crashed with a title access violation after system commit reached 51.5 of 51.9 GiB and available physical RAM fell to about 0.5 GiB. This is strong memory-pressure evidence, not a proven source-level diagnosis of the title's null write. The recorder had written about 3.24 GB of initial contents and 1.24 GB of deltas, but no `frame.bin` or `notes.txt`: the capture is incomplete and must not be replayed. CPU-visible buffers were retained as whole CPU baselines; write-combined buffers also had whole readback copies. Snapshot admission now estimates both, including readback packing and committed alignment, and requires 2 GiB of available physical/commit headroom. Baseline allocation is fallible. Admission failure writes `failed.txt`, stops recording and returns control to the title. This protects the title; it does not make the full recorder cheap enough for this machine. A concurrent resource publication cannot enter the allocation loop after its budget was calculated, and late resource pinning rechecks `watching` under the same mutex as completion's drain. Independent review checked those lock/retention paths.
+
+The live debug layer reported these distinct defects, all before or independently of the bounded trace:
+
+| ID | observed lines | cause and correction |
+|---|---:|---|
+| 538 | 7,198 | Placed buffer copies left their destination promoted to COPY_DEST before a same-submission SRV consumer. `place_copy` now returns it to COMMON; self-copies explicitly change their original buffer from COPY_SOURCE to COPY_DEST between the two copies. No CPU wait or extra submission was added. |
+| 646 | 3,977 | Ambient roles that do not read depth bound the image's UAV to an SRV range. They now bind the existing permanent null Texture2D SRV; depth consumers retain their real SRV. |
+| 1380 | 2,438 | Pool allocation tried small 4 KiB alignment on ineligible textures. It now checks the documented top-mip tile, format, layout and flag limits before asking the driver. |
+| 645 | 2 | Descriptor heap probing tried 4M/2M entries before reading the GPU's 1M cap. OPTIONS19 is queried first, with a portable fallback if unavailable. |
+
+The 52 old POOL52 error lines came from a diagnostic that decoded NVIDIA descriptors as AMD, inferred a heap base from historical minima, and treated a linear copy footprint as native placement. It was replaced with checks against the driver's resource allocation size/alignment, the allocated piece and the actual heap bounds. This verifies placement bounds, not GPU reads. Three 971 warnings were ordinary missing pipeline-library cache entries followed by pipeline creation. The 18,260 historical untranslated entries are not 18,260 new failures: negative keys include translator identity, and that run refused zero new translations. Deliberate probe WARNs are control records, not rendering failures.
+
+The new same-submission copy regression first stopped at its fixture precondition (session 2062); with the launcher's card-buffer threshold it reproduced an invalid COPY_SOURCE destination (35107). After the production correction it passed on the high-performance adapter (57184), including upload-to-shadow, shadow-to-shadow and self-copy. That failed test also exposed recursive shutdown panics: the vectored write handler tried to initialize Rust thread tracing for a D3D12 debug-string exception after thread teardown. Non-memory exceptions now leave before tracing, retaining the safe-copy escape. The post-fix process exited normally, and eight existing safe-copy recovery tests passed. Three heap-cap tests, the ten-shader depth reflection test, three pool allocation tests and the recorder budget test also passed in 57184. Its integration fixture passed the image/buffer oracles, but that fixture requires `VICTORY_TEST_D3D_DEBUG`, not the host's `VICTORY_D3D12_DEBUG`. A separate debug execution (55479, retained in `issues/replay-debug-1130-0112.out`) confirmed the copy's 538 was gone and identified the remaining 1003 resource as `arguments`: its static clamp SRVs remained bound while the resource became writable. Rebinding those SRVs after the UAV transition was itself invalid (538 in session 97604), and clearing the root signature before that transition still emitted 1003 in 89727. The final fixture leaves arguments in SRV state after the clamp and transitions them to UAV only for the next writer, after binding the writer's root signature. It models COMMON after submission decay and SRV for the second write in the same list. Its byte/image checks now also reject every debug-layer note; this gate passed with `VICTORY_TEST_D3D_DEBUG=1` in session 84128.
+
+The first eight seconds of the live diagnostic's native video have 480 canopy samples, all above the previous absence threshold: minimum green-minus-red -14.64, median -12.51, zero below -23. This agrees with the owner's stable-foliage observation; the diagnostic changes timing and cannot establish a production fix. The follow-up comparison with the mandy project was done against an external read-only checkout. Live validation and release measurements remain pending.
+
+The experimental replay `--one-submit` path is now refused before device creation when the capture has multiple recorded submissions, and checked again when changing an already-loaded player's options. The player does not track the buffer promotions needed to replace their implicit state decay; a full wait or an enhanced global barrier does not reconstruct it. Normal replay retains the recorded boundaries. The synthetic fixture now verifies explicit rejection rather than executing the invalid merge. This is a correctness restriction, not a performance improvement or a general state-tracking implementation.
+
+Mandy gate 97604 passed the three exact-float suites (22 forms, 26 input bit patterns, hardware and WARP, plus conservative fallbacks), nine RPC tests, three QueryApi/runtime tests and both relocation tests. The four-page XMem remap that failed before the production fix passed; the other existing XMem tests also passed. Its new rollback fixture initially used a replaceable placeholder-backed allocation and therefore did not actually force failure. It now uses an ordinary private reservation to exercise prefix rollback. CAS=1 passed all six synthetic LDS tests, while native unpaired atomics suspended WARP in both fixtures; hardware controls passed. The final CAS suite explicitly selects its translation with a test-only thread-local override, executes native hardware controls and CAS hardware/WARP, and requires identical native paired DXIL. Gate 89727 passed all six final CAS cases, all 29 XMem cases (one pre-existing ignored case), and five replay preflight cases. The native WARP failures remain recorded as failed controls; they were not silently skipped. Production shader switches remain off until measured.
+
+`fixed-light1-1130-0147` ran the corrected quick-diag executable with D3D12 debug, light DRED, GPU timing and the protection census, but without the indirect probe or frame recorder. There was no crash, device loss or world freeze. IDs 538, 646, 1380 and 645 and the former POOL52 warning were absent from the full run log; the only D3D12 warnings were two pipeline-library cache misses (971). This is live validation of the four host corrections, not a visual flicker verdict. Native video capture stalled before producing a frame; its owned ffmpeg process was stopped after the game had ended. The helper now has a bounded timeout and a GDI capture fallback. The saved screenshot alone cannot establish temporal mesh stability.
+
+That diagnostic measured 1,209 frames from 143 to 203 seconds: p50/p95/p99 **43.9 / 54.8 / 125.3 ms**, maximum 166.5 ms, or **22.8 FPS** at p50. System commit averaged 50,557 MB and available RAM 2,045 MB; paging averaged 3,833 input pages/s. Removing the recorder did not remove memory pressure or recover the release performance. The submit thread took 43.7 ms, including 13.3 ms of card-copy work and 18.2 ms of list steps. Instrumented GPU command time was 24.4 ms/frame; direct-list occupied time was about 26 ms, with about 0.67 ms in preludes. These values are diagnostics, not a comparable release regression or a 60 FPS result. A true release build with the same switches and scene is required next.
+
+The repaired protection census now observes the previously missed placeholder classes, including 0x8404. The final samples include roughly 32–47 MB/frame sent in that class and no fetched bytes. They do not validate dropping copy-back work: protection changes and aliases remain incompletely tracked, and the census is not a proof that all GPU accesses obey the proposed class interpretation. No new read-only elision was enabled.
+
+`fixed-rel1-1130-0202` is the true release profile without diagnostics, built after the host and Mandy correctness fixes. It kept PAIRED_LANES=1, SHADER_HOT=0, the three suspects and other pending performance flags off, frame generation off, and the same scene. Its nominal 90-second window selected 18 frame-time blocks containing 3,596 intervals and 90,209.1 ms: mean **39.8629 FPS**, p50/p95/p99 **23.1 / 39.3 / 44.8 ms** (43.3 FPS is the reciprocal of p50, not the mean), maximum 52.0 ms. No freeze or crash was logged. Available RAM averaged 6,243 MB, system commit 46,354 MB, paging 1,987 input pages/s, and GPU SM activity 94.7%. The debug run's roughly 23 FPS was not reproduced in release, but this is not a gain over the prior release baseline. Twenty seconds of GDI/NVENC recording are included in the window; its tail is not comparable to the prior run without video.
+
+The new video is valid: 1904x1040, 970 encoded frames over 19.983 seconds, variable frame timing. The first eight seconds resampled at 60 Hz give 61/480 canopy observations below -23 (minimum -27.41, median -10.86). The native image at 1.433 seconds shows the canopy, bushes and the potted plant absent while their trunks/pot remain; other native frames show the vegetation present. Hair is present in that specific absent-canopy image. Thus the four host fixes did not resolve the visible defect, even though their D3D12 errors disappeared in the debug run. The resampled observations are not independent rendered frames or a general quality score. Evidence remains in the external run folder.
+
+The new shader refusals were compared by identity: all 808 distinct failures in `fixed-light1` occur in the first 18,260 records of the append-only historical refusal file (2,325 distinct identities), the prefix loaded at the start of that run. None of those 808 occurs among the 17,560 distinct shaders translated successfully in `indirect-live1`. No translation regression by identity was found in that comparison; draw coverage still needs its own scene comparison. Calling these newly attempted failures new broken shaders would be incorrect.
+
+An optional `PLACE_COPY_TRANSITION_ONLY` experiment now omits only the global barrier after `place_copy` returns COPY_DEST to COMMON. It keeps the earlier global and all resource state transitions; `place_source` is untouched. The transition's COPY-to-ALL scope already finishes the copy, including its source read, before later work. In session 43740, all three hardware/debug gates passed with the flag explicitly enabled: same-submission SRV consumers, copy/draw/copy/draw, and a new self-copy followed immediately by a real compute overwrite of the original range. The latter checks 1 MiB of preserved destination bytes and new source bytes with no intervening barrier in the self-copy case. The flag remains off pending A/B; the current scene has only about 24 eligible copies per frame, so no large gain is assumed.
+
+### Indirect batch invalidation and divergent-loop regressions
+
+The production `INDIRECT_BATCH=2` path retained an argument batch across a counted or multi-record clamp after a dispatch wrote new arguments. The individual clamp saw the new record, but a following simple dispatch could reuse the batch from before the write. Two hardware tests exercised the production batch/window/clamp selector and actual ExecuteIndirect calls: both failed before the fix in session 46264, with the source and middle dispatch at 7 but the final dispatch at 1. The D3D12 debug layer was clean, so API validation alone did not detect the stale-data defect. Code review also found that a resource-free direct draw did not terminate a batch marked as written, contrary to the batch boundary contract.
+
+The selector was mechanically extracted into `State::indirect_arguments` so the tests consume its actual returned resource, offset and stride. An individual clamp now calls `synced()` before recording its wait/clamp, and every actual draw calls it through `drew()`. This discards only a batch marked as written; independent dispatches still share batches. In session 55046, counted, multi-record and direct-draw boundary tests all passed on hardware with the D3D12 debug layer required and no reported messages (0.25, 0.25 and 0.24 seconds). The direct-draw test records a real DrawInstanced and uses `drew()`, but does not cover `State::prepare/bind`. Live flicker attribution and performance after this correction remain pending.
+
+Separate shader regressions exposed invalid local-wave certificates: a loaded VGPR compared with the first-lane index, a first-lane guard ORed with an extra lane, and a strict subset of the first-lane mask can change the total number of reservations between console wave64 and independent wave32 halves. The flat production selector still selected an exact form in those tests; the failed certificates alone do not identify the title's flicker.
+
+The divergent-loop versions then reproduced a production-selected shader error in session 38764, before a convergence fix. Each logical lane performs lane-number-plus-one iterations. The canonical first-lane reservation should total 2,080, and the exact paired control did; the selected plain form returned 1,552 in every output lane. The extra-lane case returned 1,616 against the console/paired total 2,144. Forced-local output also differed between halves (1,584 versus 2,080 for the canonical case), consistent with an early post-loop read when barriers from different iterations meet. All four paired controls passed. These are synthetic execution failures, not measurements of which live title dispatch removes the foliage. Classification of a divergent loop's latch, the allocation proof and the preference for exact forms are under correction; reducing a barrier-cost threshold would not repair the underlying validity error.
+
+`SHADER_HOT=32` now selects an off-by-default GUARDS experiment. It removes an intermediate select only when every use is eventually hidden by the same arm of a select with the identical SSA condition. Memory, wave operations, phis, branch/select conditions, integer division/remainders and unsafe conversions stop the proof. No operation is moved or duplicated, and final observable guards remain. Session 55046 passed all six tests selected by `guards_`, including the new bit-pattern equivalence, escaping-use, proof-budget and generated-program checks and two parser/structure checks. Hardware paired regressions, emitted-code comparisons and runtime performance are still pending. HOT is fixed for the process and cached translations/PSOs; changing its environment value is not a valid in-run A/B.
+
+Session 46250 then ran the same five paired hardware regressions with GUARDS off and on, in separate processes from one test executable. All five passed in each mode, with no skipped hardware execution. These test durations are not performance benchmarks.
+
+The convergence correction now puts a loop-closing branch in its own divergent region for every lowering, rather than only paired/pair-meeting modes. A plain form can no longer place an exchange there based on the false claim that all lanes revisit it. The local-wave verifier additionally requires a canonical MBCNT lane number and the complete first-lane reservation mask, but changes only its final verification pass; the previous dependency/effect veto remains. When paired is enabled and applicable, all existing exact plain forms are attempted before paired, with independent local halves deferred until both exact routes fail. The cost threshold stays at eight added barriers. No shader hash was added or special-cased.
+
+In session 29543, all 13 local-wave regressions passed: five CPU checks and eight hardware counters, including all four divergent loops. The production selector now picks paired for those loops, and every output lane matches the console counter. The canonical forced-local case also executes correctly after its meetings move out of the divergent loop; the invalid guard variants are no longer certified. All 35 broader wave64 tests passed with HOT32, including the five paired regressions; three pre-existing unsupported wave64 controls returned without hardware execution, as before. Independent review found no static blocker. This fixes the reproduced synthetic errors; title flicker and frame time still require the next live release run. The verifier's other pre-existing approximation limits are not claimed to have been generally proved.
+
+The new selection fixtures initially depended on the launcher's PAIRED_LANES=1 setting. Executing the existing test binary with all VICTORY_* variables removed reproduced three failures: the optional paired mode was off, so the existing approximate fallbacks produced loop totals 2,112/1,024/32 instead of 2,144/4,096/64. A test-only thread-local override now enables paired only around the production selector under test and restores the previous value by Drop. It changes no production default and uses no process-wide environment mutation. In session 27493, all 13 tests passed in a clean environment without the host feature or launcher flags.
+
+### Release coverage and further live controls
+
+The frozen release from `fixed-rel1` and the new release were compared on the same 533 input files and environment with the same DXIL validator. All 533 emitted and validated in both, with no final loss. The 22 changed DXILs were exactly the programs moving to paired: seven formerly local, four plain and eleven plain retries. The other 511 DXIL hashes were identical. Static barrier calls fell from 1,473 to 1,414; total DXIL grew from 25,032,792 to 25,742,780 bytes. This is translation coverage, not full execution equivalence. Complete per-program provenance remains outside Git under `profile/wave-baseline174-1130-before` and `profile/wave533-1130-after`.
+
+On the same new release, the eight selected expensive programs all validated with HOT0 and HOT32 (16/16, no pipelines or dispatches). GUARDS removed 2,285 selects and 3,628 bitcasts: 101,738 to 95,825 IR nodes in total. The HairOnly pass went from 46,499 to 41,898 nodes; its embedded name identifies shadow-mask generation, not hair geometry generation. Wave operations, phis, handles, blocks and all 14 memory fences were unchanged; no group barrier exists in these eight programs. Seven DXILs changed, with the vertex shader identical. Driver optimization may already eliminate bitcasts, so no frame-time gain follows from these counts. Evidence is in `profile/guards-offline-1130/run-current`.
+
+`wave-fixed1-1130-0250` ran the new true release with HOT0, the three original suspects off, BATCH2 and frame generation off. Its nominal 90-second window selected 18 blocks containing 3,482 intervals and 90,243.8 ms: mean **38.5844 FPS**, p50/p95/p99 23.8/39.7/44.3 ms, maximum 66.0 ms; 42.0 FPS is the reciprocal of p50, not the mean. The world began at 103 seconds and the measurement covered 130-220 seconds, so its warmup differs from the earlier release control. There was no freeze, crash or device loss. Median draws/frame were 4,382, available RAM averaged 6,062 MB, commit 46,311 MB and GPU SM activity 94.8%. This is not a demonstrated speed gain.
+
+The same run's video confirms that the visual defect remains. Its first eight seconds contain 41/480 resampled canopy observations below -23. The exact resampled image at n=466 (7.7667 seconds) shows hair, palm geometry, bushes and the potted plant absent together. A normal frame shows them present. Accurate extraction must use the same fps=60 filter and sample number as the score: seeking directly to the rounded timestamp in the variable-rate video can select the following good frame instead.
+
+`wave-batch1-1130-0256` changed only INDIRECT_BATCH to 1 in the same executable. Ending the batch at every dispatch did not solve the defect: the exact n=119 image and the four-second image still show missing hair and vegetation/partial palm geometry. There were 96/480 canopy observations below the same scene-specific threshold. Its nominal 90-second window selected 18 blocks containing 2,578 intervals and 90,413.5 ms: mean **28.5134 FPS**, p50/p95/p99 27.7/55.4/72.6 ms, maximum 183.4 ms (36.1 FPS is the reciprocal of p50), with no recorded freeze/crash. Its world began at 36 seconds and its window was 112-202 seconds; median draws/frame were 4,645, commit 48,427 MB and available RAM 5,006 MB. This remains a diagnostic control, not a default change or a solution. Resampled observations are not independent rendered frames.
+
+Review of the earlier bounded probe found a coverage gap: it retained 256 of 30,048 matching calls, the first 32 per frame. All 44 observed programs with Hair/Tree/Foliage/Grass/Prop names were outside those samples, including the named foliage mesh consumers. The one raw/clamped difference belonged to a weathering draw, not an identified hair/foliage consumer, and did not contain the clamp's actual input. The release logs also lack per-shader bindings. Named consumers and producer candidates were mapped externally for the targeted probe below; a recording-frame label alone cannot identify the image actually presented.
+
+### Exact interval means and targeted present/argument evidence
+
+The mean frame rate is `1000 * number_of_intervals / sum(interval_ms)`. The configured window is read from each run's `window` file as Unix bounds `a <= block_timestamp < b`; every selected `frame times, ms` block contributes all its logged intervals. Dividing their count by the nominal 60 or 90 seconds is incorrect when the selected blocks cover a different duration. This selection does not clip individual frame intervals at the wall-clock boundaries. The reciprocal of p50 is also not the mean. The first five recalculations, source-log hashes and exact per-block receipts are in `<data dir>\issues\fps-interval-means-1130.json`; the separate HOT0 receipt is `<data dir>\issues\fps-hot0-interval-1130.json`. The later EARLY_SIGNAL pair, executable hashes, decimal interval sums and per-block means are recorded separately in `<data dir>\issues\fps-early-signal-flicker-audit-1130.json`, generated by the sibling `fps_early_signal_flicker_audit_1130.py`; the calculator checks each interval count against the run's report and requires identical retained executables.
+
+| Run | Unix window, start inclusive / end exclusive | Blocks | Intervals | Sum, ms | Mean ms/frame | Mean FPS |
+|---|---|---:|---:|---:|---:|---:|
+| fixed-rel1-1130-0202 | 1796015051 / 1796015141 | 18 | 3,596 | 90,209.1 | 25.0860 | 39.8629 |
+| wave-fixed1-1130-0250 | 1796017953 / 1796018043 | 18 | 3,482 | 90,243.8 | 25.9172 | 38.5844 |
+| wave-batch1-1130-0256 | 1796018303 / 1796018393 | 18 | 2,578 | 90,413.5 | 35.0712 | 28.5134 |
+| target-mesh2-1130-0332 | 1796020502 / 1796020562 | 11 | 2,129 | 55,691.2 | 26.1584 | 38.2287 |
+| target-learned0-1130-0341 | 1796021020 / 1796021080 | 12 | 2,336 | 60,773.3 | 26.0160 | 38.4379 |
+| target-hot0-1130-1130-0349 | 1796021534 / 1796021594 | 12 | 2,299 | 60,882.4 | 26.4821 | 37.7613 |
+| target-early0-1130-1130-0404 | 1796022412 / 1796022472 | 12 | 2,148 | 60,887.5 | 28.3461 | 35.2782 |
+| target-early1-repeat-1130-1130-0412 | 1796022936 / 1796022996 | 12 | 2,256 | 60,875.8 | 26.9840 | 37.0591 |
+
+The three targeted runs used one release executable built with `diagnostics`, D3D12 debug and GPU timing off, no full recorder/PNG capture, frame generation off and SHADER_HOT=0. They are release measurements with instrumentation and native video, not pure-release controls. The targeted configuration used nine external shader filters, 24 recording-frame labels, a 256-sample total cap, 12 samples per label and two records per indirect call. At most the first operation of each PSO per recording-frame label is selected. Direct Dispatch and DispatchMesh events share the budget and report emitted CPU group counts without extra readback. Indirect snapshots still copy the GPU source/count and executed scratch immediately before consumption, retain resources until reset and Map only after the latest submission's fence.
+
+With the probe enabled, an immutable glyph atlas writes the present job's `Shown.frame` onto its backbuffer. Boundaries log that present's fence and the preceding present fence. The analyser matches the COM identity of the Host retirement fence and `previous_present_fence < sample.fence <= present_fence`; this is submission order in the retirement domain, not proof of pixel causality or display-completion time. Reused recordings, ambiguous replays and missing/overlapping boundaries remain unassigned. There are at most 52 present boundaries in these runs and two reports per selected recording; source COM/offsets and truncation are explicit. The frame-label decoder retains unconfident labels as missing, and resampled video rows are never counted as independent game frames.
+
+`target-mesh2-1130-0332` kept COMPARE_HOT=1 and DECLARE_LEARNED=1. It captured **199 reports: 80 direct and 119 indirect**, from 2,448 matching calls; 2,249 calls were outside the sampling quota. Eight of nine filters and ten PSOs were observed. Every report had a unique retirement interval, with no reuse, replay ambiguity, invalid-under-guard arguments or truncated records. All 119 indirects were single-record mesh commands without a count buffer; raw and executed bytes agreed. The 43 zero-group samples were not count-zero: 39 belonged to two PSOs that were always zero in the sample, and four were transient zeros of otherwise nonzero PSOs. HairVB and HairIB dispatch groups stayed at 127 and 323; PropNoCull stayed at 117. TreeCull's first sampled dispatch varied between 8 and 190 groups; it had about twelve matching calls per frame, so those changes need not describe the same logical batch.
+
+The baseline's arguments cover present intervals **6393-6417**. Three transient zero samples (28-30) belong to interval 6396, and sample 37 to 6397; raw source and executed arguments were already zero together. Manual native-image inspection found palms and the potted plant present at FRAME6396, and missing left/background tree/palm geometry at FRAME6397 while the central palm and pot remained. Thus a zero of the first sampled call is not a general mesh-loss detector. The confirmed missing-vegetation image at **FRAME6425**, resampled n335/n336, is outside the argument window. Hair remains in that image. The earlier right-hand colour ROI reported zero of 480 samples below -23 because a passing truck contaminated it; that was a false clean result, not evidence of stable foliage.
+
+A central palm ROI at `(900,170,100,100)`, using the fraction of pixels with luma below 50, separates the baseline's manually inspected FRAME6425: its fraction is zero. The full twenty-second baseline video has repeated zero/near-zero central-ROI observations, including n335/336, n668-670, n751/752 and n823. These remain a scene-specific proxy; image inspection determines what disappeared. Native frame IDs were checked against the decoder, including FRAME6231 with vegetation present, FRAME6425 without it and FRAME6495 with it present again. Full per-PSO identities, arguments, video labels and images remain outside Git in the run folder.
+
+`target-learned0-1130-0341` disabled DECLARE_LEARNED while keeping COMPARE_HOT=1. It captured **202 reports: 86 direct and 116 indirect**, from 2,325 matching calls; 2,123 calls were outside quota. Seven of nine filters and nine PSOs were observed. All reports associated uniquely, raw/executed arguments agreed, and there were no invalid/truncated samples or reused/ambiguous recordings. Twenty-three of its 24 zero-group samples belonged to one always-zero PSO. The only transient zero, sample 175 at present interval **6488** (video n310/n311), belonged to the mesh family normally dispatching one group. Native inspection of n97, n310 and n392 found hair, palms and the potted plant present, including FRAME6488. The full twenty-second central-ROI scan had 1,200 resampled observations, a minimum dark fraction of 0.6572 and no disappearance-like drop.
+
+This contrast does not establish that learned declarations cause the defect or that disabling them is sufficient. The first-operation samples and scene content differed: one baseline PSO contributing 19 stable zeros had no match in the control, PropNoCull changed from 117 to 104 groups, and TreeCull included 180 rather than 189/190 groups. The drop from 43 to 24 zero samples is therefore not a repair metric. The measured mean difference was only -0.1424 ms/frame (+0.2093 FPS), within the separate-run noise bar. Sampling of GPU arguments also does not prove that GPU outputs became coherent with title CPU memory before a signalled fence.
+
+`target-hot0-1130-1130-0349` then disabled **COMPARE_HOT**; this is distinct from SHADER_HOT, which remained zero throughout. It completed without a crash/device loss and measured p50/p95/p99 **25.6/33.8/40.8 ms**, maximum 68.9 ms, with the **37.7613 FPS mean** above. Its probe produced **228 reports: 84 direct and 144 indirect**, all associated, with 48 zero-group samples and no raw/executed difference. Both inspected visual failures are outside its 24-frame argument window: n71, **FRAME6192** at 1.1833 seconds, lacks palms, bushes and the potted plant while hair remains; n1034, **FRAME6759** at 17.2333 seconds, has partial/square foliage with the pot and hair present. Their central dark fractions are 0 and 0.1004, while the remaining observations have a minimum around 0.623. This control rules out claiming a general visual fix from the clean twenty seconds of LEARNED=0. No launch default or 60 FPS claim follows from these runs.
+
+### Cold-piece comparison and publication after a real fence
+
+The synthetic hardware regression `host::upcheck::tests::cold_piece_is_visible_when_its_queue_fence_completes` reproduced a separate correctness defect in COMPARE_HOT. It creates a 4 MiB carded buffer with its comparison twin, lets the previous hot/sent windows expire by advancing 300 test frames, and makes two integral write declarations in the same frame. The first keeps a word zero; the second writes `0xa5b6c7d8` on the GPU. It uses the real `execute_own`, `late_signal` and title fence, then saves the title word immediately after observing fence completion, before any further submission, readback or settle. An auxiliary readback afterwards independently checks that the GPU performed the second write. EARLY_SIGNAL, DECLARE_LEARNED, DECLARE_BOUND, DECLARE_PAGES, MARKS, PLACED_BEHIND, PICKED_WRITES and UPCOPY_CHECK are zero in both processes; relay mode 2, relay copy, hardware and D3D12 debug are required. The test verifies the effective HOT value before and after the sequence, including an A/B override.
+
+The **before-fix gate, session 5657**, passed with HOT0 in 0.38 seconds: the title held `0xa5b6c7d8`. HOT1 failed in 0.23 seconds: the title still held zero after the fence, although the auxiliary GPU readback held the new word. Both reported `queued_signal=true` at frame 300. The failure is at the final title-memory assertion, after the GPU-content assertion. This proves stale publication for the synthetic sequence; it does not identify a particular missing mesh in the game.
+
+The correction removes comparison deferral by frame, including LEFT/owed, the sent/looked/left state and the upload-hash filter associated with deferred pieces. `card_before` includes every declared span, preserving its existing compare/fetch ordering and the fallback when a twin or difference-buffer capacity is unavailable. The legacy COMPARE_HOT option now requests tracking for the experimental learned-declaration history and census; it never omits a comparison. Naming it in A/B still retains that history in both phases, and DECLARE_LEARNED's existing dependency on `named()` is preserved. This does not repair the independent EARLY_SIGNAL contract or establish that learned declarations are safe.
+
+The correction was applied **after** the two EARLY_SIGNAL live controls below. The **after-fix gate, session 71082**, passed HOT0 in 0.30 seconds and HOT1 in 0.26 seconds, both with the new title word after the real fence and the matching GPU word. The callback collector uses `ID3D12InfoQueue1` with IGNORE_FILTERS, so the relay draining InfoQueue cannot hide an error; it unregisters before inspecting its independent notes. No ERROR or CORRUPTION was recorded. Warning **1424**, a queue Wait for the always-satisfied fence value zero, appeared in the before-fix HOT0 run and in both after-fix runs; these are not warning-free gates. Evidence is in `<data dir>\issues\gates-hot-publication1-hot{0,1}.{out,err}` and `gates-hot-publication2-hot{0,1}.{out,err}`.
+
+### EARLY_SIGNAL control and repeat with the same executable
+
+The next controls both used the retained release-with-diagnostics executable with SHA-256 `586d46b54abea0d7b3a918884649e4d806044f0b42e1dd65aa7a5ddcf74d7c3e`, before the HOT production correction. COMPARE_HOT and DECLARE_LEARNED were zero, frame generation stayed off, and shader/draw coverage was preserved. The comparison changed EARLY_SIGNAL from 0 back to 1 in separate processes. Each nominal measurement window was 60 seconds, with a forty-second native GDI video. Both completed without a crash.
+
+`target-early0-1130-1130-0404` measured **35.2782 mean FPS** from 2,148 intervals totalling 60,887.5 ms, with p50/p95/p99 **27.3/41.4/48.5 ms** and maximum 205.8 ms. Its forty-second central-palm scan contains 2,400 resampled observations, minimum dark fraction **0.6481**, and no observation below 0.2. Native inspection confirmed hair, palms, bushes and the potted plant present at FRAME6094 and FRAME7364. This is a clean observed window under the scene-specific check, not a guarantee for all scenes or all rendering paths.
+
+`target-early1-repeat-1130-1130-0412` measured **37.0591 mean FPS** from 2,256 intervals totalling 60,875.8 ms, with p50/p95/p99 **26.4/32.5/41.7 ms** and maximum 73.6 ms. The repeated control reproduced the missing vegetation: n630/n631 at **FRAME6552** (10.50 seconds) have central dark fraction zero; n1531/n1532 at **FRAME7091** (25.5167 seconds) have fraction 0.0003. Native images confirm missing palms, bushes and the plant in the pot while hair remains. Vegetation is present again at **FRAME7092**, n1533. These are four resampled observations of two missing-vegetation frame labels, not four independent rendered failures. The native checks are retained as `repeat-check-02.png`, `repeat-check-04.png` and `repeat-check-05.png` in the run folder.
+
+The repeat's targeted probe produced **208 reports: 88 direct and 120 indirect**, with no zero arguments in its sampled window. The visually bad frames are outside its 24-frame argument window. Consequently, those samples cannot distinguish culling/output loss from a later alpha or resource-coherence problem. The old `frame-label-summary.json` absence field is not the central-palm metric and must not override these native confirmations; the central scores are in each run's `central-palm-full-scores.csv`.
+
+In this sequential pair, EARLY_SIGNAL0 cost **+1.3622 ms per interval / -1.7809 mean FPS** relative to the repeat with EARLY_SIGNAL1. The code's early-signal contract publishes title fences when prior submissions have been sent rather than when their GPU work and copy-back have landed. The repeated visual contrast supports investigating that synchronization/publication contract. Separate processes and changing scene/job data still prevent a universal causal or visual-cure claim, and neither run approaches 60 FPS.
+
+After these controls and the HOT regression fix, the launch defaults were made conservative in all three entry points: `Play-VIctory.cmd`, `apps/victory/src/play.rs` and `scripts/play-foxhound.ps1` now set COMPARE_HOT=0, DECLARE_LEARNED=0 and EARLY_SIGNAL=0 unless overridden. COMPARE_HOT's description reflects its remaining tracking role. The next acceptance step is a pure release performance run and longer visual validation with full shader coverage and frame generation off.
+
+### Pure release: residual foliage loss and a control without video
+
+Build session 1590 produced a pure release, without `diagnostics`, with the HOT publication correction and the three conservative launcher defaults. Its SHA-256 is `100d0cfd71a6c340744302e7afe44a2a73f7058befeec0e9f42415384206a708` (15,480,832 bytes). Both controls below copied this exact executable, restored the benchmark save and retained the existing rendering settings. Frame generation, SHADER_HOT, MARKS, PLACED_BEHIND, DECLARE_PAGES and the six agent experiments were off. COMPARE_HOT, DECLARE_LEARNED and EARLY_SIGNAL were explicitly zero. AT=180, WORLD_SETTLE=24 and MEASURE=90 were the same in both processes. Neither crashed or reported a freeze.
+
+| Run | Native video | Logged intervals | Sum of intervals (ms) | Mean ms | Mean FPS | p50 / p95 / p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| ordered-base-1130-1130-0427 | 60 s | 2,967 | 90,319.2 | 30.4413 | 32.8502 | 27.9 / 50.7 / 58.5 |
+| ordered-novideo-1130-1130-0445 | none | 3,392 | 90,248.4 | 26.6063 | 37.5852 | 24.5 / 43.0 / 49.1 |
+
+The first run's sixty-second central-palm scan contains 3,600 resampled observations. The minimum is **n1543 at 25.7167 s, dark fraction 0.0767**; the other observations are at least 0.7268. Native images at n1542/n1543/n1544 confirm one missing-foliage observation between intact images: palm crowns, bushes and the plant in the pot disappear or become incomplete, while the pot, car and hair remain. Images at n0 and n3599 also retain hair and vegetation. This pure release has no FRAME marker, so n1543 is a video sample index, not an independently identified present/frame. The proxy is specific to this camera and lighting; selected native images are not exhaustive proof about hair or every rendering path. Evidence is in `central-palm-full-scores.csv` and `ordered-check-01.png` through `ordered-check-05.png` beside the external video. **EARLY_SIGNAL=0 is therefore not a general visual cure.** It remains the conservative publication setting; the earlier forty-second clean window and the contrast with EARLY_SIGNAL=1 do not isolate the residual cause.
+
+The video interval was +4.932 through +65.645 seconds of the ninety-second measurement window, 67.46% of it. The raw interval means select complete log blocks by the exact Unix windows, respectively `1796023855 <= t < 1796023945` and `1796024926 <= t < 1796025016`, and use `1000*N/sum(ms)`. The no-video control used the existing `fps-measure.sh` path directly through the ignored helper's FPS_VIDEO=0 option; it retained the executable freshness check, fixed runner path, save restore, counters and screenshot after measurement. The observed difference is -3.8350 ms/+4.7350 FPS, but this is a serial pair, with changing scene/streaming state and the video helper's temporary topmost setting, not an isolated causal cost of encoding.
+
+All 87 memory samples of each run are inside its measurement window. With video, system-wide Pages Input/sec averaged 3,522.44, available memory 4,516.82 MiB and committed memory 47,352.66 MiB (46.243 GiB). Without video these were 759.45, 6,630.41 MiB and 45,946.02 MiB (44.869 GiB). These are whole-system counters, and Pages Input is not exclusively pagefile activity. The video run concentrated 21,626.98 Pages Input/sec in its first ten seconds and 1,689.07 afterwards; these are not boot samples. GPU SM utilization averaged about 95% in both. Encoder-active samples used a memory clock of 10,251 MHz; the no-video run had encoder zero and 10,501 MHz throughout. The counter differences reinforce the need to separate visual recording from performance acceptance, without subtracting an estimated recorder cost from FPS. Exact blocks, hashes and counters are retained in `issues/fps-ordered-base-1130-audit.json` and `issues/fps-ordered-novideo-1130-audit.json` outside Git.
+
+### GUARDS cold start and the derivative proof boundary
+
+`ordered-guards-1130-1130-0436` changed SHADER_HOT to 32 on that same executable, but PRELOAD=0 left the new translation/pipeline variant cold. It spent roughly 150 seconds at one draw per frame, then entered the world while recording threads waited for host compute pipelines. One stall exceeded sixteen seconds before a title-side null-write exception ended the process at about 202 seconds. Session 99201 returned 1 before a measurement window or video was created. This is **not a valid FPS result**, and no device removal is recorded. The launcher already documents that null-write signature in connection with slow cold pipeline creation. A prepared-cache repeat is needed; the failure alone does not establish a shader-result regression.
+
+A separate review found that GUARDS accepted the entire `dx.op.unary` ReadNone family, although DXIL derivative opcodes 83-86 read neighbouring lanes. No current production emitter caller was found using those derivative opcodes; its quad operations already escape the proof. Nevertheless, a four-lane IR oracle reproduced the generic bug: preserving the neighbour values gives 190/290 in the one observed lane, whereas removing the intermediate select gives 10/20. Before the fix, session 91552 passed six related tests and failed the new test with all four wrong results. The correction requires a known lane-local family, constant i32 opcode and matching arity. Session 69375 then passed all seven selected tests in 0.02 seconds. This fixes the proof boundary, not the title crash or the residual foliage defect. SHADER_HOT remains off by default, and 60 real FPS has not been reached.
+
+### Mesh READFIRSTLANE: a reproduced wave-width mismatch
+
+The constructed 128-thread mesh test reached the RTX 4070 SUPER (10de:2783, physical wave range 32..32) in `gates-mesh-firstlane-before3`, session 11884. Flat thread IDs, independent console-wave bases, write markers and surrounding sentinels all matched. The sole failure was READFIRSTLANE: the four physical waves returned 0, 32, 64 and 96, each repeated 32 times, instead of console-wave bases 0 and 64, each repeated 64 times. The test took 0.18 seconds and the required D3D12 debug layer reported no warnings or errors. Two earlier attempts had fixture setup defects (user-data root indexing, then an ignored initial state on a DEFAULT buffer); those were corrected before calling this a translator failure.
+
+This is a concrete translation defect, but its relationship to the live foliage or hair loss remains unproven. Static inspection found common preamble reads in the five targeted mesh consumers, as well as partial-EXEC descriptor-selection loops that cannot safely receive group barriers. The opt-in correction, `VICTORY_MESH_FIRSTLANE=1`, is limited to full-EXEC reads proven to be reached by the entire group without an intervening return or loop, and with no later reentry. It preserves the title's LDS range and indices; one private dword per thread follows the title's allocation, within the mesh limit of 28 KiB. Reads already proved uniform and groups of at most 32 threads retain the previous path. The switch is process-fixed, participates in the translation-cache key and remains off by default.
+
+After static review, session 46093 passed all four CPU checks: the common-path proof, scratch bounds, preservation of both synchronization barriers per exchange through cleanup, and identical translated/validated DXIL for an excluded partial-EXEC read. The hardware test was then run separately, on the same NVIDIA adapter, with the option enabled: session 80411 passed in 0.22 seconds, including all 128 broadcast values, controls, sentinels, a 512-byte PSV0 scratch declaration and clean debug messages. Disabling the option in the same test binary reproduced the original 0/32/64/96 broadcast in session 94171 (expected failure, 0.19 seconds). After excluding descriptor-waterfall reads from scratch reservation, session 2982 repeated the four CPU checks and the hardware gate; both passed, with the NVIDIA test taking 0.19 seconds. These gates establish the constructed defect and its limited fix; a live visual repeat is still required, and no game-flicker cure or frame-time gain is claimed.
+
+The frozen release diagnostics executable was compared with MESH_FIRSTLANE off and on against all 1,138 distinct captured mesh inputs in `profile/mesh-coverage-1130/experiments/mesh-prefix1`, session 56135. In each arm, 1,128 programs validated and the same ten failed final DXIL validation. There were no coverage regressions or improvements, and the five targeted consumers validated in both arms. The validator binary was identical; input/output/primitive signatures and every PSV0 byte outside the shared-memory size agreed. The differential coverage/interface gate passed, while each individual translation arm correctly returned failure for its ten refusals. The enabled arm changed 1,075 DXIL programs, increasing total output from 24,519,435 to 24,758,231 bytes and the static barrier count from zero to 7,096. Those static totals do not measure GPU cost. Five constructed CPU tests of the external comparison helper passed in session 13318, including rejection of missing targets, changed interfaces and modified artifacts. Full manifests, validator diagnostics, DXIL and hashes remain outside Git.
+
+The ten pre-existing validation failures split into five mixed interpolation-mode rows and five vertex-plus-primitive outputs over 32,768 bytes. Their final validator diagnostics and stderr are identical across arms; none is a targeted consumer. Their DXIL is not identical: the correction adds 512 bytes of scratch and four or six static barriers, while preserving signatures and the rest of PSV0. These remain real validation gaps; this audit does not establish that they are benign or responsible for the observed flicker.
+
+The longer argument trace passed all eleven CPU tests in session 11884. Its frame/sample limits are now 4096/32768, with disjoint slots in one lazy readback allocation per engine and no reuse of a slot after landing or reset. At two records per sample each engine's allocation is 2.625 MiB; the configured maximum of sixteen records is 20.125 MiB per engine. These figures exclude metadata and log memory. The native-video helper keeps the FRAME marker and requests 120 seconds, but samples may end before the video when a quota fills; the uncovered tail must remain unassociated. This path has not yet been validated in a live run.
+
+### CARD_COMPARE final combine: correct but not worth retaining
+
+The final-combine unroll candidate passed the full hash/output oracle on both the RTX 4070 SUPER and WARP, for both span and run layouts, all three modes, three boundary/skew cases and nine update phases. `gates-card-compare-unroll1` in session 11884 executed the release test in 0.94 seconds. A separate release process, with the debug layer off and other host work paused, repeated hardware correctness and measured eight alternating GPU-timestamp pairs for each of twelve workloads (`gates-card-compare-cost1`, session 93704, 1.68 seconds). Upload, recording, submission, fence waits and CPU readback were outside each timed interval; the resources were initialized DEFAULT allocations.
+
+The median differences were -0.512 to +206.848 microseconds per entire timed batch for the span layout, and 0 to +3.584 microseconds for the run layout. Most batches contained eighty rounds; these are not per-frame savings. No workload showed a relevant gain. The runtime selector, its switch and its dedicated fixture were removed, preserving the existing production compare shaders. The reproducible patches, fixture and receipts remain outside Git under `<data dir>\patches\card-compare-unroll-1130` and `<data dir>\issues`. This experiment does not justify another game run or a performance claim.
+
+### Workspace gates before the next mesh run
+
+`workspace-1130-mesh4`, session 66846, passed all four required gates: default and all-feature Clippy with warnings denied, `cargo test --workspace --locked`, and asset policy (415 files). The GPU unit suite reported 873 passed and 47 ignored; the shader suite reported 412 passed and five ignored. Opt-in hardware checks described above were run separately. The full commands, timestamps, exit codes and logs are retained in `<data dir>\issues\workspace-1130-mesh4-results.json` and its sibling files.
+
+Closing these gates required registering the new diagnostic IDs, deleting the retired pool warning's unused registry entry, mechanical extraction of existing tests/helpers to respect the Rust file-size cap, and local Clippy fixes. Two pre-existing early-depth tests also had stale fixtures: `0x1450` contains a memory-execution bit and therefore uses the compulsory early-test path, whereas the tests expected the optional path. The two focused tests failed before the correction (session 44352) and passed afterwards (session 42644). They now cover the optional on/off path, each memory-execution bit and both together with the switch on and off, the correct diagnostic buckets, and validation of all nine emitted DXIL results when the validator is available. Production early-depth behavior was unchanged. The next live run still has to establish the mesh correction's effect on image stability and GPU time.
+
+### Mesh correction enabled: first list profile
+
+`mesh-first-lists-1130-1130-0559`, session 16518, ran the new release diagnostics build with MESH_FIRSTLANE=1, SHADER_HOT=0, COMPARE_HOT=0, DECLARE_LEARNED=0 and EARLY_SIGNAL=0, without video or frame generation. The full preload processed 185,478 registered pipeline records in 878 seconds; its log and receipt were copied into the run folder. The run completed without a crash or freeze. In window `1796030238 <= t < 1796030298`, eleven selected blocks contained 1,965 intervals totalling 55,814.1 ms: 28.4041 ms mean, 35.2062 mean FPS, and 27.6/36.3/45.1 ms p50/p95/p99. The saved image has hair, palms, hedges and the potted plant present; a single image cannot settle intermittent loss.
+
+The direct queue's weighted union of stamped lists and preludes was 23.2528 ms per frame: 22.6567 ms of lists and 0.5971 ms of preludes, about 81.86 percent of the measured span. There was no compute-queue block in the window. The longest individual list was 3.58 ms. Two list families alternated as the longest, but the printed pipeline names are members of each list rather than exclusive attribution. The next useful performance recut is per-command lite timing. This is an instrumented result: list timing also disables RECORD_BEHIND and SENDS_BEHIND, so these frame times do not isolate the mesh correction's cost or replace a plain-release acceptance run.
+
+Every block of the separate pass/wait ring reported lost stamps: 3,947 pairs in total, between 244 and 525 per block. This ring is distinct from the per-HostList timestamp heaps. Its retained pairs showed compare at 1.5196 ms/frame, hash at 0.0500 and ambient categories totalling about 0.3308; they are incomplete bounds that can include preceding or overlapping work and must not be extrapolated or added to the list union. None of the ten offline mesh validation failures was explicitly named in this run's game/preload logs; aggregated refusals lack enough identity to rule out participation. Their available names did not identify the five targeted foliage consumers.
+
+### Mesh correction enabled: residual foliage loss in the long video
+
+`mesh-first-long-1130-1130-0629`, session 16137, used the same executable and translation settings as the completed list profile, reusing its verified preload with PRELOAD=0. It completed with no crash or device removal. Its single 332 ms world freeze was at 09:30:49 UTC, during heap-view/list preparation, about 126 seconds before the measurement window. The 150-second window reported p50/p95/p99 of 28.2/42.6/49.5 ms over 5,239 intervals; video and the argument probe were active, so this is not plain-release FPS acceptance.
+
+The video is 120.000 seconds at the native 1904x1040 client size, with 6,431 encoded frames. Resampling to 60 Hz yields 7,200 observations: all FRAME labels decoded confidently, representing 3,841 distinct presents from 7169 through 11224, with no decreasing IDs. These observations do not cover every game present. A fixed dark-pixel threshold saturated as the scene became night. A Sobel/temporal-median proxy over palms, hedge and potted plant was therefore calibrated against the known bad observation 1543 in `ordered-base`; that existing loss was the strongest event in the calibration interval, with stable sky/pavement controls.
+
+The new video has a visually confirmed loss at observation 6770, 112.833 seconds, FRAME 10991. Native images show normal vegetation at FRAME 10990, simultaneous disappearance of the palms, hedge and plant at 10991, and return at 10992. Hair, character, car and ceramic pot remain. The labels were also read manually; the first and last video images retain vegetation. The strongest structural drop was 64.4 percent with stable controls. This establishes at least one residual occurrence with MESH_FIRSTLANE enabled; the correction fixes the constructed wave-width defect but does not cure this game flicker. Lesser metric candidates were not all classified manually.
+
+The bounded trace completed without parse errors, readback misses, failed allocation, ambiguous replay or recording reuse. All 32,768 reports joined a unique retirement interval: 20,504 indirect and 12,264 direct. There were no sampled raw/final argument differences or invalid guarded arguments. Its 4,788 zero samples were mesh dispatches with [0,1,1], executed count one and raw equal to final; one sampled mesh/pixel pair was always empty. These selected zeros do not establish pixel causality. Sampling covered 3,468 presents from 7331 through 10801; 3,281 appear in the video between 4.750 and 107.217 seconds. The confirmed bad FRAME 10991 lies beyond the sample quota, so it has no captured arguments. A repeat focused on the mesh consumers can preserve the bounded allocation while extending coverage through the video. Full trace, metrics, calibration and native images remain outside Git in the run folders.
+
+### Per-command GPU profile before testing GUARDS
+
+`mesh-first-lite-1130-1130-0644`, session 86918, completed without a crash or freeze using the same release diagnostics executable, MESH_FIRSTLANE=1 and SHADER_HOT=0, with lite/list timing and no video or trace. Its existing preload was verified and reused. The twelve complete log blocks selected by `1796032041 <= timestamp < 1796032101` contain 2,088 intervals totalling 60,918.0 ms: 29.175287 ms mean and 34.275584 FPS. These are complete blocks selected by their logging timestamp, not individually localized presents within exactly sixty seconds. The p50/p95/p99 were 28.6/36.7/44.7 ms. Every selected timing denominator agrees with its block's interval count.
+
+Weighted per-command timing is 21.731992 ms/frame. Dispatch contributes 9.84650 ms in 1,301.11 calls/frame, indirect 9.82984 ms in 4,316.68, and direct mesh 0.98194 ms in 757.34. The direct queue's independent list union is 23.839411 ms/frame, including 0.602926 ms of preludes. These measurements overlap and must not be added. The own-pass ring again lost timestamps (2,963 across the twelve blocks); its compare 1.56159 ms/frame and hash 0.05329 remain incomplete inclusive bounds. The top40 rows cover only about 56.8 percent of the total command timing, and a missing row is not a zero-cost program.
+
+The generation of hair shadow masks is the largest individual command in all twelve blocks: 2.24431 ms/frame in one call/frame, with block means 2.20-2.32 ms. The next compute-indirect command is 1.41923 ms/frame; a draw-indirect and another compute-indirect are 0.85169 and 0.84876. Tree-batch culling contributes 0.54834 ms across approximately twelve calls/frame. The denoise and decal programs named among the first members of the earlier long lists do not appear in these top40 rows. The profile therefore supports a controlled GUARDS32 test against the measured shadow-mask program: the prior offline reduction removes selects/bitcasts there, while its waves, memory operations and barriers remain unchanged. The driver/GPU benefit is still unmeasured. External `lite-summary` retains weighted blocks, raw source lines, ranking, parser warnings and an independent aggregation audit. This diagnostic run is not final plain-release FPS acceptance; 60 real FPS remains unmet.
+
+### A missing-vegetation present inside the active mesh probe
+
+`mesh-only-long-1130-1130-0652`, session 69875, repeated the same executable and translation settings with only the five mesh filters. It completed without crash, device loss or a reported freeze. Its thirty selected frame-time blocks contain 5,309 intervals totalling 152,265.1 ms: 28.680561 ms mean, 34.866821 FPS and 27.9/41.8/48.2 ms p50/p95/p99. These complete blocks include the native video and argument probe, so they are not pure-release performance acceptance.
+
+The 120.000-second video contains 6,145 encoded frames and 7,200 observations after 60 Hz resampling. All labels decoded confidently, representing 3,777 distinct presents from 7038 to 11156. The trace started at recording label 7192, approximately 5.56 seconds after recording began, and ended at the exclusive label 11288, approximately 3.09 seconds after the video ended. Six PSOs were active. It used 24,151 of 32,768 sample slots and ended because of its 4,096-frame limit, with no allocation failure or readback miss. All 24,151 indirect reports joined unique retirement intervals; no replay ambiguity, raw/final difference, invalid guarded argument or truncation was reported. Among video labels, 3,559 distinct presents have selected samples. The initial interval and other unsampled presents remain gaps.
+
+Native images confirm the broad vegetation loss at FRAME 9710 (observations 4702/4703, starting at 78.3667 seconds). Palms, bushes and the plants in the pot disappear while the character, hair, car and ceramic pot remain. FRAME 9709 immediately before and 9711 after contain the vegetation; their labels were read manually. Only those two repeated observations exceed 0.3 in this video's calibrated joint structure metric. Secondary reviewed candidates were ordinary occlusion by the character's arms or a vehicle. The video does not observe every game present, so this establishes at least one failure, not a count of all possible failures.
+
+This occurrence is inside the active probe. Six selected PSOs have exactly the same raw and executed arguments in 9709 and 9710, with executed count one and one complete sampled record each. Their two zero-X operations are also zero in both visually normal neighbors. In 9711, one positive X changes from 28 to 29; no zero is unique to the failed present. Samples 14840-14845 join fence 83110 to the interval `(83104, 83116]`, with the marker drawn and no ambiguous association. Five argument origins rotate between approximately 95 MB and 114 MB offsets in the same resource, but that rotation is regular in normal controls 9705-9712. Changed record addresses do not prove identity of the represented object.
+
+The scope of this observation is limited: 374,114 matching calls produced 24,151 selected samples, about 6.46 percent. These shader families were selected from embedded foliage names and associated pixel shaders, without prior proof of object or pixel ownership. Correct dimensions of their first selected calls therefore do not establish correct instance data, descriptors, mesh outputs or the unselected calls. The next probe needs to observe the actual work or relevant inputs of those operations. This active-window failure also rules out claiming that argument instrumentation always masks the broad loss. External `present-9710-audit`, `temporal-structure-120` and `temporal-native-main` preserve the exact operation identities, fence intervals, controls and images.
+
+### GUARDS32 with a prepared cache: no performance win
+
+The standalone preload in session 88828 completed in 1,224.75 seconds without starting the title. It attempted all 185,478 known pipelines, reported 1,492 without a host pipeline and no child-process crashes, the same refusal count as the HOT0 preparation. Matching counts do not prove identical refused identities. Its final library contained 11,185 of 11,362 requested loading/slow pipelines; that request set depends on observed compilation times and is not directly comparable to the earlier library's size. The receipt and log are in the external `issues/mesh-guards32-preload-1130` directory. The binary, launcher and helper hashes were checked before and after preparation and again before measurement; no Rust source changed between the HOT0 and HOT32 profiles.
+
+`mesh-guards32-lite-1130-1130-0727`, session 58094, used the same executable, MESH_FIRSTLANE=1, command/list timing, scene and switches as `mesh-first-lite-1130-1130-0644`, changing SHADER_HOT from 0 to 32. PRELOAD=0 reused that verified preparation. No video, build or other agent task ran during the measurement. It completed without crash, device loss or a reported freeze. Twelve complete blocks selected by timestamps in `[1796034617,1796034677)` contain 1,917 intervals totalling 61,054.4 ms: **31.848931 ms mean, 31.398228 FPS**, p50/p95/p99 **29.9/43.6/92.2 ms**, maximum 152.4 ms. HOT0 was 29.175287 ms, 34.275584 FPS and 28.6/36.7/44.7 ms. These are one ordered pair of diagnostic runs, not a balanced performance experiment or plain-release acceptance.
+
+Weighted command time rose from 21.73199 to 24.05879 ms/frame; the direct-list union rose from 23.83941 to 26.18655 ms/frame. List/prelude counts stayed close (236.68/72.69 per frame in HOT32). There is no compute-queue timing block. Hair-shadow-mask generation, present once in every frame in all twelve blocks, rose from **2.24431 to 3.91953 ms/frame**, despite its smaller IR. The decal reduction stayed at 1.42157 against 1.41923 ms; the hot draw stayed at 0.85001 against 0.85169. Gather Classified fell to 0.66740 from 0.84876, and the previously identified tree-batch cull fell to 0.12752 from 0.54834, while another compute program appeared at 0.6424 ms/frame. The top40 lists are censored, so absence in one arm is not zero and these changes alone do not establish equivalent work or individual causal speedups.
+
+Reported GPU core/memory clocks were 2700/10501 MHz in both runs, with encoder usage zero. The report's memory sampling still shows paging (1,208.5 pages input/s against 822.3); this pair does not isolate a tail-latency cause. A pieces-refused warning appeared once during boot, 2.55 seconds into the log, before the world and measurement. The final screenshot contains hair, palms, bushes and the potted plants; a single image cannot certify absence of the intermittent defect. The run's `lite-summary` retains weighted blocks and source lines. **GUARDS stays off: the measured result does not justify enabling it.** Further shader work will use a separate opt-in change and a fresh baseline. Sixty real FPS and a clean long visual run remain outstanding.
+
+### Literal-false wave votes: semantic gates before performance measurement
+
+The opt-in SHADER_HOT bit 64 removes only an exact declared `dx.op.waveAnyTrue(113, false)` with its required signature and attribute. Its false branch then enters the existing fold/dead-code cleanup. The loop body still executes once; variable votes, other declarations and side effects are preserved. The measured decal kernel contains thirty such artificial backedges, but the NVIDIA compiler may already eliminate them, so fewer DXIL instructions are not a performance result. HOT remains zero by default; HOT=1 includes the new experimental bit along with the other optional passes.
+
+The CPU before gate failed four of six cases for the intended missing transformation; the after gate passed all seven, including a variable three-iteration loop, an alternative join predecessor, one execution of stores/barriers, finish integration and twenty-three negative matcher cases. Five existing paired-wave GPU cases passed separately at HOT0 and HOT64, with all ten DXIL containers validated. Their sizes were identical, so these are compatibility controls rather than evidence that a changed shader executed.
+
+An additional synthetic compute gate explicitly requires an IR change, different and smaller validated DXIL, a hardware NVIDIA adapter and a clean D3D12 debug collector. Two groups of thirty-two threads execute both sides of a root-constant branch in both variants. All 264 UAV dwords are compared with an independent expected result, including guard records, an atomic body counter, loop/join values and a post-join marker. The first attempt stopped at DXIL validation because the fixture declared an unused raw-resource flag; removing that test-only flag resolved it. Session 98121 passed the exact ignored test: HOT0 was 2,328 bytes, HOT64 was 2,264 bytes, and all four GPU executions matched with no debug warnings/errors. External `issues/gates-votes-gpu-delta2` retains the command result and source hashes. Translation coverage and live performance remain pending; this gate demonstrates observable equivalence of one transformation that actually occurred.
+
+The first real eight-program comparison, `votes-offline-1130-eight1` (session 57771), found a further case before any preload or title execution: HOT0 validated all eight, while HOT64 validated seven and rejected the decal program. All eight emitted DXIL and no pipelines were created. Removing its thirty false backedges makes header phis with an undef entry single-input; existing phi folding then exposes fifty literal-undef Select data arms, which the DXIL validator rejects. The control's loop phis had hidden those operands from this validation rule. A narrow VOTES-only repair now chooses zero of the exact scalar type for the literal-undef data arm while preserving the condition and the other operand. Replacing the entire select with the other operand is not generally valid when that value may be poison; see [LLVM's undefined-value rules](https://llvm.org/docs/LangRef.html#undefined-values). The failed pair, validator notes, binary/source identity and failure receipt remain external. HOT stays off; synthetic GPU success does not make this rejected program suitable for live measurement.
+
+The new undef regression failed before the repair as intended: session 5790 had three CPU failures and two passing controls, and session 65676 validated HOT0 then rejected HOT64 for the literal-undef select. After the repair, session 71726 passed all five CPU cases and session 15461 validated both select orientations at HOT0/HOT64 (1,716/1,656 bytes). These cases cover exact supported scalar types, a potentially poison other arm, literal conditions, and preservation of undef PHIs, conditions and omitted resource operands. Review also identified a separate SELECTS interaction: its old snapshot or early extraction of a phi arm can bypass the repair. Session 42495 reproduced both CPU failures with its defined-value control passing; session 11195 validated HOT0/64 and rejected HOT80 for writing undef to a UAV. The combined path now refreshes the select snapshot after refinement and postpones extracting an unresolved phi arm until a later fold resolves it. A resolved defined value remains eligible for extraction. Independent review found no remaining issue in this delta.
+
+The final undef CPU gate passed all eight cases in session 38533. Session 63055 then passed the two exact DXIL gates: four HOT0/64 validations of the original fixture and eight validations of the combination fixture at settings 0, 64, 80 and 1 (ALL=126), across both orientations. The combination sizes were 1,716/1,656/1,648/1,648 bytes. The exact NVIDIA gate also passed again in that session: changed DXIL remained 2,328/2,264 bytes, and all four 64-thread executions matched all 264 expected UAV dwords with a clean debug collector. External `issues/gates-votes-undef-*` receipts retain source hashes and markers. Full workspace gates, rebuilt real-program validation and preload follow; no live performance result is claimed.
+
+The rebuilt release passed the real eight-program comparison in session 2346 (`votes-offline-1130-eight2`): sixteen of sixteen variants validated and no host pipelines were created. A separate audit in session 59172 confirmed that all eight HOT0 containers are byte-identical to the earlier control, and all eight HOT0/HOT64 barrier-mode multisets are equal. Only the decal program changed: 34,876 to 31,772 DXIL bytes, 4,360 to 3,976 nodes, 857 to 625 phis and thirty to zero literal-false votes. Its eight mode-8 barriers remain. The new release and runner identities, source/setting manifest and audit remain external. A new pinned HOT0 preload started in session 85564 after these checks; performance and long visual results are still pending.
+
+### Prepared HOT0 baseline and the BAR census
+
+The pinned HOT0 preload finished in session 85564 in 609.24 seconds. It processed the 185,478 known pipelines, reported 1,492 without a host pipeline and zero crashed children; the final library contained 11,185 of 11,362 requested pipelines. The completion receipt matched the release, runner, launcher, settings and cache marker before both subsequent runs. These counts do not certify the identity of every refused pipeline. Receipts remain external in `issues/mesh-votes-hot0-preload-1130-r2`.
+
+The diagnostics release, with command timing, mesh queries, argument trace and video disabled, completed `mesh-votes-hot0-untimed-1130-1130-0859` in session 14852 without a crash or freeze. Its 3,204 intervals total 91,365.9 ms: **35.0678 FPS, 28.5162 ms mean**, with p50/p95/p99 **27.4/42.3/50.3 ms**. The first selected block slightly crosses the window boundary; the 17 estimated interior blocks give 35.0547 FPS and 28.5268 ms, so that boundary does not explain the result. This is the reference for this binary and settings, not a causal comparison with an older plain or instrumented release.
+
+Extra existing shadow/census logging does not support prioritizing CPU snapshots or comparisons of BAR windows: no BACK_CLASS line exists in the whole log although shadow INFO is active, and its emitter omits only when all seven counters are zero. All 89 preparation samples in the measured window report 0.0 ms for snapshots. This does not prove that every possible CPU BAR read is absent. Window refreshes averaged 7.02 MiB/frame and 0.933 ms aggregated across threads; card copies with shader writes averaged 22.35 MiB and 4.021 ms of thread time. The scratch census named 0.578 MiB/frame in PC upload memory and 8.211 MiB in BAR memory. Named PC-window ranges averaged 0.606 MiB; ranges are not dynamic accesses or exact PCIe traffic.
+
+The submission lock remained held for 23.10 ms/frame on average, including 1.69 ms of internal waits. Relay landing averaged 11.06 ms/frame in parallel; it must not be added to the lock as serial frame time. PCIe RX/TX averaged 6,213.9/1,961.8 MB/s, still not fully attributed by the sends/fetches and census. External `issues/bar-census-baseline-1130.md` and JSON retain units, source lines, periodic-mean qualifications and memory details. There is no measured basis here for replacing BAR loads or increasing memory caps.
+
+### Native video and clipping loss in vegetation
+
+The prepared HOT0 release completed `mesh-stats-hot0-long-1130-1130-0905` in session 50390 without a crash or freeze. Native mesh statistics observed 368,284 physical calls over 4,096 frames, with 24,576 exactly matched, trusted coverage/result pairs, no missing query calls, no replay ambiguity and no overflow. Six PSOs were present; one requested shader family was absent and must not be treated as zero work. The 120-second video ends before the query window, and its first roughly five seconds precede that window. Its instrumented timing is not an FPS acceptance result.
+
+All 7,200 video labels decoded confidently. Independent temporal-structure scoring selected frames 8,229 and 9,204, with stable control regions. Native before/bad/after images confirm that palms including trunks, hedges and potted vegetation disappear for one presented frame and recover. The character, hair, pots and the surrounding scene remain in these two failures. This confirms this vegetation defect; it does not dismiss the user's separate hair observation or identify every affected object.
+
+One PSO keeps twelve measured physical operations in each neighboring frame. At frame 8,229 its mesh invocation, mesh primitive and clipper-input counts all remain 14,464, while clipper output drops from 11,394/11,395 in the neighboring frames to 3,632 (68.1%). Pixel invocations fall 42.5%. At frame 9,204 its mesh count changes only from 17,280 to 17,152 (0.74%), but clipper output falls from 14,043/14,047 to 6,017 (57.2%) and pixel invocations fall 67.4%. Another PSO using the same mesh program retains its 44 calls and increases clipper output by about 7% in both failures. These are native per-PSO counters, not object-level attribution or proof of correct mesh positions.
+
+The loss is already visible in clipper output, so a pixel-stage discard or sample mask alone does not explain these counters. Incorrect positions, transforms or shared inputs remain hypotheses. The first-operation argument samples around frame 9,204 alternate between 27 and 28 groups with raw and final values equal; they do not cover all twelve operations. No argument sample was attributed to frame 8,229. The next bounded probe reports each existing physical query separately, preserving all fourteen counters and latest-fence identity, before selecting a narrower input investigation. External `mesh-stats-native1/candidates-8229-9204` in the run retains the comparisons, exact shader/PSO identities and source records; native images remain outside the repository.
+
+### Reviewed CPU candidates and per-operation reports
+
+Two further CPU candidates are integrated behind default-off switches. INDEX_HEAP_SPANS adapts the GPL incremental span index from the mandy project, commit `d367675c705c758f731ae9eb603839a4ebb2283c`. It preserves observed slots, copy identity, invalidation, rotation, warm/backlog and refresh-cache decisions, while maintaining copy spans incrementally. Removing the last member at an endpoint dirties that copy; pending removals finish before publishing spans or transferring backends. STEPS_APART_LAZY defers collecting split refresh aliases until a selected Copy needs them; its control calls the original collector. Neither candidate has a measured local FPS gain, and both remain off.
+
+The per-operation MESH_STATS_OPS report is also opt-in. It exposes the existing query's fourteen words, physical/PSO ordinals and direct/indirect metadata without adding GPU queries, copies or waits. Its 65,536-row quota is cumulative, and aggregate coverage counts omitted rows. Emitting these rows holds the existing landing lock and can perturb timing; this is a visual diagnostic, not a performance run. The external adapter requires exact source-log identity, complete native coverage, matching command totals and sums of all fourteen counters. It validates the retirement-fence/PRESENT join and rejects an entire observed PSO/present when any member operation is missing, ambiguous or invalid. Forty-four synthetic parser fixtures passed, followed by independent static review.
+
+The focused integrated gate passed in session 95503: all seven span-index oracle tests and eleven mesh-statistics CPU tests passed. The real dependent-copy/fill gate passed for the original collector and for both lazy alias-search variants; each executed all 48 copies on the card and compared output and untouched regions. Session 45983 then passed the NVIDIA mesh-statistics gate with per-operation reporting enabled: all eleven native scenarios remained correct, with only the two expected empty-dispatch warnings. Its workspace tests and asset policy passed, but both Clippy configurations rejected a now-derivable BufferSweep Default implementation. That small integration issue was corrected by deriving Default, and the release build was withheld until the complete gate rerun. Live candidate measurements and a new per-operation video still follow.
+
+The complete rerun passed in session 9365: both Clippy configurations, workspace tests and asset policy (427 files). The GPU suite passed 880 tests with 47 ignored; the shader suite passed 427 with eight ignored. The diagnostics release then built successfully. Its pinned HOT0 preparation, `issues/cpu-ops-hot0-preload-1130-r1`, completed in session 47891 in 68.92 seconds, reusing the 185,478 already-made entries and loading 11,189 of 11,366 library entries. Zero new attempts does not establish that previously refused pipelines became available.
+
+The new release completed `mesh-ops-hot0-long-1130-1130-0953` in session 78711 with both CPU candidates off. Native and OPS parsers each ran once and accepted all 4,096 observed presents (frames 6,869 through 10,964) and all 54,720 physical operations. There were no schema errors, gaps, replay ambiguities, orphan rows, quota omissions or mismatched counter sums. The selected PSO issued 12 to 15 indirect calls per present; ordinals cannot be assumed to identify the same object across frames. A separate argument probe has 4,046 samples and does not cover the arguments of all those calls. External `mesh-stats-ops1/coverage-audit.json` pins these results.
+
+The 120-second video has 7,200 confidently decoded labels and 3,672 distinct presents. Native inspection of the first strong temporal candidates found the character's scheduled jump occluding plants, not disappearing vegetation. This is a rejected visual alarm, not proof that the intermittent defect is absent. The run also logged one 4.13-second world pause before the measurement/video interval, dominated by pipeline preparation. Its measured p50/p95/p99 were 30.3/46.1/54.0 ms under per-operation instrumentation and recording; these are not performance acceptance results. No default was enabled.
+
+### Nsight hardware-counter access
+
+The official NVIDIA Nsight Graphics 2026.4 package and extracted profiler executable passed Authenticode verification. An administrative source image was extracted with MSI `/a`; no normal product installation or driver permission change was performed. After correcting two launcher setup errors, `nsight-hot0-1130-r3` connected to the presenting game but stopped before collection with `GPU Performance Counters unavailable`. It produced no GPU trace. [NVIDIA documents administrative execution](https://developer.nvidia.com/ERR_NVGPUCTRPERM) as one way to satisfy this restriction. A bounded, explicitly consented one-shot collection is being prepared; the counter-permission failure is not a repository or connector read-only failure. The existing timing and native query measurements remain the available evidence.
+
+The reviewed r4 plan now pins the new release and successful HOT0 preparation. It requests a one-second Ada Top-Level Triage trace after 180 seconds, with shader sampling, unaltered clocks and the existing rendering settings. The exact administrative command was handed to the owner through CoS for Windows UAC consent. No elevated process or global counter-permission change was initiated by the agent; the handoff itself creates no trace. The wrapper rejects a busy game/build and uses the existing capture lock. Its completion receipt and actual output still require inspection after the owner runs it.
+
+### Native mesh statistics probe: integration and CPU checks
+
+A diagnostics-only MESH_STATS switch now brackets matching physical DispatchMesh/ExecuteIndirect operations, including a single query around each merged run. It shares the existing trace window and filters but observes every matching physical operation rather than the argument probe's first-per-PSO/frame sample. It records raw native pipeline counters and explicit coverage, with a bounded shared query/readback pool. Query slots remain owned until the recording is reset or discarded and its latest fence has retired; repeated executions are labeled ambiguous, never multiplied into fabricated results. Unsupported capabilities, device removal, allocation limits and missing results are gaps rather than zero work.
+
+Its coverage begins at the physical emission hook. Calls rejected earlier for a missing/incompatible PSO or failed preparation do not automatically create a MESH_STATS GAP or enter its physical-call count. Complete coverage therefore applies to matching operations that reached the hook, not every attempted title draw. An absent report must not be read as a numeric zero. The earlier log's broad "without a host pipeline" counter is dominated in neighboring reports by the disabled ray-tracing structure builder, rather than new pipeline creation failures; those sampled reports are not aligned precisely to the failed present.
+
+Two integration compile errors were corrected, then all eight CPU tests passed in session 87322. These cover slot ownership/reclamation, latest-fence replay handling, complete-only resolve ranges, physical merged-call counting, all fourteen counters/overflow and bounded metadata.
+
+The separate NVIDIA hardware gate passed in session 54458. Eleven synthetic scenarios compare every meaningful image byte and an explicit PS atomic counter, including guard bytes, with and without inserted queries. Direct, immediate indirect, counted and held merged calls agree; a two-record held run creates one query, while two physical direct calls create two. Actual HostList close/resolve, pending A/B reexecution, landing, reset and quarantine are exercised. The last result is read once after B; an earlier completed A is not mapped while B is pending, and discarded diagnostic ownership cannot recycle its slots before B retires. Direct/immediate setup uses the production query primitives but does not exercise State::prepare or the title pipeline translator.
+
+For one known 32-thread group, the native counters were MSInvocations=32, MSPrimitives=1, clipper input/output=1/1 and PSInvocations=256, matching 256 UAV increments and a full red target. Two groups doubled these counters across the direct, counted and merged routes. The zero-group control had fourteen zero counters. Degenerate output retained one MS primitive and 1/1 clipper counters but produced no PS activity; explicit primitive culling retained one MS primitive with no clipper or PS activity; pixel discard retained 256 PS invocations/UAV increments while leaving the target clear. These are observations of this synthetic program on this driver, not universal counter-unit or per-object guarantees.
+
+The first hardware attempt stopped at a test-only Windows binding signature mismatch. The second completed all numerical/output/lifetime assertions but rejected fixture warnings. The final fixture supplies the matching optimized render-target clear value and requires exactly the two EMPTY_DISPATCH warnings generated by its intentional zero-group controls; all other warnings/errors and discarded debug messages fail. The callback observes messages even if the host relay drains InfoQueue. External `issues/gates-mesh-stats-gpu3` retains source hashes and all raw counters. A long visual capture in the title is next. MSPrimitives alone is not visible geometry: translated shaders can declare maxima and emit degenerate primitives, and the native culled-primitive capability is tri-state. The capture will compare MS, clipper and pixel activity with the retirement intervals around a visually confirmed failure.
+
+The integrated sources passed all four required workspace gates in session 86992, recorded in `issues/workspace-1130-stats-votes1-results.json`: default and all-features Clippy with warnings denied, workspace tests, and asset policy (422 files). The GPU crate's default suite passed 873 tests with 47 ignored; the shader crate passed 419 with 6 ignored. The diagnostics-only CPU tests and exact ignored NVIDIA gates above were run separately. The new release and title-level measurements still follow these checks.
+
+The post-undef workspace run, session 82596, passed both Clippy configurations and policy (424 files), but the parallel GPU suite failed `fresh_memory_goes_up_where_it_was_written` with an empty later dirty range (872 passed, one failed, 47 ignored). The exact isolated test passed in session 24681. Inspection found that this test drove the process-wide `ask_once`/`ask_once_end` submission state without the existing cross-module test lock; the neighboring tests and submission helper already acquire it. The test now acquires `ask_once_test_lock` for its whole scenario, keeping every data/dirty-range assertion. This fixes an isolation defect in the fixture; it is not evidence of the title's flicker cause. The failed gate prevented the release build. The subsequent complete run, `workspace-1130-stats-votes3` in session 86243, passed both Clippy configurations, workspace tests and policy (424 files). The GPU suite returned 873 passed/47 ignored and the shader suite 427 passed/8 ignored; the build followed those successful gates.
+
+## The flicker and the frame, 30/11 (RTX 4070 SUPER, the street save, quick `ab` builds)
+
+How: `fps-visual.sh` (120 s of native video beside the measure), `VICTORY_AB=2,...` factorials, and `pops.py` (outside the repo): frames that differ from both neighbours where the neighbours agree, counted in the right 38 % of the picture (palms, hedge, pot; the character's own moves are left of it) and told apart by phase. Video costs about 3 ms, so levels below are with it unless said.
+
+- The Nsight run r4 did not crash: the title's own hang watchdog ended it (its write to 0, `hooks.rs` WATCHDOG). Under Nsight the pipelines are cold (2,600 in the queue as the world came in), its main thread stood for some 30 s and it ended itself. Use `VICTORY_NO_WATCHDOG=1` in such runs.
+- `VICTORY_CBV_SNAPSHOTS` (on): a table made afresh in a list kept its constant bytes over the title's copies and over the cut of the list at a wait. Six GPU cases failed before and pass now (cbv_tests). In the game some 5,000 tables a second had been kept over a cut, where their bytes lie in scratch memory another list may have by then. No cost (44 and 48 pairs: +0.05 ms). It is not the flicker by itself: 161 against 155 bad frames (cbvab1, with `PAIRED_LANES=1`).
+- `PAIRED_LANES=1` is: with it (cbvab1-1130-1028) 77 of 1000 distinct frames lost foliage or hair with the fences at the send and 10 of 1000 without them; with it off (p0ab3-1130-1044) 3.2 and 3.3 of 1000, most of those cars and the character's arms. One real loss in about 120 s is left (p0ab2 113.0 s, p0ab3 110.2 s, p0ab4 31.2 s: palms, hedge and pot plants for one frame, hair kept); it came with the fences at the send and without. Not explained. It costs frames too: the hair shadow mask alone was 2.24 ms of the card with it (mesh-first-lite) and nothing was over 1.1 ms without (gtl, 29/11). Off in the launchers.
+- `EARLY_SIGNAL` with `PAIRED_LANES=0` (p0ab3, 48 pairs): -1.35 ms, 41 pairs better, and no more bad frames than without (7 and 7). On again. Why it is worth that: without it the frame is (the title + the line + the card + the landing) / 2, as the title has two frames in the air at most; with it the frame is the longest of them.
+- `VICTORY_LAND_NEWER` (on): with the fences at the send some 1,000 dwords a frame were no longer what was last seen of them when a landing came to store a shader's older bytes there (the title uses the memory again); they stay now. Flat (44 pairs: 0.00). `DECLARE_PAGES` +0.15: off.
+- `MARKS` with that base (p0ab4-1130-1052, 51 pairs): -0.90 ms, 40 better, p95 +1.2; `PLACED_BEHIND` -0.50, 35 better; no bad frame more (2 and 4 of 2,400). On. Without the fences at the send MARKS is flat (p0ab2: -0.10).
+- `DECLARE_LEARNED` -0.60, -0.70 (cbvab1, p0ab3): on. `INDEX_HEAP_SPANS` -0.50, -0.10 (p99 -1.9, -2.1): on. `STEPS_APART_LAZY` -0.40, 0.00: off.
+- Level in p0ab4 with the video: 23.3 ms p50, 30.5 p95; its phases with MARKS and PLACED_BEHIND 20.1 to 20.6 ms.
+- Level with these defaults, no video, 90 s (dl2-1130-1057): mean 20.97 ms (47.7 fps), p50 20.7, p95 27.9, p99 34.3, no freeze, no warning. The last plain run before (ordered-novideo-1130-0445): mean 26.6 (37.6 fps), 24.5, 43.0, 49.1. The submitting thread has 15.6 ms of CPU a frame with MARKS and PLACED_BEHIND (18.6 without) and stands the rest; long and short frames alternate (lag-1 correlation -0.53).
+
+### What limits the frame at 20 ms (30/11, later)
+
+- tl30-1130-1103 (diagnostics, `TIMING=lite`, a timeline): the card has 16.5 ms of commands a frame, 85 % busy, idle 3.4-4.0 ms of which 2.7-3.3 behind the line. The line: asking 3.3, front refreshes 5.4 (8,350 copies, 7,530 of them copy nothing), deferred steps 3.8, card copies 3.7, plan 1.2; 58 fork-joins a frame (8.1 ms worked, 3.3 waited for); `DECLARE_LEARNED` took the card's fills from 10.7k to 196 a frame.
+- us1, us2, us5 (stacks sampled from outside without admin, `<data dir>\tools\ustack`): `State::tables` is 62 % of the list threads' CPU (90 ms a frame over six), 27 % of it `make_listed_with`, 17 % making views (12,400 a frame, 74 % of them made before: tf2), 5.7 and 3.9 bringing views up to date, 2.3 the `ab` census. 8,200 tables a frame of 8.6 slots, 6.6 of them named; 46 % hold, constants aside, what another table of the frame holds.
+- mimalloc (cargo feature, now the default of `victory`): CPU of the process 273 ms a frame against 294 to 311, submit 13.6 against 15.6; mim1 20.70 mean, 20.3 p50 against dl2 20.93, 20.7 (one run each; -0.3 ms in mi0/mi1 too). The submitting thread had 12 % in the process heap.
+- `VICTORY_LIST_HIGH` (the list threads at the highest priority of the class): -0.64 (cpuf2, 92 pairs), -0.59 (vm1, 87 pairs), CPU -3.4, -2.1: on. The frame's lag-1 correlation went from -0.54 to -0.22.
+- cpuf1 and burn30a measured nothing: the names in `VICTORY_AB` need their `VICTORY_` (a placebo run of 87 pairs: the noise of one switch is +-0.09 ms).
+- Flat in the CPU-full frame too (cpuf2, 92 pairs; vm1, lm1): `TABLES_FAST` (its stamp moves and its 4,096 pairs a thread are emptied every two frames), `TABLE_REST` +0.41, `LISTED_LEAN` +0.39, `REST_LEAN` -0.13, `HEAP_QUIET` -0.27 then +0.05, `WIDE_JOIN_ATOMIC` +0.21, `FILL_BATCH`, `PLAN_ONCE`, `STEPS_APART_LAZY`, `FAST_POLL=8`, `LIST_LAZY`, `TEXTURE_SKIP_NON_TEX`, `THIN_WAKE_IDLE`, `WAKE_LAST_LIST`, `DESCRIPTOR_FAST`, `ROOT_SRV_FAST`, `BIND_PIPELINE_MEMO`. `WIDE_FILLS`: submit -1.3 ms of CPU, frame 0.0 to -0.2, CPU +1.7. `LIST_MORE` with `LIST_HIGH`: 0.0, p95 -1.2, CPU +4.3. `LIST_FEWER` +3.4. A cache of descriptors by what they show for all list threads (patch `view-memo-cbv-straight-1130`): list CPU -0.5 ms, frame 0.0; constant buffers not looked up among the list's views: 0.0. Both dropped: the cost is the cold memory of the look, not the call.
+- Causal slopes with `LIST_HIGH` (burn30c, burn30d): list threads +22 ms of CPU: mean +0.31; card +4 ms: mean +0.74, p95 +3.2; submitting thread +1.2 ms: 0.0, +3.5 ms: +0.83 (it has 1 to 2 ms of slack and is at the edge); the title's presenting thread +1.6 ms and the landing: 0.0. Without `LIST_HIGH` the list threads had +1.67 (burn30b). No stage alone holds the frame now: title, line and card are all near 19 ms.
+- Long frames (ul1, ul2: stacks of 70 s told apart by the frame they fell in, `VICTORY_PRESENT_LOG`): 14 % of the frames are over 1.2 times the median, 28.1 ms against 19.0. In them the title's main thread polls 9.4 ms (1.7 in the others) for the fence of the frame before: it lets one frame be in the air behind the one it begins (a ring of two fences). The line has in them 5.4 ms more of waits (its helpers' joins 1.6, `relay_wait_as` 2.1, no work 1.6) and the sweep (`let_go_idle`, 0.9 ms on the submitting thread, one frame in 12).
+- `VICTORY_FRAME_INTERVAL_MS=12.5` (pace1): the same times, so the 60 Hz clock does not hold the frame.
+- Release builds, 90 s, no video: rel30a (release, mimalloc, `LIST_HIGH`) mean 20.56, p50 19.8; pgo30a (the same by `scripts/pgo.sh`, trained in the world) mean 20.30 (49.3 fps), p50 19.2, p95 28.5, p99 33.0.
+
+### Nsight on the world, and the first round of agents (30/11, afternoon)
+
+- nsight-1130-r6: 90 ms traced at 200 s, inside the loading screen (cold pipelines under Nsight: about 2,600 made again, the world stands 99 s): useless. r7 (420 s, 90 ms, shader profiler) and r8 (400 s, 60 ms, `VICTORY_MARKS=1`, exported) are the world.
+- `VICTORY_MARKS=1` (diagnostics): each title command in a named event, so Nsight gives ms by program. The recipe: `--auto-export` works with a short trace and memory free; the MCP server (`ngfx-mcp.exe --tool-discovery flat-detailed`, client `<data dir>	ools
+gfxq.py`, `nsmark.py`, `nsperf2.py`) reads the trace.
+- r7: graphics engine active 94.8 %, shader units' throughput 12.7 %, VRAM 17 %, L2 8 %; the front end stands in waits for idle 46 % of the trace; compute warps wait for registers 56 %; warp slots empty 45 %. PCIe reads 110 MB a frame (the writes are Nsight's own). 7,800 dispatches and 4,400 draws a frame on the card; 2,440 barrier calls; 690 dispatches and 1,100 draws of the list's commands do nothing (empty indirect).
+- r8, ms of the card a frame by kind: dispatch 3.95 (892), compute indirect 3.11 (742), mesh indirect 2.62 (2,094), mesh 1.0 (678), full-screen indirect draws 0.96, DLSS 0.88, draws 0.5, alias copies 0.24: 14.4 ms busy and about 5 idle of a 20 ms frame. Heaviest: one compute 1.15, one full-screen draw 0.89, DLSS 0.88, three computes 0.25 to 0.45; the rest is 1,500 small dispatches of 2 to 4 us, each alone between two waits (the title's own barriers). The card fits 60 frames a second; the chain behind it does not.
+- Hardware counters (pmc1, `<data dir>\pmc.sh`): 0.76 instructions a cycle over the process, the title's job threads 0.47, list threads 0.94, wide threads 0.23.
+- agt1 (SWEEP_ASIDE, PLACED_EXACT, BATCH_PAST_WAITS flipped from the start): the title's own hang watchdog at 129 s, in loading. agt2 22.2 p50 (memory full), agt3 without those three: fine. `TABLE_MEMO` list +1.9 and CPU +3.0, `LISTED_ONE` -0.12, `HOLD_LATE` +0.12, `RAW_AT_KNOWN`, `FILL_MERGE`, `SIEVE_WIDE` flat.
+- fe1, fe0 (`FAST_EVENTS` on, off): mean 21.07, p50 20.5, CPU 277 against 21.20, 20.0, 276: flat.
+- thr1 (97 pairs, other builds running beside it, level 28 ms): `TITLE_WIDE` mean -0.34 +-0.20, `TITLE_RECORD_PRIORITY` -0.20, `TITLE_RECORD_WIDE` 0.0, `ASYNC_COMPUTE` 0.0 (CPU of ours +0.34, submit +0.21), `BATCH_PAST_TEXTURES` +0.18, `BARRIER_PRECISE` 0.0 with list CPU +1.0: none.
+- `MEM_64K_PAGES` (probe in `<data dir>	ools\pages64`): accepted everywhere but in sections, no gain in random access over 1 GiB (99.0 against 102.1 ns): not built.
+- prof30a's walk back from the presents: 4.0 of 33 ms the title's threads ready and not running, the wide threads ready 15 % of the time (2.5 times what they ran) below the list threads of `LIST_HIGH`.
+- The process has some 1,000 exceptions a frame, of which about 275 are write faults of guarded blocks (4.4 ms a frame of waiting for the guards' lock, summed).
+- hh1 (82 pairs, level 22.0 ms): `HELPERS_HIGH` (the threads the submitting thread waits for at its priority) p50 -0.23 but p95 +2.83 and CPU +9.35: out. `TITLE_HIGH` (the title's threads at the list threads' level) +0.11, `LIST_AWAY` (list and wide threads off the processors the title pins) 0.0: out. `LAND_EARLY` (a landing tells its waiters once the copy-back is done) mean -0.29 +-0.15, p95 -0.76 +-0.61: not settled, stays off. The twins' early exit (now on unless `VICTORY_TWINS_WRITTEN_FLAG=0`) -0.05: exact, a lock less a draw.
+- pmc2 (`<data dir>\tools\pmc.wprp`, Zen 5 events by family 26 model 68): 63 % of the process's cycles retire nothing because a load is not done (title's job threads 66 %, list threads 65 %, wide 73 %), 14 % because the front end has nothing (title's job threads 17 %); page walks 2.6 (data) and 0.6 (code) a thousand instructions in the title's job threads, 0.6 and 0.16 in the list threads. The frame is bound by memory, not by arithmetic.
+- The process takes 32 to 47 thousand page faults a second (nearly all write faults of guarded blocks and first touches), 1.1 to 1.6 CPUs of kernel time of 10.5.
+- Dropped from the branch of the day (their commits reverted): the tables switches, `SWEEP_ASIDE` and `PLACED_EXACT` (not measured, one of them or `BATCH_PAST_WAITS` hung the title in loading when flipped from the start; `BATCH_PAST_WAITS` stays, off), `HELPERS_HIGH`, `TITLE_HIGH`, `LIST_AWAY`. Kept without a switch: read locks for staging, written hosts and targets; the front joins' table kept; the taken-range prefilter; the XMA decoder's code tables and 8-byte peek; the lost token of `fast_wait`.
+- Ceilings of the draw path (ab build, mean / p50 ms; `VICTORY_NULL_*` are experiments, the picture is wrong in all of them):
+  - nul2 (60 Hz): normal 21.2 / 20.8; `NULL_DRAWS` 17.8 / 16.7; with `NULL_COMPUTE` p50 16.7 (the title's threads 98 ms of CPU a frame, the list threads 6.6); `NULL_COMPUTE` alone 46, because the title then culls on garbage.
+  - ng1 (interval 8.333 ms): normal 21.0 / 20.2 (list threads 88.5 ms of CPU a frame, submit 14.5, the layer's rest 37, the title's 118); `NULL_GPU` (all the CPU work, no draw or indirect work on the card) 20.1 / 19.0; with `NULL_GPU_CS` 19.7 / 18.2; `NULL_DRAWS` (list 23, submit 9.6) 17.2 / 15.8; with `NULL_GPU_CS` 16.5 / 15.0. So the CPU of the draw path is worth about 3 ms of the frame, the card alone about 1.3, and the title without either makes 60.
+- fn1, fn2 (`FENCE_NOW`, ab build: a fence the title waits for is let go at its Signal, without a photo of the memory): the title crashes in loading, its frame block allocator hands blocks out again that our late reads still want. Not measurable without a photo of the frame's memory.
+- nd0 (`VICTORY_NATIVE_DRAW=1`, first run): the title's hang watchdog at 178 s, in loading, with every translation and pipeline cold (the index tables are in the cache key). A first run of a new translator needs `VICTORY_NO_WATCHDOG=1`.
+- `VICTORY_NATIVE_DRAW` M1 (a table's descriptors as a run of heap indices in one buffer, read by the shaders): the picture is whole at the first run with the right translations (nd0b, 4,600 draws, no warning of its own). Warm pair at 200 s with the same exe, 100 s each: nd2 (on) mean 23.1 / p50 21.2, list threads 94.9 ms of CPU a frame, against nb2 (off) 22.0 / 20.3 and 89.3. The stop rule (20 ms less list CPU in the first A/B) is not met: off; what comes next (views kept over lists) is on `claude/native-gpu`. Where the list threads' CPU goes with it (ns1): making views per list 19 %, readable 12 %, records read 5 %, root views 5 %, constants 8 %, hash maps' growth 6 %, `bind_inner` itself 13 %. Views kept over lists would give back some 17 ms, 11 below the old way: about 0.4 ms of frame by the slope of 0.033 ms a CPU ms.
+- **Mini freezes.** Frames of 60 to 130 ms once a second in some runs and none in others (54 to 93 of them a minute in hh1, thr1, agt2, cpuf2, tf1, nb1, nb2, nd2, us6; 0 to 5 in us2 to us5, rel30a, pace1, ul1). All with under 4 GiB of commit left (56 GB of 59.9 committed) or under 3 GB of physical memory: `residency::pressured`. Under it the sweep freed every spare scratch chunk each second, on the submitting thread, and the lists of the next frames made them again. Now only what nobody took for a second goes (`VICTORY_SPARE_LOW`, on; `=0` as before). sl1 (in-run, pressure forced): mean -0.49 +-0.09 ms, p50 flat; the groups -0.8 mean. mf2, pressure forced: 3 frames over 60 ms in 70 s.
+- **Freezes of 1 to 9 s.** The pipeline library was one file, 3.4 GB, written whole at each save (20 s apart when one pipeline was added): mf3 (xperf disk trace) wrote 6.7 GB at 1 GB/s by two saves onto the disk the title streams from, whose reads took up to 1.8 s; the pipeline workers waited for the save's lock meanwhile (a pass over the screen waited 2.5 s for its pipeline). Now a run stores into a file of its own of 128 MB at most (`host-pipelines-<n>.bin`), written at 60 MB/s beside the workers; loads look in every file. mf4 (pressure forced): largest freeze in the world 125 ms, 1.2 MB written. mf5 (as played): 0 frames over 50 ms in the last 62 s, p99 35.8, p50 19.7.
+- **The rest of the freezes of 1 to 9 s** (mf2 8.7, 4.0 and 1.3 s; mf5 3.2; pgo30b 1.5; hf2 1.6, 1.7 and 1.2): `lazy::others_held`. A landing on demand suspends every other thread and waited until each suspension had taken hold, so one thread in a read of the disk or a long kernel call held the process for as long; the log showed a thread in 'a fault looked at' and nothing else, or every thread "waiting for a page" (hf3: the stacks, `E-GPU-FREEZE-STANDING`, a line the freeze watchdog writes now). Now only a thread on a processor is waited for (the others are stopped before they run again). hg1, hg2, hg3 after it: 8 frames over 80 ms in three whole runs, loads included, one over 300 ms (527 ms, nothing of ours in it), none over 1 s; before it 2 to 17 a run. The freezes came and went before too (hf3, hf4: none over 232 ms).
+- The disks here: D: (SPCC, the game and the caches) sustains 210 MB/s of writes and answers 4 KiB reads in 12.7 ms meanwhile (0.13 idle): write to it slowly while the game runs. C: (ADATA LEGEND 900, 94 % full, the page file and the driver's shader cache) took 0.5 to 1.5 s for small reads at moments of a traced run (mf8), and does not in a test alone (2,700 MB/s, 27 ms at worst).
+- The layer had no line about hitches below 250 ms (`VICTORY_FREEZE_MS`): use 55 in a run meant to find them. The frame line says now how many draws were dropped and how many pipelines are being made: 145 to 170 a frame are dropped with none being made, on and off alike.
+- **Native draws, second part** (`VICTORY_NATIVE_DRAW=1`; `VICTORY_NATIVE_CONSTANTS` and `VICTORY_NATIVE_KEPT` on with it, both live). Why M1 was slower: every list made its own views (11,700 placed buffers and 14,400 constants a frame) straight into the visible heap, with a slot lock each. What the tables name (nc2): 23,000 tables and 92,000 entries a frame; constants of frame memory 14,400, placed buffers 39,000, buffer objects 13,000, textures 19,000, unordered views 4,700. The title makes 5,400 constant views (1.3 MB) and 11,700 placed ones a frame. The bytes of constants in its frame memory never changed after the view was made (14,377 looked at when a list was translated and 14,290 when submitted, none different); of small placed buffers 1.6 % did.
+- `NATIVE_CONSTANTS`: the bytes go once, on the title's thread, into card memory the CPU maps; the list thread that first names the window makes its descriptor. A record older than three frames is taken the old way. First form (nk1 to nk4: descriptor on the title's thread, chunks of the lists' pool, which past 80 % of the card were PC memory): submit -2.8, list -5.8 ms but mean +0.41, p90 +1.4, title threads +3.0. Present form (nk7, 99 phases): list -5.2, submit -2.7, wide -2.2, p50 -0.40 +-0.08, mean +0.13 +-0.07, p90 +0.35 +-0.26.
+- `NATIVE_KEPT`: views stay between lists in one lock-free table. nk7: list -5.1 ms, p50 -0.12, mean 0.0. First form (nk2, nk3) ran out of dynamic slots (p99 115 to 148 ms: too long a life, too slow a sweep); kept slots have blocks of their own now. nk7: longest frame 45 ms, no freeze.
+- Both leave the mean where it was because **the card is the limit now** (nt1, the ceiling with no tables at all: mean 22.0 to 18.2, part of it the card drawing less): ntm1 and ntm2 (diagnostics, native) had nothing of ours queued 1.1 and 0.6 ms a frame, the card 95 and 97 % busy (base 85 %, 3.4 to 4.0 ms idle). Of 23.2 ms a frame in ntm2 the title's lists are 18.5; the rest is 4.7 ms: 290 gaps of 2 to 10 us between lists (1.3 ms, a part of it the stamps themselves), 8 of 50 us to 1 ms (2.4 ms) and 0.3 over 1 ms (0.9 ms): our sends, compares and steps. ntm3 (stamps in each of those) ran at 0.3 fps and says nothing.
+- With the card the limit, tried again in one run each with the native draws on: `BARRIER_PRECISE` -0.06 +-0.06, `BATCH_PAST_TEXTURES` -0.13 +-0.06 (nk5), `ASYNC_COMPUTE` +0.71 +-0.06 with p90 +2.3 (nk9, 115 phases): none. nk8 ended by a panic of `CARD_PASS_JOIN`: only diagnostics builds made both compare pipelines, though `ab` builds flip it too (mended: any `ab` build makes both). A run started while others wait for the save copies nothing ("the save was not copied": ntm0, ntm2 the first time).
+- Whole runs of the native draws, 60 s each, the same place: fin1v1 (on, before the merge of 5dcfea9f) p50 20.6 / p95 32.0 / p99 37.0 ms, no freeze; fin2v0 (off) 22.5 / 35.9 / 45.7 and fin2v1 (on, the same exe, with the merge) 22.3 / 37.2 / 45.7, 4 and 5 freezes in the world, most of them waits for host pipelines, on and off alike; a policy build ran in fin2v0's load. No difference that a frame shows, so `VICTORY_NATIVE_DRAW` stays off. It may pay when the card is no longer the limit.
+- What the card does for us, cut (gp1-1130-1850, native draws on, 171 phases, all switches in one run, the PC in use beside it): `COMPARE_RARE` (new: of long declared ranges only the pieces found changed or sent lately and a quarter of the others are compared a frame; the compares read 8,000 pieces, 500 MB a frame, of which 200 changed) mean -0.48 +-0.11, p90 -1.32 +-0.24, submit +0.20: off by default, a shader's first write to a cold piece is found up to three frames late, and not at all if the title's bytes of that piece go up in between. `FILL_BATCH` (exact) -0.28 +-0.11, p90 -0.67 +-0.24, submit +0.23: one run, off. `STEPS_JOIN_READS` -0.18 +-0.11, `COPY_BATCH` -0.06, alias copies' barriers joined (`COPY_EXACT`) 0.00 +-0.12: removed. No freeze in the run. The 218 alias copies a frame have no exact cut: those that remain have a source written since, or at rest in a write state, where nothing tells whether a shader wrote it.
+- **Corrections to the native draws above.** The CPU effects of `NATIVE_CONSTANTS` and `NATIVE_KEPT` (list -5.2 and -5.1 ms, submit -2.7) are against the first native form with both off, which itself was some 5.6 ms of list CPU worse than no native draws (nd2, nd3); what the whole is worth against `VICTORY_NATIVE_DRAW=0` was not measured in one run. The base of "85 % busy, 3.4 to 4.0 ms idle" is tl30, another executable; ntm0, the base with the same one, never ran.
+- `FILL_BATCH` is on in the launchers since 30/11, by the owner's word, on one run (gp1). `COMPARE_RARE` was on with it for an hour and is off again: it is the shortcut 3721fd08 took out the same day, and `DECLARE_LEARNED` counts on the compare to cover all that is declared (`host/hot.rs`).
+- A change only the card sees (passes of ours, barriers, programs) is to be tried in `victory replay` before a game run: `--skip-hash-passes --compare` alone gives the ceiling of the compares. The capture of 29/11 is refused (60 `Barrier` calls not recorded): a new one is needed.
+- The native draws took `lower.rs` over the policy's 640 KiB (655,222 to 656,660 bytes). Any byte changed in `victory-shader/src` makes every translation anew (143 s of `victory preload`), so it is to be split with the next change of the translator; `host.rs` is under it again.
+
+### What the machine costs, not the layer (30/11, evening)
+
+Nothing here was changed yet; both changes need a restart of the PC and are the owner's. A probe outside the repo (`<data dir>\tools\vmcost`, `vmcost.exe` and `tlb.exe`) measures them before and after.
+
+- **The memory controller runs at half the memory's clock**: memory 3198 MHz (6400 MT/s), UCLK 1599 MHz (CPU-Z report, 1:2). 63 % of the process's cycles wait for a load (pmc2), so this clock is on the path of all of them. Random lines over 1 GiB: 104 to 113 ns with 4 KiB pages; 16 MiB (second-level TLB and L3): 11.8 ns. To try: 6000 MT/s with UCLK = MEMCLK. What it gives the frame is not measured.
+- **Windows runs on its hypervisor** (`hypervisorlaunchtype Auto`, VBS running with no service of it in use): page walks are nested, and a TLB flush of another processor is a call to the hypervisor (its leaf 0x40000004 recommends it). `vmcost`, 15 busy threads, quiet PC, two runs: `GetWriteWatch` with reset of 64 KiB 4.7 to 5.9 us, and 18 to 41 us of CPU taken from the other threads; map, touch and unmap of a view 9 to 18 us and 8 to 63 us; `VirtualProtect` of 64 KiB 1.1 to 1.2 us and 1.4 to 2.2 us. With 266 askings, 479 protection changes and 60 maps a frame that is some 6 to 15 ms of CPU a frame that no thread's profile shows as its own. How much of it goes with the hypervisor off is not known; INVLPGB is not offered to Windows either way.
+- The console's own system backs every Win32 heap by 2 MiB pages; ours are 4 KiB. The title's CPU-only arena (XMem flags 0x21) is mapped in views of 64 KiB pages it moves, which Windows cannot back by large pages; the GPU arenas are write-watched, which large pages refuse. So large pages are not a switch of ours.
+- `GUARD_HOT=40` (gh1-1130-1936, 79 pairs, a build and preloads of another session beside it, level 30 ms, so the frame's numbers are void): p50 -0.24 +-0.51, mean +0.99 +-0.89, CPU +3.1 +-1.2, submit +0.30 +-0.07, ours +1.7 +-0.2. The CPU columns say what it does: the copies of resting blocks cost more than their faults. Off.
+- 15 ms is the title's own floor here: with no draw of ours at all (ng1, `NULL_DRAWS` with `NULL_GPU_CS`) the frame is 16.5 mean, 15.0 p50.
+
+## The card and the memory, audited and cut (30/11, evening; RTX 4070 SUPER)
+
+- **Command allocators** (`host/allocators.rs`, always on; `VICTORY_LISTS_PER_ALLOCATOR=1` is one for each recording): each host list and prelude had an allocator from when it was made, idle and empty ones too, and each grew to the largest list it ever held. A probe outside the layer (1,000 lists of 20 dispatches): 1,082 MB private with one each, 402 with 40 lists in one; recording them 12.6 ms against 4.7. In the game (gm2, diagnostics): 99 allocators for 1,647 lists and 2,786 preludes; the driver's 1 GiB reservations 1.6 GB against 3.3 (ntm2), private bytes grown while lists were made 0.5 GB against 5.4.
+- **Host code of translations** (`Shader::dxil`): 611 MB in memory for 17,561 translations, needed only where a pipeline is made. It goes 30 s after the last pipeline and is read again from the shader cache: 0 MB in gm2.
+- **The memory of the first send** (`VICTORY_FIRST_SEND_MB=1024`) stayed for the whole run, while a frame sends 25 MB: it goes 120 s after the last send over 48 MB (45 s in gm3).
+- Whole run with the three (gm3, quick, the launcher's defaults, 90 s): RAM 13.8 GB in use, 8.1 private, commit 19.1, 2.2 GB of PC memory mapped by the card, against 18.5, 12.0, 23.3 and 4.7 (pgo30c, the same place and launcher). Frame mean not comparable: the PC's memory went from 6400 at 1:2 to 6200 at 1:1 between the two. gm3 p50 20.5, p95 28.8, p99 35.1 ms, two freezes (one in loading), no error. The final code in the profile-guided release (gm4, 40 s, other work beside it): p50 19.0, p95 27.8, p99 33.0 ms, no freeze, no error; 14.2 GB in use, 8.6 private, 18.7 committed, 2.4 mapped.
+- gm1 and gm2 (the frame recorder on this PC): refused, it wants 1 to 10.6 GB beside the title. A capture of the world for `victory replay` needs a PC with more memory, or a recorder that writes its baselines out.
+- **The card's frame** (r8, ntm2, tl30 reconciled): the title's 13.7 ms (dispatches 3.95, compute indirect 3.1, mesh indirect 2.6, mesh 1.0, full-screen 0.96, draws 0.5, alias copies of ours 0.24, DLSS 0.88), some 2 ms of ours (compares 1.36), 4.7 ms idle of which 2.8 in four gaps a frame of 200 us and more behind the line. It is bound by serial work (shader units' throughput 12.7 %, 105 W of 220), so no pass stands out.
+- Two guesses are settled: `D3D12_TEXTURE_BARRIER` is 64 bytes on the console too, and the flags and accesses are those of D3D12 (beside `SYNC_CLEAR_UNORDERED_ACCESS_VIEW`, 0x8000). The title's waits name ALL_SHADING before and after, so a scoped global barrier would narrow nothing.
+- What is left, by size. Card: the hair shadow mask (one program, 1.15 ms, a choice of picture); exact marks of stores for the 174 MB heap in place of the compares (0.7 to 1.2 ms, a translator change); the gaps behind the line (2.8 ms, the CPU side). Memory: windows asked for without a length (1.0 GB of 2.3 GB, 985 MB of it twice in card memory; not needed while the card has room); 4.6 GB committed in write-combined blocks of 32 MiB nobody names; the title's pages behind uploaded textures (1 GB at most, not known whether the title reads them).
+- Refuted by the audits: empty indirect work (all of it 0.24 ms), block holes (13 % now, not 45), large pages, dropping the CPU side of title buffers (0.8 GB for a new submit path).
+- **The 1.15 ms compute-indirect program is not the hair shadow mask** (offline, from the stock container, the card-base translation and the frame listings; nothing run). The shadow-mask program (the hair shadow-mask program) is another one (2.1 ms in the lite timing). This one carries the name a classified gather program: wave32 on the console already (no pairing, no group barrier, no LDS), an 8x4 group, 144 VGPRs there, 20 sampled maps and volumes, ten outputs of 180x102 and 60x34 (eight 2D, two volumes by path), every one a texture of the title's own (none placed in a heap, so none aliased in the listings). The translation has 11.9k IR lines, 1,680 selects (631 of them `select 0.0` from the legacy multiply on a host that is not RDNA, 737 of i32 loop state), 260 branches, 779 phis and 34 shadow-compare samples inside loops that leave when `WaveAnyTrue` of the lanes says so. One wave of 32 per group and a few hundred groups: the time is a few long tiles (5 % active warps), not throughput, so fewer selects cut registers, not the tail. Not changed in the translator: the multiply switch (`VICTORY_RDNA_FLOAT`) and the select proof (`SHADER_HOT=32`) are measured above without a gain, and no harness outside the game was run.
+- `VICTORY_HAIR_SHADOW=half` (that program every second present): +0.04 +-0.06 ms mean, p50 +0.18 +-0.12 (gq1, 60 pairs): removed. `VICTORY_COMPARE_LATE` (the compare recorded after the title's lists went to a dry card): -0.01 +-0.06, submit +0.10 +-0.06 (gq1): removed.
+- `VICTORY_NATIVE_DRAW=1` again, with the shared allocators and the memory switches (same exe, no preload, 60 s each): gq1 p50 19.4 / p95 31.2 / mean 21.1 and gq1b (warm) 19.9 / 32.0 / 21.3, against gq0 (off) 19.4 / 27.9 / 20.1. Off.
+
+## Write-combined blocks of 32 MiB: the driver's commit for the card's memory (30/11, night; probe outside the repo, RTX 4070 SUPER)
+
+A standalone D3D12 probe (`<data dir>\probe-wc`, private bytes and a walk of the address space before and after each kind of object) says who makes the write-combined private blocks of gm2 (181 of 32 MiB, 4.6 GB committed; 49 of 64 MiB, 3.1 GB):
+
+- **The driver charges commit for every byte it puts in the card's memory**, and again for the PC's memory it uses: committed default buffers (500 of 1 MiB: +504 MB private, 16 blocks of 32 MiB), placed default heaps (10 of 64 MiB: +642 MB, ten blocks of 64 MiB), upload and GPU-upload (BAR) buffers (1 byte for 1 byte, blocks of 32 MiB for buffers under a few MiB, own blocks from 8 MiB up). It is charged at creation (`CREATE_NOT_RESIDENT` the same) and `Evict` does not give it back. So the "unnamed" write-combined blocks are the mirror of our card allocations, not a second set of buffers: the blocks of 32 MiB are small card buffers and BAR windows, the blocks of 64 MiB our heaps of textures and of card copies.
+- **Freed buffers do not give the driver's blocks back.** GPU-upload buffers (windows in card memory the CPU maps): 640 buffers of 0.25 to 3 MiB (905 MB) cost +1,131 MB; 3 of 4 freed left +508 MB (233 MB alive); all freed left +232 MB. Default buffers give theirs back (all freed: +8 MB). A churn of 6,000 windows with 900 MB alive: 1,326 MB committed (1.47 times); gm2 had 3,543 MB committed for 2,270 MB of windows (1.56 times). The same churn cut from our own 64 MiB GPU-upload blocks (best fit, empty blocks released): 1,027 MB (1.14 times), the card's own memory 126 MB more (the driver's kept part is only commit).
+- Per object: a closed command list 0.2 MB in 32 MiB blocks (1,000: +222 MB); a command allocator nothing until recorded in; a pipeline 0.16 MB each in the 1 GiB reservations (1,000 tiny ones: +172 MB; gm2's 17,561 pipelines are then most of the 1.6 GB in three reservations); the 1M descriptor heap 31 MB; query heaps 0.1 to 0.4 MB each. Not worth a change under 300 MB: idle host lists (324 idle: 65 MB), the descriptor heap, query heaps.
+- Process heap (1.5 GB in gm2): ours 1,299 MB of which 665 MB in 58 blocks of 1 MiB and more (251.6, 82.1, 61.0, 48.0 MB the biggest; not traced to a site), 329 MB in 30,937 blocks of 4 to 64 KiB, 53 MB in 434 blocks of 64 KiB to 1 MiB (the 421 MB in 3,249 blocks of the earlier run went with the allocator change). The rest, some 860 MB, is the runtime's and the driver's.
+
+Switches tried:
+
+- `VICTORY_BAR_POOL=1`: windows in card memory the CPU maps are cut from blocks of 64 MiB of GPU-upload memory (`pool::bar_buffer`). Expected 0.8 to 0.9 GB less commit (3,543 MB to some 2,600 MB), 0.1 to 0.3 GB more card memory. Run sm2 (diagnostics): 2,688 MB committed for 2,335 MB of windows, against 3,543 for 2,308 (gm2); -0.08 +-0.09 ms (gq1b): on in the launchers.
+- `VICTORY_WINDOW_HOLDER`, `VICTORY_WINDOW_RETIRE`, `VICTORY_ROOT_CBV_BOUND` (windows served from the oldest that holds the ask, covered ones let go, root constant views asked for with 64 KiB): sm2 with all three 2,335 MB of windows against 2,308 (gm2), -0.18 +-0.09, +0.02 +-0.09 ms (gq1b): nothing, removed.
+
+Not done: remaking the descriptor slots' views onto a longer window at their next refresh (a slot that shows a covered window keeps it, and a title that writes the same descriptor again asks the same range, which finds the same window), so old covered windows go only as the title lets its slots go.
+
+### Ports from VIctory-Turing / VIctory-NVIDIA (30/11, night)
+
+- turing1-1130-2056 (quick, 90 s, the launcher's defaults with `MAP_ONCE=1` and `UNIFORM_LOADS=1`, preloaded in 788 s): p50 22.3, p95 34.8, p99 55.9 ms, two freezes (284 and 514 ms, the longer a wait for a host pipeline), against gm3's 20.5 / 28.8 / 35.1 (two freezes) and no crash or new error kind. Void as a comparison: another session's `cargo build --release` ran through the whole measure (from 21:09, the card 81 % busy against a CPU short of threads). Its calmest 10 s were 21.1 / 30.2 / 35.6, so nothing says the two are a win: both were taken out again (VIctory-NVIDIA 59605c93 and c27a20ab have them). The second freeze is a cold pipeline after the translator changed.
+- Left out on what we have measured: `BVH_MISS`, `RT_SKIP_DEAD` (all the programs they cut are 0.15 ms of the card a frame in ns8), `WAIT_SHARE`, `QUIET_WAITS`, `UAV_FOLD` (the waits they drop guard a read before a later write or cost nothing; `BARRIER_ELIDE` found 5 % needless), the light atlas as local waves (it mends a folded form we do not have; 0.03 ms a dispatch here).
+- Taken: what `s_min`, `s_max`, `s_add_i32` and `s_sub_i32` leave in SCC, byte and halfword reads of constant buffers, the translator's two scans indexed once, alias layouts made again for another texture, the mono convolution of the audio DSP (its cost on the CPU not measured), a save version that cannot be removed, the end of a cancelled pending call.
+
+## The preload, 30/11
+
+- `victory shaders` said 220 + 3 of 25,985 containers did not translate. All translate now and validate, and make a host pipeline offline; none of them has run in the game. 195: a voxelisation geometry program, a geometry stage (`lower/geometry.rs`; the title made no pipeline with one in any run, 0 of 185,481 known). 5: the shadow-ray trace programs, whose structure's address is taken out of a view picked at an index (a second table after the strides by heap slot, entered only with `VICTORY_BVH_BUILDER=1`; ported from the v7900 fork, 027e367a and d1f883ec). 3: programs stored without their wrapper (XDAT kind 0x0c; same fork). 20: wave64 compute programs, by the wave-wide form; 13 of them run (a few groups each, inferred), 7 are left out unless `VICTORY_WIDE_HEAVY=1` (hair shadow masks, water volumetrics, decal heap defragmentation, two decal programs in groups of 512): the form on for all took 25 ms of the card a frame and left water dark.
+- Where step 1 went: 44 GB of `.ttpf` texture tiles read to look for shaders; a quarter of every worker's time waiting for the virus scanner, which reads a new file when it is opened again (the translation just written was read back); a quarter in `descriptor_data`, which walked the whole program for each descriptor; a third in the decision diagrams of `structure.rs` (hash maps, now tables of numbers). Processor time of all shaders 603 -> 308 s, wall 147 -> 36 s beside other builds; with all in the cache 24 s and more -> 1.3 s. Every other program's DXIL is the one it was (52,172 lines of `translate --list` against the list before).
+- Where step 2 went: 185,481 title pipelines are 149,279 host pipelines in 20,394 sets of shaders; 4,600 processes of 40 pipelines, each opening the device and reading 350 MB of book, cost half a second each. Direct3D keeps its cache for the driver in a database by program path (`%LOCALAPPDATA%\D3DSCache`, 7.8 GB for the player's exe) with one writer; killed processes leave a log that the next start recovers for 45 s. Two worker processes of eight threads now: the same 600 cold pipelines took 18.5 s in one process of 16 threads against 24.2 s in 16 of one (CPU 182 s against more; each beside other work, t10 and t11), and 97 % of it is the driver's compiler.
+- What was made is remembered by the host pipeline's name (its DXIL, root signature and state) and the driver, not by the translator's source: a translator change costs the pipelines whose shaders it changed. Ctrl+C no longer marks the pipelines it interrupted as bad.
+- **After the restart of 30/11 20:28** (memory 6200, UCLK = MEMCLK 3096 MHz by CPU-Z, FCLK 2067 by the owner; 6400 at 1:1 ended in a bugcheck 0x133 during a memory test, cause not proven; 6200 has not passed a full test). Same evening: Process Lasso uninstalled, the integrated GPU disabled in Windows, services and tasks of Windows off. Random lines: 256 MiB 101 to 80 ns, 1 GiB 108 to 91 ns (measured at 6400 1:1, not at 6200; one idle run before, three after).
+- The executable of fin2v0 again (mem1, mem2, 60 s each, 22:07 and 22:10, a build beside both): p50 19.8 and 21.4, p95 30.0 and 32.5, p99 37.1 and 40.1 ms, 4,250 and 4,282 draws, against 22.5 / 35.9 / 45.7 with 4,767 draws at 18:36. The draws differ by 11 %, so how much is the memory is not known. Not 15 ms: mem1, the better run, is 19.8.
+
+### 30/11, 23:00: eight logical processors, and where the late frames went (memory 6000 since the boot of 22:45)
+
+- **Windows sees 8 logical processors, not 16** (`NumberOfLogicalProcessors` 8, `ThreadCount` 16; the counters list 8): SMT is off since the owner's BIOS change. The same executable as gm5 (byte for byte) reads p50 24.9 / p95 33.2 / p99 38.5 ms over 180 s (f60base, the benchmark save, no freeze, longest 48.9) against 19.0 / 28.8 / 37.5. The memory went from 6200 to 6000 in the same restart, so the two are not separated yet; the next run is with SMT on.
+- f60trace (the same exe, 22.65 s of trace, other work of ours beside it): 13.5 of 24 ms of the critical path are threads that are ready and have no processor (56 %; 21 % in prof30a, with 16 logical processors, another build). The game takes 7.4 processors.
+- The trace of hard faults in f60base (57 s, with the trace's own merge in it) has one hard fault of the game's. prof30a's late frames (over 31 ms, 37 of 534) lost 3.36 s, 1.07 s of it in page-ins under `host::copy_mapped` and 1.21 s in inflate of the streaming (reason not confirmed). gm5 had 15.7 GB of RAM available at its start, f60base 24.2: no freeze in f60base fits that, but memory pressure is not proven as the cause of gm5's four.
+- `presentmon.csv` was not written (PresentMon did not record); xperf ran during a part of f60base; the measure of f60trace had other commands beside it. Frames over 16.7 ms by raw lines: gm5's last 1,500 frames 12.7 % at or under it.
+- ng1 (`NULL_GPU` + `NULL_DRAWS` + `NULL_GPU_CS`, phases from 100 on, medians of phases of 1.2 s): mean 16.3, p50 15.0, p95 17.4, so the floor itself is over 16.7 at p95; its p99 (89) holds the switch of phase. The layer still took about 75 ms of CPU a frame in the one phase read.
+- **SMT back on** (23:37, 16 logical processors, memory still 6000; random lines over 1 GiB 91.2 ns, 97.2 with the 8): f60smt, the same executable, 60 s: p50 18.4 / p95 30.9 / p99 34.4 / max 41.6 ms, no freeze, 23.4 GB available at its start. So the 24.9 of f60base is SMT's, with the memory the same. Against gm5 (6200, 15.7 GB available): p50 -0.6, p95 +2.1, p99 -3.1; one run each.
+- **The flicker is back** (right 38 % of the picture, `pops.py --from-x 0.62`, bad of 1000 distinct frames): 0.2 to 0.5 in the runs of 30/11 10:39 to 10:52 (p0ab2 to p0ab4), 12.8 in flk1-1130-2346 and 6.6 in flk2-1130-2350 (quick ab build of HEAD, memory 6000, 16 threads, `PAIRED_LANES` 0 by the launcher). Palms, hedge, pot plants and ground markings go for a frame. flk2 (EARLY_SIGNAL and SENDS_BEHIND alone, 50 phases of 2 s, whole picture, over 0.5 s after a flip): EARLY_SIGNAL 57 bad against 40 without, SENDS_BEHIND not worse, and 40 bad with neither: the cause is something else, among what came after 4f1faa24. flk1 (14 switches at once) is confounded (EARLY_SIGNAL and SENDS_BEHIND were nearly always on together) and proves nothing of SENDS_BEHIND.
+- f60tr16-1130-2342 (shipped exe, 16 threads, 6000): p50 19.8, p95 30.8, p99 34.7, with a 15 s trace in it. In 15 s: median interval 19.96 ms, long frames over 24.95. Of the 60 frames' 20 ms: running 10.7, ready without a processor 6.6, waiting 2.7. In the 81 long frames the excess (754 ms) is running 379, waiting 234, ready 142; of the waiting 191 is the relay's wait for the card's fence (`relay_worker`). PresentMon (a copy of it in `tools/fps60`) ran and wrote no file under gsudo; not looked into.
+- **The flicker, what it is (1/12, 00:00 to 01:00; video runs of one to two minutes, right 38 % of the picture, "real" = `pops.py` score over 450, the pops under 400 are the character's arm).** Foliage, hair, pot plants and ground markings vanish for a frame. It is not the binary: the 10:57 executable of 30/11 (0.2 to 0.5 of 1000 then) gives 7 real in 62 s now (flx0), the 12:35 one 2 (flx1), the 18:09 and 21:44 ones 7 and 7 (flb2, flb1), the shipped 4 (flb0); a race with timing. What changed since the old zero is not shown; the memory (1:2 to 1:1, 6000) and the SMT changes of the same evening are the suspects.
+  - 23 switches off at once: 0 real (flg0, 62 s). G1 off (COMPARE_HOT, DECLARE_LEARNED, MARKS, PLACED_BEHIND, LAND_NEWER, EARLY_SIGNAL): 0 real (flh1). The other 17 off with G1 on: 367 real (flh2, an amplifier).
+  - In the amplifier, 25 s each, real: COMPARE_HOT off 250, DECLARE_LEARNED off 259, MARKS off 54, PLACED_BEHIND off 147, LAND_NEWER off 174, **EARLY_SIGNAL off 0** (flj0 to flj5). EARLY_SIGNAL off alone in the shipped set is not enough: 1 in 62 s (flc1) and 5 in 92 s (flk3). EARLY_SIGNAL and MARKS off: 0 in 90 s (flm1), with PLACED_BEHIND off too 1 in 90 s (flm2). So 1 in 180 s is left, as the one of two minutes known before.
+  - Cost (one run each, no video, 60 s): shipped 19.5 / 32.2 / 35.7 (p50/p95/p99 ms, f60e1), EARLY_SIGNAL=0 19.7 / 34.4 / 37.5 (f60e0), EARLY_SIGNAL=0 and MARKS=0 21.2 / 33.5 / 37.8 (f60em). Both are 0 in the three launchers until the holes are found.
+  - Not shown: FILL_BATCH, BAR_POOL and LIST_HIGH off (flc0), LOD_SCALE=1 (flc2, worse), EARLY_SIGNAL off (flc1) leave it. A 14-switch factorial (flk1) pointed at SENDS_BEHIND and TABLE_ENTRY_ONCE; flk2 and the amplifier do not support it.
+- **Code fronts of the night (agents, nothing measured unless said):** title's volume: no lever past 1 ms that is not LOD, the smaller ones measured before; guards: no structural change past 1 ms (tl30: 4.9 ms of lock waits a frame summed over threads), the counters of page faults and protection calls are on branch `claude/w60-guards`; list threads' locks: 12.6 % of their samples (about 9.7 ms of CPU a frame in all), below the bar. Branch `claude/w60-pace` (VICTORY_PACE) and `claude/w60-relay` (VICTORY_TELL_FIRST), in flk3 (28 pairs of 2 s, with video and `EARLY_SIGNAL=0`): PACE p95 +0.16 +-0.33, TELL_FIRST p95 -0.68 +-0.33: nothing to keep yet.
+- The process keeps 14 of the 16 logical processors busy on this street (211 s of samples in a 15 s trace, f60tr16): the title 45.8 % of it, our list threads 29.3, wide 6.9, submit 5.2. This is a limit nobody's wall time slope shows: a frame is 7 ms of 33 ready without a processor in prof30a, 6.6 of 20 here.
+- **Where 60 stands (1/12, 01:15 to 01:30, 16 threads, memory 6000).** Ceilings of 20 s phases in one run (f60cel-1201-0115, quick `ab`, `EARLY_SIGNAL=0 MARKS=0`, interval 8.333, 4 to 5 settled phases each, from about 100 s to 400 s into the run): as it is p50 20.3 / p95 25.4 / p99 29.8 ms; `NULL_GPU` (no draw or indirect on the card) 18.6 / 21.4 / 25.1; `NULL_DRAWS` (none of our draws) 14.7 / 17.7 / 19.5; both 14.8 / 17.6 / 19.7. So the card is worth 1.7 ms of p50 and 4.0 of p95, the draw path's CPU (on top) 3.9 and 3.8, and with neither p95 is still 1.0 ms over 16.7 while the layer keeps 120 ms of CPU a frame (ours 43, list 24, submit 10, wide 12, rest 114 to 120 is the title's). (Wrong, see the correction below: at the 60 Hz clock the frame without draws holds it.) Phases with draws of the first 60 s are left out; the same build's windows at 75 to 135 s read p95 30 to 33 (f60i8 31.1, f60i16 30.3), which is not separated from its causes (the build was `quick` with `ab`, the window later, and a phase's first second is left out): do not compare an in-run level with those.
+- The frame interval is not the cause (8.333 against 16.667, 60 s each, the same switches: p50 20.6 and 20.2, p95 31.1 and 30.3). Shipped with EARLY_SIGNAL and MARKS on at 8.333: 17.9 / 29.3 / 33.1 (f60i8e).
+- `VICTORY_MARKS=2` (branch `claude/w61-marks`, pages kept for the title's newer dwords noted): 8 real in 180 s (flq2, flq3), `MARKS=1` 5 in 90 s (flq1), EARLY_SIGNAL=0 both: not a fix. `EARLY_SIGNAL=3` and `4` (branch `claude/w61-early`): amplified with MARKS=0 3 and 1 real in 25 s against 4 at 1 (level 4 costs p50 13 ms): not proven. The amplifier's counts do not carry from one build to another (flj2 54 against flp1 4).
+- **Correction to "Where 60 stands", and the measured cut (1/12, 01:33; f60cut-1201-0133, quick `ab`, 20 s phases, 16.667 interval, `EARLY_SIGNAL=0 MARKS=0`).** With none of our draws the frame holds the 60 Hz clock: p50 16.7, p95 17.0 to 17.1, p99 17.1 to 17.2 in nearly every phase (worst 20.4). So the title and the rest of the layer do fit 60, and the sentence above that no change of the draw path alone reaches it is wrong: the 17.7 was the uncapped frame's p95 and the clock takes it. The gap to 60 is the draw path (list threads, submit, card) alone: as it is 20.2 to 20.9 p50, 25.6 to 26.1 p95, 30.5 to 31.4 p99 (phases 4, 8, 12, 16). Cut of the title's own content (NUMBERS1 = LOD 0.15, the foliage class 0.02, cascades 2; draws 4,200 to 4,850 down to 3,200 to 3,850): p50 18.1, 18.3, 19.2, 19.7, p95 23.0, 22.9, 25.2, 25.5 (phases 5, 9, 13, 17; its gain falls through the run while the draws rise), so -1 to -3 ms and not 60. About 1.9 us of frame a draw: 60 needs some 2,000 draws fewer, or the cost of a draw nearly halved. No picture of the cut was taken.
+- `MIMALLOC_PURGE_DELAY=-1` (the allocator never gives pages back; one run each, release, 45 s, EARLY_SIGNAL=0 MARKS=0, counters over 25 s): demand-zero faults of the PC 9,700 to 4,700 a second, transition faults 11,100 and 11,900, p50 20.4 and 20.3, p95 33.1 and 30.2 (pfa, pfb; a pair of runs is worth +-1 ms p50 and 3 p95): half of the faults of first touch are the allocator's, and the frame does not move. Off.
+
+### 1/12, morning: what made one frame in four long, and what is left
+
+All of it on the benchmark street, `quick` `ab` builds unless said, 16 threads, memory 6000, `EARLY_SIGNAL=1 MARKS=1` unless said. One run each; a 2 s phase A/B inside a run unless said.
+
+- **The frames were in two heaps, not spread.** Frame times of f60smt, f60e1, f60i8e, gm5 (the shipped set) in 1 ms steps: one heap at 14 to 21 ms, nearly nothing at 22 to 24, one at 25 to 33 ms, one to four frames apart. So p95 was the second heap. In f60tr16 (4 s of it, 27 long frames of 28.5 ms against 127 of 19.1) the submitting thread stood 9.7 ms more in the long ones, and 0.00 in the others: 7.1 in `relay_wait` at `submit_cut` (title memory read), 2.6 in `settle` for `card_results_low`.
+- **Dead end on the way:** 14 % of the process's samples of that trace are in ntoskrnl, but about 45 % of those are the trace's own stack walks (`RtlVirtualUnwind2`, frame chains); not a lead.
+- **Who waits (g3names-1201-0930, names of the waits now in `ab` builds too):** about 55 to 65 waits of 14 ms in 5 s, nearly all for a fill of 240 bytes (0xf0) at one address, then 0xd60 and 0x230 bytes: constants the title copies out of its ring into a fixed buffer and reads as a constant buffer in the same list (g4census). Refused for the card as "a step behind a placed copy needs its source or destination in the same list". The diagnostics build does not show it (g1diag, 47 ms a frame, none).
+- **`VICTORY_PLACED_FORWARD`** (off): such a fill takes the bytes from the copy's source. **`VICTORY_RESULTS_RING`** (off): the compare's results go around their area, not settled each time half is taken. g2ring (RING alone, 66 phases): mean +0.09 +-0.06, nothing. g5fwd (77 phases, both in the factorial): FORWARD mean -0.70 +-0.13, p90 -3.87 +-0.50; RING p90 -2.18 +-0.71; none 21.94 / p95 31.17, FORWARD 21.04 / 29.88, both 21.13 / **25.00**. g6both (both on, no A/B, 60 s): p50 20.4, p95 27.1, p99 35.8, one heap, 2,200 fills forwarded in 5 s. With `EARLY_SIGNAL=0 MARKS=0` (gy3, 78 phases, video running): FORWARD p90 -0.37 +-0.22, RING -0.49 +-0.31, `EARLY_SIGNAL` p90 -2.42 +-0.42: the two heaps come with `MARKS` and `EARLY_SIGNAL`.
+- **`VICTORY_LATE_WAIT_LISTS=1024` breaks the picture** (gv1: no hair, no plants, red lights, 162 vanishings in 92 s). The frame numbers of g7burn and g8tr, which had it, are void as levels: their slopes (g7burn: `BURN_CARD` +0.42, `BURN_LIST` +2.61 +-0.17 for 22 ms of CPU, `BURN_SUBMIT` +0.17) are only a hint that CPU, not the card, holds the frame.
+- **The flicker is in every set measured with video** (right part of the picture, real = score over 450): nothing of today on, `EARLY_SIGNAL=0 MARKS=0` gw5 1 in 25 s; FORWARD gw1 3; RING gw2 5; both gw6 6; `EARLY_SIGNAL=1 MARKS=1` with FORWARD gw3 2, with both gw4 6 (25 s each). gy2 (118 s, both on, factorial): 20, no switch of `DECLARE_LEARNED`, `PLACED_BEHIND`, `LAND_NEWER`, `COMPARE_HOT`, `SENDS_BEHIND` tells. gy3: 25 in 118 s; FORWARD 22 bad against 13 without (not settled), RING 16 against 19, `EARLY_SIGNAL` 19 against 16. gz1 (those four off, 108 s): 9; gz2 (`DECLARE_LEARNED` and `COMPARE_HOT` on): 10. So the zero of flm1 and flh1 was not the end of it, and no switch is the cause: each only moves the timing. gy1 (215 s) has no video: the recorder takes 120 s at most.
+- gy1 (125 phases): `DECLARE_LEARNED` -0.69 +-0.07, `SENDS_BEHIND` -0.66 +-0.27, the other three nothing.
+- **The flicker, by exclusion and then by the project's own check (same morning).** `VICTORY_LATE_WAIT=0` (every submission waited for, 14 fps, orc1): 0 in 1,559 frames where the rate of the others would give 5. So it is a race of the submissions in the air. `CARD_ALL=1 WINDOWS_OWN=1` (two1, 15 in 108 s) and `CARD_ALL=1` (two2, 16): not copies with one side. `RELAY_COPY=0` (orc2, 6 of 4,110 frames) and `RELAY=1` (orc3, 6 of 2,999): seen in both, looked at: palms, hedge and pot plants; so not the torn fetches of `torn.rs` alone.
+- **`VICTORY_UPCOPY_CHECK=1` (upc1-1201-1051, `quick` `ab`, 27 fps, 11 vanishings in 72 s)**: "older values sent up" 8 to 19 times a second, nearly all to two buffers, 0x3f48 bytes (words that look like a bit mask) and 0xfd4 bytes beside it, declared as written and fetched 1 frame ago; rarely one of 0xbf400. The addresses change from run to run. The check turns the echo path (`VICTORY_LAND_ECHO`) and the recording behind off, so its counts are not those of a normal run. Also 301 refreshes through one copy of memory a flight may write through another.
+- `SEND_CHANGED=1` (snd1, 15 in 108 s) and with `FETCH_CHECK=1` (snd2, 15): not it, and slower (p95 47). The "older values" of upc1 for the two small buffers count whole pages of a merge of which only runs go up, so they are not evidence. Left of upc1: refreshes through one copy of memory flights write through another.
+- **One piece of title memory, two host copies (crw1-1201-1102, `VICTORY_CROSS_WATCH=1`, 14 vanishings in 72 s).** Refreshes of a copy that take other bytes of a range a flight in the air may write through *another* copy of it, in 5 s: the 256 KiB copy against small ones inside it (0x8000 bytes: 99 to 216 times, 1,300 to 27,000 words from zero, 2,900 to 11,000 to zero; counters of 0x20 bytes: 33 to 186 times each), three more ranges of 0x40000, 0x40000 and 0x3c0000 bytes from their copies (0x2490 bytes 184 to 214 times; 0xf0 bytes, the constants of the waits above, and 0x120, 0xd0; 0x1910 bytes three times over, some 2,500 words to zero). The card writes the small copy, the landing puts it in title memory, a refresh takes it into the big one and the card reads that: the bytes are an earlier flight's, or one's in the middle. On the console it is one memory. Not proven yet that a vanishing comes from it.
+- The big copies of crw1 are windows of ours (256 KiB, outside buffers), not buffers of the title: copying the ranges between copies on the card did nothing because no outer buffer exists (als1, 17 in 108 s, no range copied; taken out), and no ask begins in a buffer and goes past its end (crw2, crw3: none counted), so `VICTORY_ROUND_INSIDE` answers nothing. The windows are refreshed whole for asks without a length, over buffers that have copies of their own; whether a shader reads those bytes there is not known.
+- **What raises the flicker (video, 108 to 118 s each).** Stages of the late wait: `LATE_WAIT=1 RELAY=0` (lws1) 1 in 1,863 frames, `=2` (lws2) 0 in 1,852 (some 6 expected): with the present waiting for everything it is gone, so it needs frames in the air together. `LATE_WAIT_LISTS=128` 15, `=448` 12 (picture whole): not the count of lists. Today's launcher (cmpA) 10 in 4,730 frames; `EARLY_SIGNAL MARKS PLACED_FORWARD RESULTS_RING` all on (cmpB) **105 in 4,914** (the owner saw it on the screen). fct2 (the four in 2 s phases, 29 in 4,091 frames), per 1,000 frames on and off: `EARLY_SIGNAL` 10.7 / 3.4, `PLACED_FORWARD` 10.4 / 3.8, `RESULTS_RING` 11.2 / 3.6 (only with `EARLY_SIGNAL`: 19.2 against 3.6), `MARKS` 7.4 / 6.8. So `PLACED_FORWARD` and `RESULTS_RING` stay off until the cause is found. (fct1 is void: `VICTORY_AB=1` ran no phases.)
+- `VICTORY_PRESENT_HOLD` (probe, `ab` builds) over the four switches of cmpB: `1` (the card has run everything at each present) 5 in 2,059 frames (hold1), `2` (landed too) 7 in 2,110 (hold2), against 105 in 4,914 without. So what the four add needs two frames on the card at once; the launcher's own rate (2 to 3 in 1,000) does not go with it and is inside one frame. Both runs are 60 s: the counts are small.
+- **What is lost, as the card counts it** (`VICTORY_DIP_WATCH=<file>`, `ab` builds: a pipeline statistics query a list, one line a list a frame; dipb-1201-1157, video 5 vanishings of which 3 large, offset of the video to the log 54.85 s). In each large one the same list (16 pipelines, mesh shaders) has the **same mesh shader groups and primitives** as its neighbours (69,120 / 69,632 / 69,248) and 10 to 15 % fewer primitives past the clipper (58,606 / 51,492 / 58,590) and pixels (557 k / 475 k / 558 k), and the passes behind it draw what it uncovered. So culling, lists and indirect arguments are right; what the mesh shader reads (constants or transforms) is wrong in one draw or a few, for one frame. Everything looked for in the visibility lists before this was the wrong place.
+- The same file shows a dip of small lists every 5.0 s exactly (the periodic lines of the log make one long frame); it is the small class of pops (score about 290).
+- **The cause of the flicker (dipe-1201-1207, `VICTORY_DIP_DRAWS`: each mesh draw of two pipelines counted alone, with the ranges it reads as the title had them when recorded, when submitted, and as the card read them; 543 bad draws of 77,000).** The vegetation's draw reads a list of visible instances the card made (an append buffer in the title's per-frame ring) and group counts the card made. In every bad draw the group count is right (as its neighbours') and the list is the right one **begun 1, 2 or 4 entries in**, behind entries of an earlier use of the same memory: the append counter did not stand at 0. The title's CPU writes that 0 for each frame; what stands there instead is an earlier flight's count. Title memory changes under it: between the recording and the submission, title memory of these ranges changed for 5.6 % of the card-side ranges (46,106 of 814,927), to bytes that look like an earlier frame's results: **a landing wrote an earlier flight's results over ring memory the title has given to the new frame.** A zero written over a zero looks untouched, so the landing cannot tell. It needs the title to be told (fence, mark) before the landing, which is what `EARLY_SIGNAL` does and what more overlap (`PLACED_FORWARD`, `RESULTS_RING`) makes more frequent.
+- Corrections to the entry above, from the card's own words (dipu to dipz): the per-draw counters are cleared by the title's own dispatch at the head of each culling list, and stand at 0 after it in 43,362 of 43,362 samples; no send of ours goes over the instance lists between culling and draw (0 of 290 bad draws). The landings do write into that memory after the title reused it (34 % of the arrays with `EARLY_SIGNAL=1`, 10 ranges in 43,252 with 0), but the clear takes that away. A bad draw's list still begins 1 to 6 entries in: something counted that draw's counter up without writing its list. What is left is the input of the culling (records the title's CPU writes).
+- **`WC_NO_BACK=1 WC_NO_BACK_MIN_KB=1024` takes the added flicker away** (wcn1-1201-1256: EARLY_SIGNAL, MARKS, PLACED_FORWARD, RESULTS_RING all on, 9 in 2,756 frames; without it 105 in 4,914 and, in 60 s runs of the probes, 36 to 330): what shaders write in the title's 32-bit graphics heap (182 MB, its ring of per-frame memory) stays on the card, so no landing puts an earlier frame's results over memory the title has given to the new frame. p95 30.5: not a gain of time here.
+- Around it: with `EARLY_SIGNAL=0`, MARKS=0 and the same (wcn2) 6 in 2,705 frames; `WC_NO_BACK_MIN_KB=64` (wcn3) loses the plants for good (115 counted, the pot and the palm empty on the screenshot; 20.2 ms p50 is of a scene without them): void. What copies of 64 KiB to 1 MiB write is read through other copies of the same memory, by title memory.
+- Not barriers: `VICTORY_BARRIERS=full` over the four switches (barf) 80 in 2,999; with every joined, batched or precise barrier off (barp, 46.7 ms a frame) 238 in 1,266. The probes themselves raise the count (a pipeline statistics query a list: wcd2 372 in 2,343 even with `WC_NO_BACK`), so a run with a probe is not a count.
+- **The mechanism, from the culling's own program** (read outside the tree): it adds 1 to the instance count of a 20-byte argument record in the title's ring and takes the old value as the place in the list; a mesh draw's record is never drawn from, so no one declares it: it is written through a view of the whole 182 MB heap. The title's CPU writes the record with a count of 0 each time it uses that memory again. If the card's count of the earlier use stays (the zero equals what was sent last, or a landing puts the old count over it), the list begins at the old count. Two faults meet: a landing over memory the title has given out again, and a page that goes up whole between two submissions over what the card wrote in it since.
+- The fix tried next, `VICTORY_SEND_ONCE` (with `WC_NO_BACK` for that heap): nothing is landed there; a page goes up whole at its first refresh of a frame (all earlier frames' work is before it on the queue) and only with the dwords the title changed at later ones.
+- `SEND_ONCE`: first form (whole page once a frame) 90 in 2,900 frames and the plants gone (so1: the title is a frame ahead of the line, its zeros for the next frame were the same bytes and did not go); with what is owed sent at the frame's end (so2) 9 in 2,885, as `WC_NO_BACK` alone, for 6,000 pages (25 MB) a frame more. The remaining 2 to 3 in 1,000 are not that.
+- **`WC_NO_BACK` is not a fix**: the pictures of so2 show hair and plants gone for whole stretches (both neighbours of a counted vanishing lack them), which a count of one-frame vanishings does not see. The count alone is no verdict; the neighbours are looked at from here on.
+- `absent.py` (tools/fps60): video frames in which the ferns at the right or the pot's plants are not there at all, longer stretches included. Ferns: today's launcher (cmpA) 12 of 6,480 in 10 times; the four switches (cmpB) 1,361 of 6,480 (21 %); with `WC_NO_BACK` (wcn1) 35 of 3,600, longest 12; `WC_NO_BACK` and `EARLY_SIGNAL=0` (wcn2) 9 of 3,600. All shortcuts of the declared writes and the landing off at once over today's set (ex1: COMPARE_HOT, DECLARE_LEARNED, LAND_NEWER, LAND_TAKEN, LAND_ECHO, DECLARE_ACROSS_LISTS, REFRESH_MEMO, REFRESH_SET, MEMORY_FRESH, EXACT_SWEEP_RARE, NOTE_FAST, MEMORY_LAND_SENT, REMAP_LAND_LATER, STEPS_SPLIT_REFRESH) 29 of 6,480 in 20 times: none of them is the cause.
+- Where `LAND_NEWER` keeps the title's dwords in today's set (kw1, `VICTORY_KEPT_WHERE=1`): 240,000 in 5 s, all in 3 or 4 pages of two small tables the card and the CPU (or two copies) both write; none in the ring. So with `EARLY_SIGNAL=0` nothing of the ring is given out again before its landing; the launcher's own vanishings are something else than the added ones.
+- The launcher's own vanishings come by time and not by frame: some 10 in 108 s at 25 fps (rl0, `RELAY=0 LATE_WAIT=3`, 10), 32 (ph2, everything landed at each present, 11), 41 (ex1, 20) and 43 (cmpA 10, fct1 12); `SWEEP=0` (sw0) 18. None in 108 s at `LATE_WAIT=1` and `2`, where the line's thread (async submit) is off as well.
+- **The launcher's own vanishings come from `VICTORY_THIN`** (the title's calls written down and translated by our threads later): `THIN=0` alone (th1) 0 of 3,076 frames, ferns absent 0 of 6,480; with the other late parts off too (th0) 0 and 0. Some 10 were expected in each. `ASYNC_SUBMIT=0` (as0) 12. At a cost: 35.7 ms p50 against 22 to 23.
+- `THIN_THREADS=1` (tt1) 0 of 1,794 frames, ferns absent 0 (61.6 ms p50).
+- `THIN_THREADS=2` (tt2) 0 of 3,166, ferns absent 0 (34.8 ms p50); `SUBMIT_DEPTH=1 SUBMIT_FRAMES=0` with the six threads (sd1) 11 of 4,233, ferns absent 24 in 12 times. So it comes with many translating threads, not with how far the title is ahead of the line.
+- Joining is not it (jn0, every JOIN_* off: 14, ferns absent 32 in 15 times). `THIN_THREADS=3` (tt3) 0 of 3,821 frames at 28.8 ms p50, ferns absent 0. So 1, 2 and 3 translating threads: none; 6: some 10 in 108 s, at any frame rate from 25 to 43.
+- `VICTORY_DIP_RECORDS=1` (rec1, rcc2, today's set): the culling's per-draw structures are the title's on the card (2 bad of 2.5 million). Counts stand above 0 before the culling in the same draws of the same lists every frame (an earlier culling of the frame, inferred), so that says nothing of the fault. Queries on every mesh draw (allm1): 108 ms a frame and no vanishing.
+- `PRETAKE=0 PRETAKE_PIECES=0` (pt0): 10, ferns absent 15 in 12 times. Not it.
+- `LATE_WAIT_LISTS=1` (lw1, a flight at a time): 1 of 2,415 frames, ferns absent 7 in 2 times, 45.4 ms p50. Overlap of flights makes it more frequent; it is not needed for it.
+- Six list threads with 600 us burnt per recording (bl1, 36.8 ms): 0. **`THIN_AFTER=1` (new: a recording is translated only once it is submitted; ta1): 0 of 4,536 frames, ferns absent 0 of 6,480, 25.4 ms p50** against 22 to 23 ms and some 10 vanishings. So what a translation before the submission reads is not yet what the title writes for the list; the threads have to be ahead of the title for it. What it is that is read too early (constants, descriptors, arguments) is not found yet.
+- `THIN_AFTER=1` with the four switches of the fast set (ta2): 437 of 6,480 absent, 21.8 ms: it does not mend that flicker (1,361 without it). With `THIN_THREADS=8` and the launcher's set (ta3): ferns absent 0, 25.0 ms; the owner saw the beard gone in the last run and all else steady, and the pot's place read absent 4,141 of 6,479 there.
+- `VICTORY_THIN_LOOKED=1` (lk1, lk2): **the title writes descriptor records again between the translation of a list and its submission**: 79 lists a second in the world (2,650 records a second) were translated with records that are others when the submission comes to the line; the same few table slots frame after frame (a constant buffer's address, also whole views), so a draw was given another draw's constants or buffers. That is what `THIN_AFTER` mends and what few list threads hide (they are never ahead of the title). Mend that keeps the early translation: look at the records again once submitted and translate anew the two lists a frame that changed (`VICTORY_THIN_VERIFY`).
+- **`VICTORY_THIN_VERIFY=1`** (vf3, launcher's set with EARLY_SIGNAL=0 MARKS=0): **0 of 4,546 frames, ferns absent 0 of 6,480, the beard there throughout, 24.3 ms p50 / 35.2 p95** (pt0, the same evening without it: 10, 22.9 / 33.2). On in the launchers. The first form told the line with a recording's lock held and stood still in loading (vf1). vf2 is void: the owner played in it. The 8 threads of ta3 (beard gone for 40 s) were not run again.
+- `VICTORY_THIN_AFTER`, `VICTORY_THIN_LOOKED`, `SEND_ONCE`, `ROUND_INSIDE`, `PRESENT_HOLD`, `CROSS_WATCH`, `KEPT_WHERE` and the `DIP_*` probes are taken out of the tree; the patch that has them is `<data dir>\patches\flicker-probes-1201.patch`.
+- The player's build (PGO, plv1-1201-1529, the launcher's set): **0 of 4,701 frames, ferns absent 0 of 6,479, beard there, 23.6 ms p50 / 34.8 p95**, one WARN. It is in `target/release` (the one before: `victory-prev.exe`).
+- With `THIN_VERIFY` on, `PLACED_FORWARD` and `RESULTS_RING` (EARLY_SIGNAL=0 MARKS=0; fr1): 0 of 4,749, ferns absent 0, 23.3 / 34.8 ms: the flicker counted against them before was this one. fw1 (the four and WC_NO_BACK) ended at 54 s.
+- fw1 ended in the title's own code (a store through a number it had read): with `WC_NO_BACK` results the title reads do not come back. `WC_NO_BACK` is not a way to the fast set. What `EARLY_SIGNAL` is worth with the flicker of the descriptors mended: 21.8 / 29.6 ms (ta2) against 25.4 / 35.1 (ta1). Next: the fast set's own flicker (437 of 6,480). Hypothesis, not tested: the title writes a zero over a zero it finds in its own memory while the card's side still holds an earlier flight's count that has not landed; the refresh compares, finds no change and sends nothing.
+
+## Comparison with the mandy project (30/11, moved from a review file)
+
+- `VICTORY_SCRATCH_BAR_MB=1024`: the live diagnostic logged 9.2 MB a frame of scratch on the card against 0.1 MB in upload memory, the saving the other project published.
+- The other project's change of an indirect terrain-mesh dispatch from (X,0,0) to (X,1,1) was not adopted: the retained trace has 166 mesh samples and none with X positive and Y or Z zero, so nothing shows the indirect producer needs it.
+- Its offline-translation runtime had not shown a world frame; its own report is 16 to 18 rendered FPS on a Ryzen 7600X with an RTX 4060 Ti at about 10,500 draws a frame, not comparable with this PC.
+- The facts of the title read from a folder of the user's and not from the source (safe3-1201-1632, the player's build, PGO): 24.2 / 34.9 / 39.1 ms, no WARN, beard there, ferns absent **1** frame of 6,480. The whole preload made the same 12,124 pipelines (0 new). Over the runs with `THIN_VERIFY` (vf3, plv1, fr1, safe3) that is 1 vanishing frame in some 25,000: not zero yet, 10 to 12 in 6,480 before. Without an answer on the licence (the store says offline) the title runs the same (lic1).

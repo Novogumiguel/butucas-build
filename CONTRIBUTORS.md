@@ -1,0 +1,109 @@
+# Contributors
+
+Everybody whose commits this tree contains, by the name they signed with, from the histories of the projects named in
+[NOTICE.md](NOTICE.md). Parts of the code were written with AI coding assistants. To be named differently, or not at all, open an issue.
+
+- 9hvn9yt2vk-netizen
+- Abdellah K.
+- Advait Palve
+- AgneyaK
+- Ahyildiz
+- AlanQiang0418
+- alessiodeia
+- Andrea Casale
+- AnoHunted
+- artor410
+- ashrafsdrop
+- Aws
+- BaggyALPHA
+- BastienRdz
+- Blitzball996
+- Bloxive
+- broccolize
+- bvtterbroot
+- Calvix2k
+- Carlos Sant'Anna
+- codec_d
+- CuteBooty
+- cxccxc
+- D Everett Hinton
+- Dathinel
+- David Palacios
+- Diego
+- divyeshganta
+- DocBlack89
+- DoubleD17
+- Duff
+- EatCodeSleep2
+- Eduardo Bertozzi
+- Enzo Souza Duarte
+- Exorion
+- fever308
+- FIocker
+- fluffyflattershy-afk
+- fuzeofficial
+- fxceless
+- Giuseppe Rainone
+- HailLucifer666
+- Henrique Bueno
+- heromike405-arch
+- hophaver
+- ifBars
+- imjustprism
+- Indy2l
+- ismailchaka1
+- itsRevela
+- jaschinski97-ops
+- Jeremy Goldberg
+- julio
+- Kemerd
+- KoLolX3
+- lameloball2813-ui
+- LaunchDoesntCode
+- lordon1a
+- Louis Faust
+- LUIS LARIOS
+- Luiz Neves
+- Luiz Otavio Mello de Campos
+- Lyrnc
+- Maledetto
+- Manuel Pérez
+- Maraco91
+- marquezini
+- Marvis
+- meower
+- mgunes1311-lab
+- moe-miau
+- nathanbzrr
+- nino-exe
+- Nixitov
+- Noname0202
+- Nostyxx
+- NuraadGit
+- oddiums
+- Omeya Sawant
+- Pedro Fortunato
+- pes7
+- pgm1207
+- quaternion
+- r4.
+- raffclar
+- readmet3xt-lab
+- Saitken91
+- SlopComp
+- spacede
+- superboynick
+- tedin7
+- Tex
+- TG0000
+- Thomas Askharoun
+- trustno1-coder
+- Vanthys
+- Vax
+- Vyacheslav Venglovsky
+- warmooff-ops
+- wike1701
+- Yaekai
+- Yusuf Al-Khawaldeh
+- ZazaJr24
+- 给伊莉雅补魔

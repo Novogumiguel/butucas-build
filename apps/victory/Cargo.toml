@@ -1,0 +1,49 @@
+[package]
+name = "victory"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+victory-core.workspace = true
+victory-pe.workspace = true
+victory-loader.workspace = true
+victory-hle.workspace = true
+victory-shader = { workspace = true, features = ["host"] }
+victory-game.workspace = true
+victory-formats.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+mimalloc = { workspace = true, optional = true }
+
+[features]
+default = ["mimalloc"]
+# mimalloc as the global allocator of Rust's own allocations (the title's memory and our buffer
+# pool are VirtualAlloc'd and stay as they are). Not in a `diagnostics` build, whose counting
+# allocator (`victory-gpu`'s `copystat`) is the global allocator there.
+mimalloc = ["dep:mimalloc"]
+# Training build for profile-guided optimization (scripts/pgo.sh): writes the counters every 20 s,
+# since a captured run is stopped from outside and never reaches its exit.
+pgo = []
+# The Windows 10 build: loads Microsoft's D3D12 Agility SDK from a `D3D12`
+# folder next to the exe (src/agility.rs). Never for the plain build.
+agility = []
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+# `VICTORY_AB` in a build that is otherwise the one players run (see victory-gpu).
+ab = ["victory-hle/ab"]
+diagnostics = [
+    "victory-core/diagnostics",
+    "victory-hle/diagnostics",
+    "victory-loader/diagnostics",
+    "victory-shader/diagnostics",
+]
+
+[lints]
+workspace = true

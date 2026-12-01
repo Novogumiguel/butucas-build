@@ -1,0 +1,828 @@
+//! NVIDIA DLSS Frame Generation (DLSS-G) through NVIDIA Streamline
+//! (`VICTORY_FRAME_GEN=1`, off by default), with manual hooking: the host
+//! device and queue stay as they are, only the presenter's swap chain is made
+//! from Streamline's proxy of the DXGI factory, so that its `Present` is
+//! where the in-between frame is made and paced.
+//!
+//! What it needs, and where it comes from:
+//!
+//! - the SDK's signed DLLs (`scripts/streamline/fetch.sh` puts them in
+//!   `third_party/streamline/bin/x64`; `VICTORY_STREAMLINE_SDK` names another SDK folder, as
+//!   `VICTORY_DLSS_SDK` does for DLSS). Windows 10 20H1 or later, an RTX card, and hardware
+//!   accelerated GPU scheduling on; without any of them Streamline says why at the first present,
+//!   and the title is presented as before.
+//! - the depth and motion vectors the title's upscaler reads, and its camera
+//!   (`victory_hle::modules::fidelityfx`, one call a frame: [`tag_upscale`]), tagged for the frame
+//!   the title's next present shows. They are tagged "valid now" in the list that records the
+//!   upscale, where their states are known, so Streamline copies them and nothing depends on what
+//!   the title does with them after.
+//! - the scene without the interface and the interface alone (`crate::compose`'s two planes):
+//!   [`tag_planes`], in the list of the present. The presented image is `ui + (1 - alpha) * scene`,
+//!   as DLSS-G's recomposition expects, so the interface is not interpolated with the scene (it
+//!   would ghost).
+//! - Reflex, which DLSS-G requires: low latency on, and the frame's markers ([`present_start`],
+//!   [`present_end`]) around the present, with its sleep at the start of the next frame.
+//!
+//! DLSS Super Resolution (`crate::dlss`) starts NGX before Streamline does, and in Streamline's own
+//! folder (which holds `nvngx_dlss.dll` as well as `nvngx_dlssg.dll`): NGX looks for its features
+//! only in the folders its first start was given, and Streamline's start would otherwise leave it
+//! without DLSS Super Resolution ([`ngx_folder`]).
+//!
+//! A frame is named by the presents asked for before the title recorded its upscale, plus one: the
+//! upscale's tags and constants, the plane tags and the present all carry that number. DLSS-G is on
+//! for a present only when the frame's upscale was tagged (not in a menu, a video or a load, where
+//! there is nothing to interpolate) and no resize is under way.
+
+use std::ffi::CString;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
+use windows::core::Interface;
+
+use crate::fg_sl as sl;
+
+/// `VICTORY_FRAME_GEN=1`: frame generation on. Read once.
+pub fn wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FRAME_GEN"))
+}
+
+/// `VICTORY_FRAME_GEN_UI=1`: when the interface plane is not the size of the back buffer (this
+/// console profile draws it at 2160p, the output is 1080p), a scaled copy of it at the back buffer's
+/// size is made on the card in the list that composes and tagged in its place, as DLSS-G wants the
+/// interface and the scene at the back buffer's size. Off by default; read once.
+pub fn ui_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wanted() && crate::switch::on("VICTORY_FRAME_GEN_UI"))
+}
+
+/// Whether the interface plane of this present needs the scaled copy: the switch is on, DLSS-G is
+/// up, the frame's upscale was tagged, and the plane is not of `size`.
+pub(crate) fn wants_ui_copy(frame: u64, size: [u32; 2], interface: &ID3D12Resource) -> bool {
+    if !ui_wanted() || ready().is_none() || !tagged().contains(frame as u32) {
+        return false;
+    }
+    // SAFETY: a plain query of a live texture.
+    let d = unsafe { interface.GetDesc() };
+    d.Width != u64::from(size[0]) || d.Height != size[1]
+}
+
+/// `VICTORY_FRAME_GEN_FRAMES=<n>`: frames generated for each rendered one (1: twice the rate, the
+/// default), at most what the card does.
+fn frames_asked() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| crate::switch::parsed::<u32>("VICTORY_FRAME_GEN_FRAMES").unwrap_or(1).clamp(1, 5))
+}
+
+/// The SDK's folder of DLLs: `VICTORY_STREAMLINE_SDK` (when the program runs) or the folder the build knew.
+fn sdk_bin() -> PathBuf {
+    let root = std::env::var_os("VICTORY_STREAMLINE_SDK").map_or_else(|| PathBuf::from(env!("VICTORY_STREAMLINE_SDK")), PathBuf::from);
+    root.join("bin").join("x64")
+}
+
+/// Where NGX is to look for its features when frame generation is on: Streamline's folder, which has
+/// DLSS Super Resolution's DLL too. `None`: not on, or no SDK there (`crate::dlss` goes by its own).
+#[cfg(dlss)]
+pub(crate) fn ngx_folder() -> Option<PathBuf> {
+    let bin = sdk_bin();
+    (wanted() && bin.join("nvngx_dlss.dll").is_file() && bin.join("sl.interposer.dll").is_file()).then_some(bin)
+}
+
+/// Streamline, started: its functions, and the lock for the calls it says are not thread safe.
+struct Ready {
+    sl: sl::Sl,
+    control: Mutex<Control>,
+}
+
+/// What the presenting thread keeps between presents.
+struct Control {
+    /// DLSS-G's mode as last set.
+    on: bool,
+    /// Frames generated per rendered frame, as given to DLSS-G (at most its own most).
+    generated: u32,
+    /// Presents left with generation off after a resize.
+    cooldown: u32,
+    /// The size of the swap chain's buffers, as DLSS-G was told.
+    told: [u32; 2],
+    /// The size of depth and motion vectors, as DLSS-G was told.
+    told_render: [u32; 2],
+    /// The frame whose first markers were sent last.
+    started: Option<u32>,
+    /// Failures of DLSS-G's own status already said (a set of bits).
+    said: u32,
+    /// Since the last line of the log: presents, those with generation on, frames shown, since when.
+    presents: u64,
+    on_presents: u64,
+    shown: u64,
+    missed: u64,
+    since: Instant,
+}
+
+static READY: OnceLock<Option<Ready>> = OnceLock::new();
+
+fn ready() -> Option<&'static Ready> {
+    READY.get().and_then(Option::as_ref)
+}
+
+fn init(device: &ID3D12Device) -> Result<Ready, String> {
+    // NGX before Streamline, in Streamline's folder (see the module's text).
+    if crate::dlss::ngx_asked() && crate::dlss::available().is_err() {
+        tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-DLSS-SUPER", "frame generation: DLSS Super Resolution is not available; the title's own upscaler runs");
+    }
+    let bin = sdk_bin();
+    if !bin.join("sl.interposer.dll").is_file() {
+        return Err(format!("{} has no Streamline (scripts/streamline/fetch.sh puts it there)", bin.display()));
+    }
+    // SAFETY: NVIDIA's signed DLLs from the SDK folder (the fetch script checks their signatures).
+    let mut sl = unsafe { sl::Sl::load(&bin) }?;
+    // Streamline may keep what the preferences point at: it is given to the process for good.
+    let wide = |p: &std::path::Path| -> &'static [u16] {
+        use std::os::windows::ffi::OsStrExt;
+        Box::leak(p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>().into_boxed_slice())
+    };
+    let plugins: &'static [*const u16; 1] = Box::leak(Box::new([wide(&bin).as_ptr()]));
+    let logs = std::env::temp_dir().join("victory-sl");
+    let _ = std::fs::create_dir_all(&logs);
+    let features: &'static [u32; 3] = Box::leak(Box::new([sl::FEATURE_DLSS_G, sl::FEATURE_REFLEX, sl::FEATURE_PCL]));
+    let version: &'static CString = Box::leak(Box::new(CString::new("1.0").map_err(|e| e.to_string())?));
+    let project: &'static CString = Box::leak(Box::new(
+        CString::new("5e2f9a3c-1b7d-4c8e-9a6f-0d3b2c1e4f57").map_err(|e| e.to_string())?,
+    ));
+    let mut pref = sl::Preferences::new();
+    pref.paths_to_plugins = plugins.as_ptr();
+    pref.num_paths_to_plugins = 1;
+    pref.path_to_logs_and_data = wide(&logs).as_ptr();
+    pref.log_message_callback = Some(sl::log_to_tracing);
+    pref.flags = sl::FLAG_USE_MANUAL_HOOKING | sl::FLAG_USE_FRAME_BASED_RESOURCE_TAGGING;
+    pref.features_to_load = features.as_ptr();
+    pref.num_features_to_load = features.len() as u32;
+    pref.project_id = project.as_ptr();
+    pref.engine_version = version.as_ptr();
+    // SAFETY: every pointer in `pref` is to memory leaked above; called once, before the swap chain.
+    let r = unsafe { sl.init(&pref) };
+    if !r.is_ok() {
+        return Err(format!("slInit: {r}"));
+    }
+    // SAFETY: the host's live native device.
+    let r = unsafe { sl.set_d3d_device(device.as_raw()) };
+    if !r.is_ok() {
+        return Err(format!("slSetD3DDevice: {r}"));
+    }
+    // SAFETY: a plain query of a live device.
+    let luid = unsafe { device.GetAdapterLuid() };
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+    bytes[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+    let r = sl.is_feature_supported(sl::FEATURE_DLSS_G, &mut bytes);
+    if !r.is_ok() {
+        return Err(format!("DLSS-G is not supported here: {r} (needs Windows 10 20H1+, an RTX card, a recent driver and hardware accelerated GPU scheduling on)"));
+    }
+    sl.resolve_features()?;
+    let r = sl.reflex_set_options(&sl::ReflexOptions::new(sl::REFLEX_LOW_LATENCY));
+    if !r.is_ok() {
+        tracing::warn!(result = %r, id = "E-GPU-FG-FRAME-GENERATION-REFLEX-LOW", "frame generation: Reflex low latency was not set; DLSS-G will not run without it");
+    }
+    Ok(Ready {
+        sl,
+        control: Mutex::new(Control {
+            on: false,
+            generated: 0,
+            cooldown: 0,
+            told: [0; 2],
+            told_render: [0; 2],
+            started: None,
+            said: 0,
+            presents: 0,
+            on_presents: 0,
+            shown: 0,
+            missed: 0,
+            since: Instant::now(),
+        }),
+    })
+}
+
+/// Before the presenter's swap chain is made: starts Streamline (once) and gives back the factory to
+/// make it from: Streamline's proxy if frame generation is wanted and could start, `factory` itself if
+/// not (the title is presented as without it).
+pub(crate) fn factory(device: &ID3D12Device, factory: IDXGIFactory2) -> IDXGIFactory2 {
+    if !wanted() {
+        return factory;
+    }
+    if let Some(why) = setup_problem(
+        std::env::var("VICTORY_DLSS").ok().as_deref(),
+        std::env::var("VICTORY_FRAMEGEN").ok().as_deref(),
+    ) {
+        tracing::warn!(id = "E-GPU-FG-VICTORY-FRAME-GEN-1", "VICTORY_FRAME_GEN=1, but {why}");
+    }
+    let state = READY.get_or_init(|| match init(device) {
+        Ok(r) => {
+            tracing::info!(target: "victory_gpu::frames", generated = frames_asked(), "frame generation: Streamline started, DLSS-G supported");
+            Some(r)
+        }
+        Err(why) => {
+            tracing::warn!(id = "E-GPU-FG-VICTORY-FRAME-GEN-1-2", "VICTORY_FRAME_GEN=1, but {why}; presenting without frame generation");
+            None
+        }
+    });
+    let Some(state) = state else { return factory };
+    let mut raw = factory.as_raw();
+    // SAFETY: a live factory, just made; the call puts Streamline's proxy of it (with a reference of
+    // its own) in `raw`, and ours stays the native one.
+    let r = unsafe { state.sl.upgrade_interface(&mut raw) };
+    if !r.is_ok() || raw.is_null() || raw == factory.as_raw() {
+        tracing::warn!(result = %r, id = "E-GPU-FG-FRAME-GENERATION-DXGI-FACTORY", "frame generation: the DXGI factory was not upgraded; presenting without it");
+        return factory;
+    }
+    // SAFETY: Streamline's proxy, an `IDXGIFactory2` whose reference is now ours.
+    unsafe { IDXGIFactory2::from_raw(raw) }
+}
+
+/// What in the switches keeps this path from ever getting a frame's depth and motion vectors, or makes
+/// it start a second Streamline: with either, generation never turns on and nothing else says why.
+/// The depth and the vectors are seen at the title's FidelityFX upscale, which only the NGX path
+/// (`VICTORY_DLSS=ngx`, `victory_hle::modules::fidelityfx_ngx`) hands to this module; the other path
+/// (`VICTORY_FRAMEGEN`, `crate::streamline`) has a Streamline of its own, and two cannot share the device.
+fn setup_problem(dlss: Option<&str>, framegen: Option<&str>) -> Option<&'static str> {
+    if framegen.is_some_and(|v| v.trim() == "1") {
+        return Some("VICTORY_FRAMEGEN=1 (the other path, with its own Streamline) is on too: use one of the two");
+    }
+    if dlss.map(str::trim) != Some("ngx") {
+        return Some("VICTORY_DLSS is not ngx, so no upscale reaches frame generation and it will never turn on (set VICTORY_DLSS=ngx)");
+    }
+    None
+}
+
+/// What the title's upscale dispatch says of the camera and the frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    /// The part of depth and motion vectors rendered this frame.
+    pub render: [u32; 2],
+    /// The camera's jitter in render pixels, and the scale from motion vectors to render pixels.
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    /// The distances the upscaler was given (it may give the far plane first when depth is inverted).
+    pub near: f32,
+    pub far: f32,
+    /// Vertical field of view in radians (0: not given).
+    pub fov: f32,
+    pub depth_inverted: bool,
+    pub depth_infinite: bool,
+    /// The motion vectors keep the jitter of the frame.
+    pub jittered: bool,
+    /// The history is cut (no connection to the last frame).
+    pub reset: bool,
+}
+
+/// The field of view used when the title gives none.
+const DEFAULT_FOV: f32 = std::f32::consts::FRAC_PI_3;
+
+/// The projection a camera of `fov` (vertical, radians) over a picture of `aspect` makes, as rows of
+/// `sl::Constants` (row-major, a view point as a row, depth to clip z = z c + d, clip w = z) and its
+/// inverse. Depth is 1 at the near plane and 0 at the far one when `inverted`; a far plane that is
+/// `infinite` (or not a distance) makes depth go to 0 (inverted) or 1 at infinity.
+pub(crate) fn projection(fov: f32, aspect: f32, near: f32, far: f32, inverted: bool, infinite: bool) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
+    let (n, f) = (near.min(far).max(1e-4), near.max(far));
+    let infinite = infinite || !f.is_finite() || f <= n;
+    let ys = 1.0 / (fov / 2.0).tan();
+    let xs = ys / aspect;
+    let (c, d) = match (inverted, infinite) {
+        (false, false) => (f / (f - n), -n * f / (f - n)),
+        (false, true) => (1.0, -n),
+        (true, false) => (n / (n - f), -n * f / (n - f)),
+        (true, true) => (0.0, n),
+    };
+    (
+        [[xs, 0.0, 0.0, 0.0], [0.0, ys, 0.0, 0.0], [0.0, 0.0, c, 1.0], [0.0, 0.0, d, 0.0]],
+        [[1.0 / xs, 0.0, 0.0, 0.0], [0.0, 1.0 / ys, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / d], [0.0, 0.0, 1.0, -c / d]],
+    )
+}
+
+/// The constants Streamline is given for a frame, from the title's own numbers: its camera's field of
+/// view, planes, aspect, jitter, motion scale and cut, and how depth and motion vectors are made. The
+/// title gives no camera matrices; its motion vectors hold the camera's motion too, so the
+/// previous frame's clip space is taken to be this one's.
+pub(crate) fn constants(c: &Camera) -> sl::Constants {
+    let (w, h) = (c.render[0].max(1) as f32, c.render[1].max(1) as f32);
+    let fov = if c.fov.is_finite() && c.fov > 0.01 && c.fov < 3.1 { c.fov } else { DEFAULT_FOV };
+    let (view_to_clip, clip_to_view) = projection(fov, w / h, c.near, c.far, c.depth_inverted, c.depth_infinite);
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let scale = |v: f32| if v == 0.0 || !v.is_finite() { 1.0 } else { v };
+    let mut k = sl::Constants::unset();
+    k.camera_view_to_clip = view_to_clip;
+    k.clip_to_camera_view = clip_to_view;
+    k.clip_to_prev_clip = identity;
+    k.prev_clip_to_clip = identity;
+    k.jitter_offset = [finite(c.jitter[0]), finite(c.jitter[1])];
+    k.mvec_scale = [scale(c.motion_scale[0]) / w, scale(c.motion_scale[1]) / h];
+    k.camera_pinhole_offset = [0.0, 0.0];
+    k.camera_pos = [0.0, 0.0, 0.0];
+    k.camera_up = [0.0, 1.0, 0.0];
+    k.camera_right = [1.0, 0.0, 0.0];
+    k.camera_fwd = [0.0, 0.0, 1.0];
+    k.camera_near = c.near.min(c.far).max(1e-4);
+    k.camera_far = c.near.max(c.far).min(1.0e9);
+    k.camera_fov = fov;
+    k.camera_aspect_ratio = w / h;
+    k.depth_inverted = u8::from(c.depth_inverted);
+    k.camera_motion_included = sl::TRUE;
+    k.motion_vectors_3d = sl::FALSE;
+    k.reset = u8::from(c.reset);
+    k.motion_vectors_jittered = u8::from(c.jittered);
+    k
+}
+
+/// The frames whose upscale was tagged and whose present has not come yet: the last few.
+#[derive(Default)]
+struct Tagged {
+    frames: [Option<u32>; 8],
+    next: usize,
+}
+
+impl Tagged {
+    fn insert(&mut self, frame: u32) {
+        if !self.contains(frame) {
+            self.frames[self.next] = Some(frame);
+            self.next = (self.next + 1) % self.frames.len();
+        }
+    }
+
+    fn contains(&self, frame: u32) -> bool {
+        self.frames.contains(&Some(frame))
+    }
+
+    /// Whether `frame` was tagged; its tag is used up (and older ones, whose present never came, are
+    /// let go with the ring's turns).
+    fn take(&mut self, frame: u32) -> bool {
+        match self.frames.iter_mut().find(|f| **f == Some(frame)) {
+            Some(slot) => {
+                *slot = None;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+static TAGGED: Mutex<Tagged> = Mutex::new(Tagged { frames: [None; 8], next: 0 });
+
+fn tagged() -> std::sync::MutexGuard<'static, Tagged> {
+    TAGGED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The last frame whose upscale was tagged (0: none yet).
+static LAST_TAGGED: AtomicU32 = AtomicU32::new(0);
+
+/// The render size of the last tagged upscale (width in the high half), for DLSS-G's options.
+static RENDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `frame` follows `last` (the last tagged frame, 0 for none) with nothing between.
+fn connected(last: u32, frame: u32) -> bool {
+    last != 0 && frame == last.wrapping_add(1)
+}
+
+/// The constants Streamline is given, in one info line: at the first frame and whenever a number
+/// that is not the camera's jitter or the cut flag changes, so that one run shows what DLSS-G got.
+fn say_constants(k: &sl::Constants) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let m = |a: &sl::Matrix| format!("[{:.4} {:.4} {:.4} {:.4}]", a[0][0], a[1][1], a[2][2], a[3][2]);
+    let stable = format!(
+        "view_to_clip(diag, z) {} clip_to_prev_clip {} mvec_scale {:?} near {} far {} fov {:.4} aspect {:.4} depth_inverted {} camera_motion_included {} mvec_3d {} mvec_jittered {} mvec_dilated {} ortho {}",
+        m(&k.camera_view_to_clip),
+        if k.clip_to_prev_clip[0][0] == 1.0 && k.clip_to_prev_clip[1][1] == 1.0 { "identity" } else { "set" },
+        k.mvec_scale,
+        k.camera_near,
+        k.camera_far,
+        k.camera_fov,
+        k.camera_aspect_ratio,
+        k.depth_inverted,
+        k.camera_motion_included,
+        k.motion_vectors_3d,
+        k.motion_vectors_jittered,
+        k.motion_vectors_dilated,
+        k.orthographic_projection,
+    );
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != stable {
+        tracing::info!(target: "victory_gpu::frames", jitter = ?k.jitter_offset, reset = k.reset, "frame generation: constants sent to Streamline: {stable}");
+        *last = stable;
+    }
+}
+
+/// Presents the title has asked for so far: what an upscale recorded now is followed by (one more is
+/// the present that shows its frame).
+pub fn presents_so_far() -> u64 {
+    crate::queue::presents_asked()
+}
+
+/// Set by the first upscale that reached [`tag_upscale`]: without one, generation cannot turn on.
+static EVER_TAGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Presents without a tagged upscale to report: roughly ten seconds at the launcher's 30 a second.
+const UNTAGGED_PRESENTS_TOLD_AT: u64 = 300;
+
+/// The title's upscale of the frame whose present is number `at + 1` is being recorded into `list`:
+/// its constants and its depth and motion vectors (host textures in the compute-readable state, which
+/// is the one the tags say) go to Streamline for that frame. Streamline copies the textures in `list`
+/// (they are tagged valid for now only), so what the title does with them next does not matter.
+/// Does nothing unless frame generation was asked for and Streamline started. One tag a frame: a
+/// second upscale in a frame is not tagged again.
+pub fn tag_upscale(at: u64, camera: &Camera, list: &ID3D12GraphicsCommandList, depth: &ID3D12Resource, motion: &ID3D12Resource) {
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    let Some(r) = ready() else { return };
+    let frame = (at + 1) as u32;
+    if tagged().contains(frame) {
+        return;
+    }
+    let Ok(token) = r.sl.new_frame_token(frame) else { return };
+    EVER_TAGGED.store(true, Ordering::Relaxed);
+    // The guide's `reset`: the previous frame has no connection to this one. Besides the title's own
+    // cut, that is the first tagged frame after presents that had no upscale (a menu, a video, a
+    // load): DLSS-G's last pair of inputs is from before them.
+    let cut = !connected(LAST_TAGGED.swap(frame, Ordering::Relaxed), frame);
+    let camera = &Camera { reset: camera.reset || cut, ..*camera };
+    RENDER.store(u64::from(camera.render[0]) << 32 | u64::from(camera.render[1]), Ordering::Relaxed);
+    let constants = constants(camera);
+    say_constants(&constants);
+    let set = r.sl.set_constants(&constants, token);
+    let mut depth_res = sl::Resource::texture(depth.as_raw(), NON_PIXEL_SHADER_RESOURCE);
+    let mut motion_res = sl::Resource::texture(motion.as_raw(), NON_PIXEL_SHADER_RESOURCE);
+    let extent = sl::Extent { top: 0, left: 0, width: camera.render[0], height: camera.render[1] };
+    let tags = [
+        sl::ResourceTag::new(&mut depth_res, sl::BUFFER_DEPTH, sl::Lifecycle::OnlyValidNow, extent),
+        sl::ResourceTag::new(&mut motion_res, sl::BUFFER_MOTION_VECTORS, sl::Lifecycle::OnlyValidNow, extent),
+    ];
+    // SAFETY: two live textures, in the state said; `list` is open and is the list that holds them.
+    let tag = unsafe { r.sl.set_tags(token, &tags, list.as_raw()) };
+    if set.is_ok() && tag.is_ok() {
+        tagged().insert(frame);
+    } else {
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 5 {
+            tracing::warn!(constants = %set, tags = %tag, frame, id = "E-GPU-FG-FRAME-GENERATION-STREAMLINE-REFUSED", "frame generation: Streamline refused the frame's constants or tags");
+        }
+    }
+}
+
+/// In the list that composes the display: the two planes it read (scene without the interface, and
+/// the interface with its alpha, both of `size` and in the pixel-shader-readable state) go to
+/// Streamline for `frame`, so that the interface is not interpolated with the scene. Only for a
+/// frame whose upscale was tagged; a plane of another size is left out (Streamline wants the size of
+/// the back buffer).
+pub(crate) fn tag_planes(frame: u64, list: &ID3D12GraphicsCommandList, size: [u32; 2], scene: &ID3D12Resource, interface: &ID3D12Resource) {
+    const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+    let Some(r) = ready() else { return };
+    let frame = frame as u32;
+    if !tagged().contains(frame) {
+        return;
+    }
+    let same = |t: &ID3D12Resource| {
+        // SAFETY: a plain query of a live texture.
+        let d = unsafe { t.GetDesc() };
+        d.Width == u64::from(size[0]) && d.Height == size[1]
+    };
+    if !same(scene) || !same(interface) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: plain queries of live textures.
+            let (a, b) = unsafe { (scene.GetDesc(), interface.GetDesc()) };
+            tracing::warn!(
+                ?size,
+                scene = ?(a.Width, a.Height),
+                interface = ?(b.Width, b.Height),
+                id = "E-GPU-FG-FRAME-GENERATION-PLANES-SIZE",
+                "frame generation: the planes are not the size of the back buffer; the interface is interpolated with the scene"
+            );
+        });
+        return;
+    }
+    let token = match r.sl.new_frame_token(frame) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let mut scene_res = sl::Resource::texture(scene.as_raw(), PIXEL_SHADER_RESOURCE);
+    let mut ui_res = sl::Resource::texture(interface.as_raw(), PIXEL_SHADER_RESOURCE);
+    let extent = sl::Extent { top: 0, left: 0, width: size[0], height: size[1] };
+    let tags = [
+        sl::ResourceTag::new(&mut scene_res, sl::BUFFER_HUDLESS_COLOR, sl::Lifecycle::OnlyValidNow, extent),
+        sl::ResourceTag::new(&mut ui_res, sl::BUFFER_UI_COLOR_AND_ALPHA, sl::Lifecycle::OnlyValidNow, extent),
+    ];
+    // SAFETY: two live textures in the state said, and the open list that reads them.
+    let tag = unsafe { r.sl.set_tags(token, &tags, list.as_raw()) };
+    if !tag.is_ok() {
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 5 {
+            tracing::warn!(tags = %tag, frame, id = "E-GPU-FG-FRAME-GENERATION-STREAMLINE-REFUSED-2", "frame generation: Streamline refused the planes' tags");
+        }
+    }
+}
+
+/// DLSS-G's mode for a present, from what is known: wanted and the frame tagged, and no resize
+/// near. Returns whether it is on, and the presents left of the resize's pause.
+fn plan(tagged: bool, cooldown: u32) -> (bool, u32) {
+    (tagged && cooldown == 0, cooldown.saturating_sub(1))
+}
+
+/// The swap chain's buffers are about to be made again (another size or format): generation is off
+/// for this present and the next two, as the DLSS-G guide asks for any change of the window.
+pub(crate) fn resizing() {
+    let Some(r) = ready() else { return };
+    let mut c = r.control.lock().unwrap_or_else(|e| e.into_inner());
+    c.cooldown = 3;
+    if c.on {
+        let mut o = sl::DlssgOptions::new();
+        o.flags = sl::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let result = r.sl.dlssg_set_options(&o);
+        tracing::info!(target: "victory_gpu::frames", %result, "frame generation: off for a resize of the swap chain");
+        c.on = false;
+    }
+}
+
+/// Right before the proxy's `Present` of frame `frame` (a swap chain of `size`, `buffers` buffers):
+/// DLSS-G on or off for it, and the frame's markers.
+pub(crate) fn present_start(frame: u64, size: [u32; 2], buffers: u32) {
+    let Some(r) = ready() else { return };
+    let frame = frame as u32;
+    let mut c = r.control.lock().unwrap_or_else(|e| e.into_inner());
+    let tagged = tagged().take(frame);
+    let (on, cooldown) = plan(tagged, c.cooldown);
+    c.cooldown = cooldown;
+    c.presents += 1;
+    c.missed += u64::from(!tagged);
+    if c.presents == UNTAGGED_PRESENTS_TOLD_AT && !EVER_TAGGED.load(Ordering::Relaxed) {
+        // A menu or a load tags nothing, so this is said only if the world never did either.
+        tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-PRESENTS-UPSCALE", "frame generation: {} presents and no upscale of the title reached it (no depth or motion vectors): generation stays off; DLSS must serve the title's FidelityFX (VICTORY_DLSS=ngx, and DLSS there, see the log's first lines)", c.presents);
+    }
+    if c.generated == 0 {
+        // The most this card generates for a rendered frame, as DLSS-G says (2 times on Ada).
+        c.generated = match r.sl.dlssg_state() {
+            Ok(s) if s.num_frames_to_generate_max > 0 => {
+                tracing::info!(target: "victory_gpu::frames", max = s.num_frames_to_generate_max, asked = frames_asked(), "frame generation: frames DLSS-G generates for each rendered frame, at most");
+                frames_asked().min(s.num_frames_to_generate_max)
+            }
+            _ => 1,
+        };
+    }
+    // Depth and motion vectors are rendered smaller than the back buffer; DLSS-G is told their size
+    // (the guide's "expected width of the input render targets") besides the extents of the tags.
+    let render = RENDER.load(Ordering::Relaxed);
+    let render = [(render >> 32) as u32, render as u32];
+    if on != c.on || (on && (c.told != size || c.told_render != render)) {
+        let mut o = sl::DlssgOptions::new();
+        o.mvec_depth_width = render[0];
+        o.mvec_depth_height = render[1];
+        o.mode = if on { sl::DLSSG_ON } else { sl::DLSSG_OFF };
+        o.num_frames_to_generate = c.generated;
+        o.flags = sl::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        o.num_back_buffers = buffers;
+        o.color_width = size[0];
+        o.color_height = size[1];
+        o.enable_user_interface_recomposition = sl::TRUE;
+        let result = r.sl.dlssg_set_options(&o);
+        if !result.is_ok() || c.presents < 4 || frame.is_multiple_of(600) {
+            tracing::info!(target: "victory_gpu::frames", %result, on, frame, "frame generation: mode set");
+        }
+        (c.on, c.told, c.told_render) = (on, size, render);
+    }
+    if let Ok(token) = r.sl.new_frame_token(frame) {
+        if c.started != Some(frame) {
+            start_markers(&r.sl, token);
+            c.started = Some(frame);
+        }
+        let _ = r.sl.pcl_marker(sl::Marker::RenderSubmitEnd, token);
+        let _ = r.sl.pcl_marker(sl::Marker::PresentStart, token);
+    }
+}
+
+/// The markers of the start of a frame: the title's simulation and recording are one stretch of work
+/// to us, so the whole of it is "render submit".
+fn start_markers(sl: &sl::Sl, token: sl::FrameToken) {
+    let _ = sl.pcl_marker(sl::Marker::SimulationStart, token);
+    let _ = sl.pcl_marker(sl::Marker::SimulationEnd, token);
+    let _ = sl.pcl_marker(sl::Marker::RenderSubmitStart, token);
+}
+
+/// Right after the proxy's `Present`: the frame's end marker, what DLSS-G says of itself, and then
+/// Reflex's sleep for the next frame, whose first markers follow it.
+pub(crate) fn present_end(frame: u64) {
+    let Some(r) = ready() else { return };
+    let frame = frame as u32;
+    let mut c = r.control.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(token) = r.sl.new_frame_token(frame) {
+        let _ = r.sl.pcl_marker(sl::Marker::PresentEnd, token);
+    }
+    if c.on {
+        match r.sl.dlssg_state() {
+            Ok(s) => {
+                c.on_presents += 1;
+                c.shown += u64::from(s.num_frames_actually_presented.max(1));
+                if s.status != 0 && s.status != c.said {
+                    c.said = s.status;
+                    tracing::warn!(status = format_args!("{:#x}", s.status), frame, id = "E-GPU-FG-FRAME-GENERATION-DLSS-G", "frame generation: DLSS-G reports a problem (bits: 1 resolution too low, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 no GetCurrentBackBufferIndex)");
+                }
+            }
+            Err(result) => tracing::debug!(%result, "frame generation: no state"),
+        }
+    }
+    if c.since.elapsed().as_secs() >= 5 {
+        let secs = c.since.elapsed().as_secs_f64();
+        let rendered = c.presents as f64 / secs;
+        // Frames shown: those of the presents with generation on, as DLSS-G counted them, and one for each of the others.
+        let shown = (c.shown + c.presents - c.on_presents) as f64 / secs;
+        SHOWN_X100.store((shown * 100.0) as u32, Ordering::Relaxed);
+        tracing::info!(
+            target: "victory_gpu::frames",
+            "frame generation: {shown:.1} frames shown a second for {rendered:.1} rendered ({:.2} per rendered frame); generation on for {} of {} presents, {} presents without the frame's upscale tagged; DLSS-G generates {} for each",
+            shown / rendered.max(0.001),
+            c.on_presents,
+            c.presents,
+            c.missed,
+            c.generated
+        );
+        (c.presents, c.on_presents, c.shown, c.missed, c.since) = (0, 0, 0, 0, Instant::now());
+    }
+    if let Ok(next) = r.sl.new_frame_token(frame.wrapping_add(1)) {
+        let _ = r.sl.reflex_sleep(next);
+        start_markers(&r.sl, next);
+        c.started = Some(frame.wrapping_add(1));
+    }
+}
+
+/// Frames shown a second (times 100), as last logged; 0 without generation.
+static SHOWN_X100: AtomicU32 = AtomicU32::new(0);
+
+/// For the window's caption: the rate of frames shown, with generation on.
+pub(crate) fn caption() -> String {
+    match SHOWN_X100.load(Ordering::Relaxed) {
+        0 => String::new(),
+        x => format!(" | frame generation {:.0} fps shown", x as f32 / 100.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn camera() -> Camera {
+        Camera {
+            render: [960, 540],
+            jitter: [0.25, -0.125],
+            motion_scale: [1.0, 1.0],
+            near: 10000.0,
+            far: 0.15,
+            fov: 0.582_913_6,
+            depth_inverted: true,
+            depth_infinite: false,
+            jittered: true,
+            reset: false,
+        }
+    }
+
+    fn mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+        let mut m = [[0.0; 4]; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                m[i][j] = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+            }
+        }
+        m
+    }
+
+    /// A view point (x, y, z, 1) as a row, through the matrix: depth after the division by w.
+    fn depth_of(m: &[[f32; 4]; 4], z: f32) -> f32 {
+        let clip: Vec<f32> = (0..4).map(|j| z * m[2][j] + m[3][j]).collect();
+        clip[2] / clip[3]
+    }
+
+    #[test]
+    fn the_projection_is_the_cameras_own_and_inverts() {
+        for (inverted, infinite) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (p, q) = projection(0.5829, 16.0 / 9.0, 0.15, 10000.0, inverted, infinite);
+            let one = mul(&p, &q);
+            for i in 0..4 {
+                for j in 0..4 {
+                    let want = f32::from(i == j);
+                    assert!((one[i][j] - want).abs() < 1e-3, "{inverted} {infinite} {i}{j}: {one:?}");
+                }
+            }
+        }
+        // The title's 33 degrees field of view: ys is 1 / tan(half of it).
+        let (p, _) = projection(0.582_913_6, 16.0 / 9.0, 0.15, 10000.0, true, false);
+        assert!((p[1][1] - 1.0 / (0.582_913_6f32 / 2.0).tan()).abs() < 1e-4);
+        assert!((p[0][0] - p[1][1] * 9.0 / 16.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn depth_runs_the_way_the_title_makes_it() {
+        // Inverted: 1 at the near plane, 0 at the far one (the title's depth, flags 0x29).
+        let (p, _) = projection(0.58, 1.78, 0.15, 10000.0, true, false);
+        assert!((depth_of(&p, 0.15) - 1.0).abs() < 1e-4);
+        assert!(depth_of(&p, 10000.0).abs() < 1e-4);
+        let (p, _) = projection(0.58, 1.78, 0.15, 10000.0, false, false);
+        assert!(depth_of(&p, 0.15).abs() < 1e-4);
+        assert!((depth_of(&p, 10000.0) - 1.0).abs() < 1e-4);
+        // Infinite far plane, inverted: n / z.
+        let (p, _) = projection(0.58, 1.78, 0.15, f32::MAX, true, true);
+        assert!((depth_of(&p, 1.5) - 0.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn constants_come_from_the_dispatch() {
+        let k = constants(&camera());
+        // The planes are near and far whichever the upscaler named first.
+        assert_eq!((k.camera_near, k.camera_far), (0.15, 10000.0));
+        assert_eq!(k.camera_fov, 0.582_913_6);
+        assert!((k.camera_aspect_ratio - 16.0 / 9.0).abs() < 1e-5);
+        assert_eq!(k.depth_inverted, sl::TRUE);
+        assert_eq!(k.camera_motion_included, sl::TRUE);
+        assert_eq!(k.motion_vectors_3d, sl::FALSE);
+        assert_eq!(k.reset, sl::FALSE);
+        assert_eq!(k.motion_vectors_jittered, sl::TRUE);
+        assert_eq!(k.jitter_offset, [0.25, -0.125]);
+        // Motion vectors in render pixels: one render width is 1 in Streamline's units.
+        assert_eq!(k.mvec_scale, [1.0 / 960.0, 1.0 / 540.0]);
+        let mut cut = camera();
+        cut.reset = true;
+        cut.depth_inverted = false;
+        cut.motion_scale = [-960.0, 540.0];
+        let k = constants(&cut);
+        assert_eq!((k.reset, k.depth_inverted), (sl::TRUE, sl::FALSE));
+        assert_eq!(k.mvec_scale, [-1.0, 1.0]);
+        // The projection in the constants is the one of the camera's field of view.
+        let (p, q) = projection(0.582_913_6, 16.0 / 9.0, 0.15, 10000.0, false, false);
+        assert_eq!((k.camera_view_to_clip, k.clip_to_camera_view), (p, q));
+    }
+
+    #[test]
+    fn numbers_that_would_poison_the_generator_are_made_safe() {
+        let mut bad = camera();
+        bad.fov = 0.0;
+        bad.jitter = [f32::NAN, f32::INFINITY];
+        bad.motion_scale = [0.0, f32::NAN];
+        bad.near = 0.0;
+        bad.far = f32::INFINITY;
+        let k = constants(&bad);
+        assert_eq!(k.camera_fov, DEFAULT_FOV);
+        assert_eq!(k.jitter_offset, [0.0, 0.0]);
+        assert_eq!(k.mvec_scale, [1.0 / 960.0, 1.0 / 540.0]);
+        assert!(k.camera_near > 0.0 && k.camera_far.is_finite());
+        assert!(k.camera_view_to_clip.iter().flatten().all(|v| v.is_finite()));
+        assert!(k.clip_to_camera_view.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn a_frame_after_a_gap_is_a_cut() {
+        assert!(!connected(0, 1), "the first tagged frame has no past");
+        assert!(connected(7, 8));
+        assert!(!connected(7, 9), "presents with no upscale between: a menu, a video or a load");
+        assert!(!connected(7, 7));
+        assert!(connected(u32::MAX, 0));
+    }
+
+    #[test]
+    fn a_frames_tag_is_used_once_and_old_ones_fall_out() {
+        let mut t = Tagged::default();
+        t.insert(5);
+        t.insert(5);
+        assert!(t.contains(5));
+        assert!(t.take(5));
+        assert!(!t.take(5), "a tag shows one present");
+        assert!(!t.take(6), "a frame that was not tagged is not on");
+        // Frames whose present never came are let go by the ring's turns.
+        for f in 10..30 {
+            t.insert(f);
+        }
+        assert!(!t.contains(10) && t.contains(29));
+    }
+
+    #[test]
+    fn generation_is_on_for_a_tagged_frame_and_pauses_after_a_resize() {
+        assert_eq!(plan(true, 0), (true, 0));
+        assert_eq!(plan(false, 0), (false, 0), "a menu, a video or a load: nothing to interpolate");
+        assert_eq!(plan(true, 3), (false, 2));
+        assert_eq!(plan(true, 1), (false, 0));
+        assert_eq!(plan(true, 0), (true, 0));
+    }
+
+    #[test]
+    fn the_switches_that_starve_frame_generation_are_named() {
+        assert_eq!(setup_problem(Some("ngx"), None), None);
+        assert_eq!(setup_problem(Some("ngx"), Some("0")), None);
+        assert!(setup_problem(Some("1"), None).unwrap().contains("VICTORY_DLSS"));
+        assert!(setup_problem(None, None).unwrap().contains("VICTORY_DLSS"));
+        assert!(setup_problem(Some("ngx"), Some("1")).unwrap().contains("VICTORY_FRAMEGEN"));
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_set() {
+        // (Another test may set it for the whole process: only the default is checked.)
+        if std::env::var_os("VICTORY_FRAME_GEN").is_none() {
+            assert!(!wanted());
+            assert!(ngx_folder().is_none());
+        }
+    }
+}

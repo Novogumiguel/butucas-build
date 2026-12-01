@@ -1,0 +1,611 @@
+# 07 - Textures, residency, pools and streaming
+
+Part of the map of how one frame of the title is rendered by this layer. Read
+the others by file name: 01-frame-and-threads.md, 02-recording.md,
+03-descriptors-and-constants.md, 04-memory-copies.md, 05-submission.md,
+06-landing.md, 08-pipelines-and-shaders.md, 09-present-indirect-rt.md,
+10-tools-and-debugging.md. Everything below was checked against the code on
+branch claude/fps30-integ; what is inferred says so. Run names are those the
+code comments and docs/findings.md give. Paths are under crates/victory-gpu/src
+unless a crate is named. Nothing of the game is in this file.
+
+## 1. What it is for
+
+The console title fills its textures itself, in console memory, in the
+console's tiled layout. A PC card cannot sample that. This part makes a host
+copy of each such texture on the card, keeps it up to date with the bytes the
+title wrote (find the change, detile into a linear staging buffer, copy to the
+card), decides how many copies fit in the card's memory and the PC's, and
+lets go of what nothing names any more. It also runs the opposite way for a
+few textures the card writes and the title's CPU reads (texback.rs).
+
+Three kinds of texture meet here. Textures the title fills ("title fills",
+`resource.rs::fills`: no render target, depth or unordered-access flag) get a
+host copy built from title memory. Textures the host writes (targets, depth,
+unordered access) are not uploaded; their contents exist on the card only.
+Views the title placed in the memory of a texture the host writes, in another
+format, are filled by a card-side copy (`texture.rs::alias`).
+
+## 2. Where it sits
+
+Input, from the recording (list) threads (see 02-recording.md,
+03-descriptors-and-constants.md):
+
+- `draw.rs::readable_now` (a draw or dispatch reads a texture through a table
+  or root view) calls `texture.rs::alias` or `texture.rs::upload_from`.
+- `list.rs` copy commands call `texture.rs::upload` for a source the title
+  fills, and `texture.rs::zeros` for a destination the title copies into.
+- The texture pass `draw.rs::State::heap_textures` serves textures picked by
+  index (bindless): once a frame at the first draw with a view heap set, again
+  before a bake draw (`State::early_textures`, `State::bring_bake_sources`,
+  `State::flush_for_bake`).
+- The title creating a texture: `resource.rs::hosted_as` makes the host copy
+  on first use (`resource.rs::host_texture_as` -> `pool/mod.rs::texture`).
+- DirectStorage and the title's own writes land in title memory first
+  (victory-hle `modules/dstorage.rs::into_destination`, see section 4).
+
+Output, to the submission (05-submission.md):
+
+- `host.rs::HostList::defer_texture` / `defer_prelude_upload` queue a
+  `Step::Texture` for the list. At submission `Staging::refresh` runs
+  (`host/refresh.rs` batches, `wide_refreshes`), then
+  `host.rs::HostList::prelude_uploads` -> `PreludeUpload::finish_refresh` ->
+  `PreludeUpload::record` puts the staging -> card copy in the list's prelude.
+- A first upload may instead go on a copy queue of its own:
+  `texture/ahead.rs::take` -> `send` -> worker `copy`.
+- Card -> title for texback: `host.rs::HostList::textures_back` ->
+  `texback.rs::record`; after the list ran `host.rs::read_backs` ->
+  `texback.rs::land` (06-landing.md).
+- Sweep: `host.rs::sweep` (once a second, submitting thread) calls
+  `residency.rs::refresh`, `pool/mod.rs::room`, `texture.rs::let_go_idle`,
+  `resource.rs::let_go_idle`.
+
+## 3. Threads
+
+| Thread | What it runs here | Locks / waits |
+|---|---|---|
+| title list threads (recording) | `readable_now`, `upload_from`, `alias`, `heap_textures` (the pass runs on a thread that records the frame) | `STAGING` is a sharded RwLock: read by every texture view of every draw, written when a buffer is made or let go. `HostList::first_use` once-per-list keys. Making a staging buffer takes the `STAGING` write lock, then the pool lock (`pool/mod.rs::staging`) |
+| submitting thread (victory-submit) | the `Step::Texture` refresh (alone, or fanned out as wide jobs), `finish_refresh`, `PreludeUpload::record`, the once-a-second sweep, `texback::land_pending` | each `Staging.last` mutex (one refresh per buffer); the title-memory mapping lock (`watch.rs::title_memory_reading`, `..._now`). A refresh may stand there while the runtime remaps title memory (`REFRESH_WAITS`) |
+| wide refresh jobs | `Staging::refresh` through `host/refresh.rs::execute_refresh_batch` | same as above; the caller waits for them |
+| "textures read ahead 0/1" | `ahead.rs::read_worker` -> `Staging::refresh_soon` (`VICTORY_TEXTURE_READ_AHEAD`) | `last` of one buffer; leaves a buffer a submission already tried |
+| "uploads ahead 0/1" | `ahead.rs::Worker::work`: refresh, record, execute on a copy queue, wait the fence, then `finish` | queue and `ON_THEIR_WAY` mutexes, `LANDED` condvar. Lists wait for a job on its way: `ahead::listed` (1 s at most), `ahead::drain` (2 s at most, in `flush_for_bake`) |
+| "victory-blocks-ahead" | makes empty pool blocks ahead (`pool/mod.rs::nudge_blocks`) | pool mutex per kind, short |
+| landing / relay thread | `texback::land` and `land_pending` after a list ran | `watch::title_memory_reading` (waits for a remap unless `VICTORY_REMAP_LAND_LATER`), `TICKETS` |
+| "victory-bury" | drops what `host.rs::bury` hands over | nothing waits for it |
+| DirectStorage workers (victory-hle) | read, inflate, BCPack-decode, write the destination in title memory | none of ours, but they tell the write watch |
+
+Who waits for whom, in short: a list waits for its own staging buffer only
+through the submission's refresh; the submission waits for refreshes; a
+refresh waits for the mapping lock unless `VICTORY_TEXTURE_NO_WAIT` is on
+(launcher: on). The title's CopyPageMappings holds the same lock for writing
+(docs/findings.md, "Title's CopyPageMappings / XMemMapPhysicalPages against the
+landing (A2, 28/11)").
+
+## 4. Data
+
+### 4.1 Where the bytes are, hop by hop (a streamed title texture)
+
+1. Title memory: console tiled layout, PC memory the title (or DirectStorage)
+   writes. Not ours to move; we only read it. Pages may be unmapped, views
+   may be "soft" (`VICTORY_SOFT_VIEWS`, books only: read through the copy).
+2. DirectStorage: `modules/dstorage.rs::into_destination` writes the destination, then
+   tells the watch (`victory_gpu::kernel_writing` before,
+   `kernel_will_write` or `title_memory_written` after) so a texture looked
+   at in between is not trusted. The decode goes straight to title memory
+   (or through one buffer when a destination crosses a section border,
+   `VICTORY_SECTION_MB`).
+3. Our PC copy: the staging buffer (`texture.rs::Staging`), a mapped upload
+   piece cut from an 8 MiB block (`pool/mod.rs::staging`) or a buffer of its
+   own (`Host::upload_buffer`). It holds the host texture's subresources
+   linear, row pitch as `GetCopyableFootprints` says. One detiling pass
+   writes it (`Staging::detile`). The read into it has an extra hop in three
+   cases: the write-watch path, the partly mapped path and the no-wait path
+   read title memory first into a thread-local buffer (`with_read`,
+   `host::copy_mapped` or `host::read_into`); the plain path reads the
+   mapped memory in place (`from_raw_parts`) and detiles from it.
+4. The card: the host texture (default heap, `resource.rs::HostTexture.texture`),
+   in a 64 MiB block of ours (`pool/mod.rs::texture`, placed) or committed.
+   `CopyTextureRegion` from the staging buffer, one per subresource
+   (`PreludeUpload::record`, `record_upload`, `ahead.rs::Job::record`).
+5. Movie planes (`Staging::movie_plane`: 2D, one level, R8) do not use the
+   staging buffer for the copy: `HostList::plane_upload` gives the list an
+   upload chunk, filled by a `Step::Plane` (`fill_plane`), kept until the
+   list's fence.
+6. Alias copy: card texture -> a card buffer (`Host::uav_buffer_queued`, inferred
+   to be card memory) -> view texture, all on the card, no CPU hop.
+7. Texback: card texture -> read-back heap buffer -> CPU tiles it into title
+   memory (`texback.rs::land_texels`: reads the whole allocation, tiles the
+   subresources into it, writes it back with `host::copy_mapped`).
+
+Hops per change of one texture: title memory -> staging (+ the thread-local
+copy in three paths) -> card. The bus is crossed once by the copy.
+`shortcut` (stated in texture.rs's header): a change detiles the whole
+texture, not the pages written; only textures read through descriptor tables
+or the pass are brought up to date; plane 0 only, depth and stencil planes are
+not uploaded.
+
+### 4.2 Main structs
+
+`texture.rs::Staging` (one per title texture with a pending or recent upload;
+in the `STAGING` map keyed by the title resource address):
+
+- `buffer`, `base`, `_piece`, `data`: the upload buffer or block piece and its mapping;
+  the piece goes back to the pool when the `Staging` drops.
+- `footprints`, `rows`, `format`, `layout`, `widen`: the host texture's subresource layout, the
+  console layout used to detile, and the stand-in width (`VICTORY_CONSOLE_FORMATS`).
+- `first`, `level0`, `mips`, `read`, `memory`: first title level read, the level the host copy
+  begins at (`HostTexture.base`), mips per slice, bytes and address of title memory read.
+- `serial`, `holds`: which host copy it uploads into, and `(first level, digest)` of what
+  the last submitted upload put there; `texture.rs::unchanged` reads it.
+- `last: Mutex<Last>`: `hash`, `asked` (write-watch number), `partial`, `hot_until`, `looked`,
+  `tried`. Everything written into `data` is under this lock.
+- `dirty` / `uploaded`: detiled since a list last uploaded / a list uploaded at all;
+  `claim_upload` swaps both. `once`: made by the pass for one upload. `exact`: a bake.
+- `used`, `expected`, `on_demand`, `detiled`, `judged`, `waiting`, `unzeroed`: idle clock, mapped
+  bytes at upload, levels on demand state, `VICTORY_STAGING_NO_ZERO` state.
+
+`resource.rs::HostTexture` (the card copy; made by `hosted_as`): `texture`,
+`state`, `bytes`, `filled` (counted in `KINDS`), `tiled` (levels on demand),
+`base`, `serial`, `grown` (replaced a copy with fewer levels), `holds`,
+`ahead` (0 none, 1 pending, 2 done, 3 listed in a list: who made its first
+upload), `written` + `copied_from` (stamps for `VICTORY_COPY_SKIP`).
+
+`pool/mod.rs` statics: `TEXTURES` (heaps of 64 MiB for host textures), `STAGING`
+(blocks for passing staging) and `STAGING_LASTING` (blocks for staging that
+stays with its texture, `VICTORY_STAGING_APART`), `MAPPED`, `CARD`, `BAR` (title
+buffer copies, see 04-memory-copies.md), `PLACED` (texture -> block, for
+emptiest-first sweeping), `HELD`, `RECENT` (textures made in the last second,
+`pool::fresh`), `UNSEEN` (made while earlier submissions may still run,
+`pool::begun_before`).
+
+`pool/allocator.rs`: `Pool<B>` of `Block<B>` (`free: Ranges`, `held`, `used_to`,
+`made`). `BLOCK` = 64 MiB; pieces over half a block are not pooled (a whole
+block with blocks made ahead). `REST` = 2500 ms: a piece given back is free
+after 2.5 s or once every submission that could read it is buried
+(`after <= buried`). Best fit: the ripe block whose smallest fitting range is
+smallest, then the fullest. `again` says the byte range was used before.
+`pool/reclaim.rs`: a fake COM object attached as private data to a placed
+texture; its last Release gives the piece back (`pool/mod.rs::release_piece`). If
+the driver refuses the private data the piece is leaked on purpose.
+
+`texback.rs`: `Target` (host copy, layout, ticket) -> `Back` (read-back buffer,
+footprints, ticket); `Ticket` (title allocation range + valid flag) is
+invalidated by release, replacement or remap (`released`, `replaced`,
+`remapped`); `LATER` (texels kept when a landing cannot take the mapping lock).
+
+`residency.rs`: `PRESSURED` (hysteresis: enters at physical <= 3 GiB or commit
+<= 4 GiB, leaves at physical >= 5 GiB and commit >= 6 GiB), `HEADROOM`
+(min of free physical and free commit), `RETRY_UPLOAD_AT` (500 ms backoff after
+E_OUTOFMEMORY), `AVAILABLE_COMMIT` (sampled at most every 32 ms).
+
+### 4.3 Budgets
+
+- Card: `Host::video_memory` gives `[budget, used, ..]`. `resource.rs::room`
+  allows new host copies below a floor (`texture_floor_bytes`: up to 2 GiB,
+  at most a quarter of the budget) and then while
+  `used - texture_room() + kept(budget) < room_line(budget)`. `kept` adds what
+  is reserved but not made: card copies of title buffers, windows, render
+  targets (`targets_room_kept`: 3,072 MB, 15 % of the budget on a card under
+  10 GiB) and the by-address arena. `room_line` is 90 % of the budget (launcher:
+  80 %). `blocks_room` is the same test for making a new 64 MiB block.
+- PC: `residency.rs` admission. `admit_texture_pass`: commit >= 512 MiB (256 for a
+  bake). `allow_staging_growth`: commit >= 1 GiB (256 for a bake), for new
+  upload blocks of speculative work. `critical_commit`: < 1.5 GiB or a recent
+  E_OUTOFMEMORY. `prefetch_limit` caps the pass's bytes: 16 MiB critical,
+  64 MiB pressured or (limited RAM and live staging >= 1 GiB).
+  `limited_host_ram` is total physical <= 32 GiB (true on the dev PC, inferred:
+  docs/findings.md says "this PC").
+- Per frame: `draw.rs::staging_budget_per_frame` 96 MiB (budget <= 6 GiB), 192,
+  256 (> 12 GiB), 384 (>= 20 GiB); at most 128 MiB on limited RAM; x3 bytes and
+  time when 1,024 or more slots are due (`VICTORY_TEXTURE_CATCHUP`); the pass
+  stops at 250 ms (`VICTORY_TEXTURE_STAGE_MS`).
+- Idle times. Host copies: `host.rs::vram_keep_for`: none go below 82 % of the
+  budget (88 % on a card over 12 GiB and not pressured), then those idle 5 s go
+  down to 78 % (85 %), over 90 % (95 %) those idle 1.5 s. Staging buffers:
+  `host.rs::ram_idle_ms`: 300 s with >= 12 GiB free and not limited RAM, else
+  10 s / 5 s (< 4 GiB) / 2 s (< 2 GiB). Both also need 4 frames idle.
+- Retirement lag: `host.rs::bury_lag`, 64 submissions (16 on limited RAM).
+
+### 4.4 Levels on demand (tiles.rs), off in the launcher
+
+`VICTORY_LEVELS_ON_DEMAND=1` makes a title-placed 2D texture of
+`VICTORY_LEVELS_MIN_KB` or more, not all mapped or not all its own, a reserved
+texture, and gives tiles to a level in a submission-time step of the list that
+writes it whole. The launcher sets 0: interiors lit by bounce light came out dark
+(Play-VIctory.cmd comment, runs 1128-0220 and 1128-0237).
+With it off the code in `upload_from` (`on_demand`, `waiting`), `card_writes` and
+`Staging::held_levels` does nothing.
+
+## 5. Step by step
+
+### 5.1 A title texture sampled by a draw (the table path)
+
+1. The recording thread prepares a draw; `draw.rs::readable` (memoised per list
+   in `READY_VIEWS`) -> `readable_now`. For an SRV of a title texture:
+   `resource::alias_of` finds a host-written twin in the same memory -> step 2;
+   else `texture::upload_from(list, texture, first_level)`.
+2. `texture::alias`: gets or makes a `Through` buffer (layouts of both formats per
+   level and layer, at most 54 parts, `ALIAS_PARTS`); with `VICTORY_COPY_SKIP` the
+   copy is deferred to the list's prelude (`defer_alias`, `AliasCopy::due`, left
+   out if neither texture's stamp changed); else it records transitions and
+   `record_alias_copy` in the list. It returns false if the layouts do not
+   fit; the caller then fills the view from title memory.
+3. `upload_from`: return if the host wrote the texture (`HOST_WRITTEN`; the host's
+   contents win, a `shortcut`). Once per list and first level
+   (`upload_key`). `resource::host_copy` makes the host copy if needed
+   (`hosted_as`). `ahead::listed` waits for an upload ahead on its way.
+4. `texture.rs::staging`: find the `Staging` (shared lock; same serial and
+   `first` <= wanted level) or make one: `texture_layout` (refuse XOR modes and
+   unknown formats, one `once!` warning each), `GetCopyableFootprints`,
+   `pool::staging` (zero-fill unless `VICTORY_STAGING_NO_ZERO` and the detiling
+   covers every byte, `detile_covers`). Growth is refused on
+   `residency::upload_refused` or, for speculative pass work,
+   `allow_staging_growth` is false (`note_staging_deferred`: the slot stays due).
+5. Decide how the upload goes: movie plane (4.1 hop 5); or with
+   `prelude_uploads` (default on) `defer_prelude_upload` (decided at submission);
+   or, if already uploaded and not dirty, only `defer_texture` (check at
+   submission); or `record_upload` into this list now plus `defer_host` steps
+   that set `uploaded`/`dirty` and call `note_held`.
+6. At submission (`HostList::run_deferred`): each `Step::Texture` is refreshed:
+   `Staging::refresh` -> `refresh_locked` (5.3).
+7. `HostList::prelude_uploads`: `batch.refresh_textures`, then
+   `PreludeUpload::finish_refresh` -> `claim_upload`: if due, zero any unwritten
+   piece, note a grown host copy (`levels_changed_after`), give levels tiles
+   (on demand) or `note_held`. `PreludeUpload::record` writes one
+   `CopyTextureRegion` per footprint into the prelude. The host texture is left
+   in COPY_DEST; the list's state tracking moves it on.
+
+### 5.2 A texture picked by index (the bindless pass)
+
+`draw.rs::State::heap_textures` (off with `VICTORY_HEAP_TEXTURES=0`):
+
+1. Budget: bytes per frame, time span, catch-up, `prefetch_limit` (not for a bake
+   pass or an explicit `VICTORY_TEXTURE_STAGE_MB`).
+2. `resource::room` and `blocks_room` (asked again every 32 MiB uploaded). No
+   room: `E-DRAW-TEX-NO-CARD-ROOM` once; new textures are held back for about
+   four seconds (`Told::Held`), but a texture already on the card is still
+   brought up to date (`E-GPU-DRAW-TEXTURE-ALREADY-CARD-BROUGHT`).
+3. Due slots come from the texture queue (`HostHeap::texture_slots_due_known`,
+   newest write first; the queue is in descriptor/host.rs, see
+   03-descriptors-and-constants.md). With `VICTORY_TEXTURE_FIRST_UPLOAD` slots never
+   uploaded are served before looks at already uploaded ones.
+4. Per slot: `admit_texture_pass`; view and resource; skip textures the host
+   writes (`title_written`); `texture::unchanged` compares the host copy's digest
+   with the memory's (no staging made: counted `HEAP_TEXTURES_SAME`).
+5. Else, for a texture made in the last second (`pool::fresh`) and
+   `VICTORY_SHOW_AFTER`: `ahead::take` claims it for the copy queue
+   (`ahead::claim` refuses: pressure, more than 96 MiB (32 on limited RAM)
+   already on its way, flags, state not common, grown, tiled, already held,
+   written by the host, aliased). New job -> `host.texture_slot_show_ahead` and
+   `ahead::send`. The slot shows the texture after the copy ran
+   (`ahead::finish` -> `descriptor::host::flip_now`).
+6. Else the pass sets `PICKING` and calls `readable` -> `upload_from` as in 5.1, so
+   the upload is recorded into the pass's list. A staging made now is
+   `once`: after the upload `texture::unstage` removes it from the map; with
+   `VICTORY_TEXTURE_READ_AHEAD` it is queued for the read-ahead threads
+   (`ahead::read_soon`, at most 64 MB queued).
+7. The slot is told back (`Told::Recheck`, with a print of the memory:
+   `texture::print`, from the write watch journal when `VICTORY_TEX_TOLD` and the
+   texture is 64 KiB or more, else a 16 KiB window hash). A partly mapped texture
+   is looked at again 1, 2, 4, ... frames later.
+
+### 5.3 The refresh of one staging buffer (`Staging::refresh_locked`)
+
+1. `once` buffer already filled and not exact: return 0.
+2. Not `once`: `watch::writes(start, end, guarded=false)`. If no page was
+   written since `last.asked`: return 0. If written: read through the copy
+   (`copy_mapped`) and detile. (This is the write-watched memory path.)
+3. View memory (no write watch): with `VICTORY_TEXTURE_GUARD`, ask with guards.
+   Unwritten and not on its hash turn (every 8th frame by address) and not hot
+   (first 64 frames, or after a change the guard missed): return 0. With
+   `VICTORY_TEXTURE_LOOK_ONCE` a second look in the same frame returns 0.
+4. Take the mapping lock: `title_memory_reading_now` with
+   `VICTORY_TEXTURE_NO_WAIT`; on failure `refresh_unlocked` reads through the
+   kernel (`host::read_into`), fails if a page is away, and then leaves the
+   buffer (or fills it from the pages there, `fill`, `VICTORY_TEXTURE_FILL`).
+   Exact refreshes (bakes) try `refresh_exact_unlocked` first
+   (`VICTORY_EXACT_NO_WAIT`), else wait.
+5. Not all mapped (`committed`): partly mapped; read at most every 30 frames
+   (`shortcut`), through the copy (unmapped pages read as zeros), hash, skip
+   all-zero, detile.
+6. All mapped: digest in place (or through the copy if `VICTORY_TEXTURE_COPY` or
+   soft views), compare with `last.hash`, detile if different.
+7. `Staging::detile`: sets `dirty`; per subresource `layout.detile`; zero-fills
+   levels that are not the title's (levels on demand); `keyicons::detiled` on
+   subresource 0. On a detile error: warn `E-GPU-TEXTURE-TEXTURE-DETILED`.
+
+### 5.4 Making and releasing the host copy
+
+1. `resource.rs::hosted_as` (first use): `base_level` (held levels), reserved
+   texture if levels on demand, else `host_texture` -> `pool::texture` when
+   the texture is filled by the title, 1 sample, no clear value, no XOR layout.
+   Otherwise a committed resource (not resident, then `host::resident` and
+   `host::mapped`).
+2. `pool/mod.rs::texture`: small alignment (4 KiB) for small textures
+   (`VICTORY_POOL_SMALL`); `GetResourceAllocationInfo`; `Pool::take_ripe` (best fit
+   in a ripe block, else the oldest unripe one, else a new block if `grow`);
+   `CreatePlacedResource`; `reclaim::attach`; `made_now` (RECENT, UNSEEN).
+   With `only_holes` (no room for a block) a texture with no fitting free range
+   is not made (`no_hole`), the slot is held back.
+3. Release by the title: `resource.rs` `Drop for Resource` -> `texback::released`,
+   removes it from the table, `host::retire` of the host copy and twin (dropped
+   when every submission running or queued has finished plus the bury lag),
+   `texture::forget` (staging, HOST_WRITTEN, THROUGH).
+4. Idle host copies: `resource::let_go_idle` (once a second): only copies held
+   by nothing else (`Arc` count 1, COM count 1), idle for the sweep's ms and 4
+   frames, never one the host copied into. With a byte limit, emptiest block
+   first (`pool::blocks_held`) so blocks empty. `texture::unstage` first.
+   With ample room only 8,192 textures are looked at per second.
+5. The piece goes back via `reclaim`: rests 2.5 s or until buried. Empty blocks
+   beyond `SPARES` (2, or 64 while the card is under its eviction line,
+   `pool::room`) are let go.
+
+### 5.5 Texback (card writes, title reads)
+
+1. A dispatch writes a title texture of a wanted kind (default kinds are four
+   water formats, `VICTORY_TEXTURE_BACK`): `HostList::texture_written` makes a
+   `Target` (no mapping lock with `VICTORY_TARGET_NO_MAPPING`; refuses layouts
+   that cannot be tiled, `E-GPU-TEXBACK-TEXTURE-READBACKS-SKIPPED-LAYOUT`).
+2. List close: `textures_back` -> `texback::record` copies every subresource to a
+   read-back buffer (`Host::read_back_kept`, pooled with `VICTORY_READBACK_POOL`).
+3. After the list ran: `read_backs` -> `texback::land`: tile into the title
+   allocation if the ticket is still valid. If the mapping is changing and
+   `VICTORY_REMAP_LAND_LATER` is on, keep the texels (`hold`, at most 256) and land
+   them at the next landing that can take the lock without waiting.
+
+## 6. Switches
+
+Launcher column is Play-VIctory.cmd as it is today (it calls scripts/tudo.cmd
+first when VICTORY_TUDO=1; tudo sets before the launcher, so tudo wins).
+"once" = read once (OnceLock). `toggled!` = on unless 0, `toggled_off!` = off
+unless set and not 0, `asked_for!` = off unless 1; all three flip live under
+`VICTORY_AB` in a diagnostics or ab build only (docs/measuring.md).
+
+| Name | Launcher | What it changes | Read |
+|---|---|---|---|
+| VICTORY_TEXTURE_NO_WAIT | 1 | refresh does not wait for the mapping lock; reads through the kernel | once, off unless 1 |
+| VICTORY_TEXTURE_FILL | not set (on) | with NO_WAIT, a never-filled staging buffer takes the pages there; 0 leaves it empty | once, on unless 0 |
+| VICTORY_EXACT_NO_WAIT | not set (on) | bakes read whole through the kernel instead of waiting | once, on unless 0 |
+| VICTORY_TEXTURE_GUARD | not set (on) | guard pages instead of hashing at every check | once, on unless 0 |
+| VICTORY_TEXTURE_HOT | not set (on) | hash every check for 64 frames after a change the guard missed | once, on unless 0 |
+| VICTORY_TEXTURE_LOOK_ONCE | 1 | a second blind look in a frame returns 0 | once, off unless 1 |
+| VICTORY_TEXTURE_COPY | not set (off) | read through the kernel's copy, not in place | once, off unless 1 |
+| VICTORY_TEXTURE_READ_AHEAD | 1 | two threads read pass-staged buffers before submission | once, off unless 1 |
+| VICTORY_TEXTURE_ONCE | not set (on) | a pass-staged buffer is filled without asking watch and guards | once, on unless 0 |
+| VICTORY_TEXTURE_SAME | not set (on) | `unchanged` look before uploading | once, on unless 0 |
+| VICTORY_TEXTURE_FAST_SAME | not set (on) | hash in place for `unchanged` / fingerprint | toggled! (live under AB) |
+| VICTORY_TEX_TOLD | not in the launcher; tudo.cmd sets 1; code default on | looks at big textures by the watch journal, not by reading 48 KiB | toggled! |
+| VICTORY_STAGED_ASK_ALL / MAPPED_BY_VIEWS / MAPPED_BY_PAGE / COMMITTED_QUERY | not set | how mapped bytes are asked (views first by default; 1 for the others) | once |
+| VICTORY_PRELUDE_UPLOADS | not set (on) | upload decided at submission, copy in the prelude | once, on unless 0 |
+| VICTORY_UPLOAD_AHEAD | 1 | first upload of a fresh texture on a copy queue | once; `ab::pick` live in ab builds |
+| VICTORY_SHOW_AFTER | 1 | a slot shows a new texture after its upload ran (needed by upload ahead) | once, off unless set and not 0 |
+| VICTORY_HEAP_TEXTURES | not set (on) | the whole pass for textures picked by index | once, on unless 0 |
+| VICTORY_TEXTURE_STAGE_MB / _MS | not set | per-frame byte budget (default by card) / span (250 ms) | once |
+| VICTORY_TEXTURE_CATCHUP | not set (on) | x3 bytes and time with 1,024+ due slots | once, on unless 0 |
+| VICTORY_TEXTURE_FIRST_UPLOAD | 1 | never-uploaded slots before re-looks | asked_for! |
+| VICTORY_HELD_LEVELS | not set (on) | read and upload from the first level a view shows | once, on unless 0 (and tiles off) |
+| VICTORY_STAGING_NO_ZERO | 1 | pieces handed out without zero-fill when detiling covers them | once, off unless 1 |
+| VICTORY_STAGING_APART | not set (on) | staging that stays with its texture in blocks of its own | toggled! |
+| VICTORY_STAGING_BLOCK_MB | not set (8) | staging block size, power of two 1..64 | once |
+| VICTORY_TEXTURE_POOL | not set (on) | pooled textures and staging; 0 = committed resources | toggled! |
+| VICTORY_POOL_SMALL | not set (on) | 4 KiB placement of small textures | once; `ab::pick` |
+| VICTORY_RIPE_BLOCKS | not set (12) | blocks made ahead, capped by SPARES | once |
+| VICTORY_BLOCKS_AHEAD | 2 | worker keeps empty blocks (buffer pools; the texture pool only with WAIT_RESIDENT=2) | once |
+| VICTORY_BUFFER_POOL | 1 | pooled title-memory copies (04-memory-copies.md) | toggled_off! |
+| VICTORY_BAR_POOL | 1 | BAR pool | asked_for! |
+| VICTORY_POOL_RELOCATE | not set (off) | remake textures out of blocks under N % full | once |
+| VICTORY_WAIT_RESIDENT | 0 (tudo.cmd would set 2) | 1 waits MakeResident + mapping copy; 0 no wait; 2 waits only where a slot can show it | once |
+| VICTORY_KEEP_FREED | not set (on) | keep empty blocks, windows and staging while there is room | once, on unless 0 |
+| VICTORY_SWEEP / VICTORY_TEXTURE_SWEEP | not set (on) | the once-a-second sweep / the host copy sweep; TEXTURE_SWEEP=whole looks at all each time | once |
+| VICTORY_TEXTURE_KEEP | not set (on) | 0 = old 5 s rule, 1 = old rule with two longer times | once |
+| VICTORY_SWEEP_SPREAD / SWEEP_SLOT_SHOWN | not set (off) | spread the six sweep parts; let go of free dynamic slots' textures | toggled_off! / once |
+| VICTORY_BURY_LAG | not set (64, 16 limited RAM) | submissions to wait after the last that could read | once |
+| VICTORY_RETIRE_BATCH / LT_RETIRE_COARSE | 1 / not set | batch the retirements of descriptor slots | toggled_off! / asked_for! |
+| VICTORY_TEXTURE_ROOM_PERCENT | 80 (code default 90) | the card line for new host copies and blocks | once |
+| VICTORY_ROOM_LINE | not set | 1 = line is budget less 768 MiB or 5 % (ignored if ROOM_PERCENT is set) | once |
+| VICTORY_TEXTURE_BUDGET_MB | not set | limit on host copy bytes instead of the budget | once |
+| VICTORY_CARD_ROOM_FOR_TARGETS_MB / _SETTLE_MS | not set (3,072; 0) | room kept for render targets / give it up when they settle | once |
+| VICTORY_SMALL_CARD | not set (on) | reserves as shares on cards under 10 GiB | once |
+| VICTORY_TEXTURE_BACK | not set (four water kinds) | kinds copied back; 0 = none; `WxHfFORMAT` list | once |
+| VICTORY_READBACK_POOL | 1 | pool the read-back buffers | once |
+| VICTORY_REMAP_LAND_LATER | 1 | texback keeps texels while title memory is remapping | asked_for! |
+| VICTORY_TARGET_NO_MAPPING | 1 | no mapping lock when making a texback target | toggled_off! |
+| VICTORY_ALIAS_COPY | not set (all levels and layers) | 0 none, 1 only one level and one layer | once |
+| VICTORY_COPY_SKIP | not set; **on in code** | leave out alias and twin copies when unwritten | once, on unless 0 |
+| VICTORY_STALL_LOG | not set | times each alias or twin copy call | asked_for! |
+| VICTORY_LEVELS_ON_DEMAND / _MIN_KB / TEXTURE_MAX_DIM | 0 / 256 / not set | levels on demand (tiles.rs); level cap in texels | once |
+| VICTORY_CONSOLE_FORMATS | not in the launcher; tudo sets 1; code default on | console-only formats in a wider stand-in | once, on unless 0 |
+| VICTORY_FIRST_SEND_AHEAD / _MB | 1 / 1024 | make the first send's upload memory ahead (title buffer sends, not textures) | once |
+| VICTORY_FORCE_PRESSURE | not set | ab builds: act as under pressure | asked_for! |
+| VICTORY_DSTORAGE_STAGING_MB / IO / PRIORITY / HALF / LOG / STATS / TRACE | not set | DirectStorage queue size, file reads, worker priority, logs (victory-hle) | once |
+| VICTORY_SECTION_MB | 16 | section border for in-place destination writes | once |
+
+## 7. Invariants and races
+
+1. **A texture is read by shaders only after its bytes are on the card.** The
+   upload is recorded before the sampling draw in the same list or its prelude;
+   a slot made for a new texture shows it late (`VICTORY_SHOW_AFTER`:
+   `neutral()` stand-in until the copy ran) so lists already sent do not read a
+   page of a texture made that same millisecond. Pooled textures made while
+   earlier submissions run are hidden by `pool::begun_before` (needs
+   `VICTORY_SHOW_NEW_LATER`). Why: every device loss with the pool in the
+   Belobug report (runs n08, n11, n15, steps-ab2, start-3) was a page fault at the
+   first byte of such a texture (comments in `pool/mod.rs`).
+2. **The upload is decided after the refresh** (`VICTORY_PRELUDE_UPLOADS`). Before,
+   a change found at submission uploaded one list late: video ring buffers
+   showed an old picture, streamed textures a frame late. Bakes and movie
+   planes keep the old way. Fix cited at `texture.rs::prelude_uploads`.
+3. **Writes into `data` are under `Staging.last`.** The zero-fill at record time
+   takes the same lock (`zero_if_unwritten`); `finish_refresh` does it first so
+   `record` does not make the submitting thread wait for `last` with the list's
+   states lock held.
+4. **A piece handed out unzeroed must be fully detiled or zero-filled before any
+   copy reads it** (`VICTORY_STAGING_NO_ZERO`, `detile_covers`, `unzeroed`).
+   If not, the card gets another texture's texels.
+5. **A mapped page must stay mapped during an in-place read.** Hence the mapping
+   lock, held until the read ends (`title_memory_reading`). Runs 71 and 74 lost
+   pages between asking and reading. With NO_WAIT the fallback is a kernel read
+   that fails instead of returning something else.
+6. **A host copy goes only when nothing names it.** `let_go_idle` requires
+   `Arc::strong_count == 1` and COM count 1: no list, no descriptor slot. A shown
+   slot is never nulled (docs/field-notes.md: 9,228 of 9,392 live copies were
+   shown by a slot, they cannot be moved; "Never null a shown slot").
+   `host_resource` hands the texture out without holding it: only the idle time
+   protects a thread that asked and has not yet recorded (`shortcut` stated in
+   `resource.rs::let_go_idle`).
+7. **Objects let go wait for the card.** `host::retire` holds an object until the
+   submissions running or queued have finished, plus `bury_lag` (about two
+   frames). Pool pieces rest 2.5 s or until `buried`. The device losses of
+   2026-11-25 were reads in memory given back seconds before
+   (`host.rs::keep_freed`).
+8. **Staging and host copies belong to one serial.** A new host copy (grown, or
+   made again after a sweep) has a new `serial`; a `Staging` of another serial
+   is not reused (`staging` checks).
+9. **A texture the host wrote is never refilled from title memory**
+   (`HOST_WRITTEN`, `upload_from` returns). Known fault: a view placed in the
+   memory of such a texture, in another format, reads title memory the copy
+   never reached; `placed_in_host_written` warns
+   (`E-GPU-TEXTURE-HERO-LEAD-PLACED-TEXTURE`, at most 200). `alias` is the fix for
+   the format pairs it knows.
+10. **Pass and bake.** A bake draw (one-shot decoration compositor) samples its
+    inputs at once and cannot retry; so its sources are uploaded whatever the
+    room (`bring_bake_sources`, `VICTORY_BAKE_SOURCES`), uploads ahead are drained
+    first (`ahead::drain`), and its staging is `exact`. A bake of a
+    `neutral()` stand-in is permanent in a ped texture (comment at
+    `is_bake_draw`).
+11. **Partly mapped textures are stale for up to 30 frames** (`shortcut`) when read
+    from the table path; the pass looks again at 1, 2, 4, ... frames. A guarded
+    texture written through another view of its pages is found by the hash within
+    8 frames (immediately for a hot one). fx-flicker run 1441: a video ring of
+    three textures cycled old pictures every 8 frames before `VICTORY_TEXTURE_HOT`.
+12. **Known risks in the switches that are on.**
+    - `VICTORY_TEXTURE_LOOK_ONCE=1`: a texture written by a way the guard cannot
+      see between two samplings in one frame shows the older bytes to the
+      later one (`texture.rs::look_once` comment).
+    - `VICTORY_TEXTURE_NO_WAIT=1`: a texture that arrives while the runtime is
+      remapping may show a frame late; a kernel read costs 0.6 ms/MB against 0.3.
+    - `VICTORY_WAIT_RESIDENT=0`: no wait for residency or mapping. The device
+      losses of 2026-11-25 (run n08) were this wait missing; the launcher keeps 0
+      from the freeze runs of 28/11 (docs/findings.md, "VICTORY_WAIT_RESIDENT=0").
+      Those runs are single runs; the note says "not proven".
+    - `VICTORY_COPY_SKIP`: see section 10, item 1.
+13. **Texback tickets.** A ticket is valid until the allocation is released,
+    replaced or remapped (`released`, `replaced`, `remapped`); landing checks it
+    under the `TICKETS` lock. A title read between the copy and the landing sees
+    the frame before (stated `shortcut`). Textures of the wanted kinds the title
+    never reads are copied back too (about 1 MB per such list).
+14. **Memory is part of the frame.** Under 3 GiB free the layer pages and
+    freezes (AGENTS.md; `residency.rs` hysteresis). Staging is system memory the
+    size of the texture; before the idle let-go 2,246 buffers and 2.1 GB were
+    held at the end of run 24 (`texture.rs::let_go_idle` doc).
+
+## 8. How to look at it
+
+Log lines (grep the exact words; the log is in %LOCALAPPDATA%\victory\logs):
+
+- `texture refreshes per frame, all threads:` (ms waiting for the texture's
+  own lock, the write watch, the mapping lock; needs >= 1 ms).
+- `texture refreshes that did not wait for title memory to hold still` and
+  `exact texture refreshes (uploads before a bake)`.
+- `guarded textures read with no write told, per frame` (LOOK_ONCE).
+- `textures uploaded ahead of the lists` (first, then every 5,000) and
+  `texture uploads of the lists read ahead of their submission`.
+- `staging pieces used before, in the last 5 seconds` (NO_ZERO).
+- `host memory pressure: limiting texture prefetch and idle upload storage`
+  (`E-RESIDENCY-HOST-PRESSURE`) and `host memory pressure cleared`.
+- `new card memory waited for until it is mapped`, `new memory waited for` and, with
+  mode 2, `new memory waits per frame (VICTORY_WAIT_RESIDENT=2)`.
+- The frame-rate line has `textures {ms} ms {MB}` (the submitting thread's wall
+  time for refreshes and their bytes).
+- Diagnostics builds, the memory line group: `memory of textures:`,
+  `memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off)`, `holes in the blocks
+  of textures`, `host copies the title fills, by what keeps the sweep from letting
+  them go`, `card accounting: room` (`VICTORY_CARD_ACCOUNTING=1`), `sweep: {n}
+  staging buffers of textures let go` (the trail), `textures cut from blocks made
+  while lists ran that still run`.
+- Texback: `textures of these kinds that shaders write are copied back`,
+  `texture readback landed` (1st and every 128th),
+  `skipping texture readbacks whose title allocation changed`.
+- Warnings: `E-GPU-TEXTURE-TEXTURE-DETILED`, `E-GPU-POOL-BLOCK-TEXTURE-MEMORY`
+  (and `-RESIDENT`), `E-GPU-RESOURCE-HOST-TEXTURE`,
+  `E-GPU-TEXTURE-AHEAD-UPLOADS-AHEAD-DID-RUN`, `E-GPU-DRAW-TEX-NO-CARD-ROOM`,
+  `E-GPU-POOL-PLACEMENT-INVALID` (diagnostics), `E-TEXBACK-NOT-TILED`. See
+  docs/errors.md.
+
+Probes and A/B: `VICTORY_AB=<seconds>,<switch>,...` flips `toggled!` /
+`asked_for!` switches in an ab or diagnostics build (docs/measuring.md);
+`VICTORY_STALL_LOG=1` for the alias/twin copies; `VICTORY_CARD_ACCOUNTING=1` for
+who is on the card; `VICTORY_FREEZE_MS=55` and the `STANDING` line for long refresh
+waits; `VICTORY_BENCH_FILE` for the cold-texture cost test. A `VICTORY_RECORD`
+frame replays card-side passes (docs/replay.md); title-filled textures' bytes
+are not part of it ("Not kept: contents of textures in memory the CPU sees"), so
+the refresh and detile path needs the game (inferred from that sentence).
+
+Tests that cover it (existing; some need a device and return early without one):
+texture.rs (`alias_layout_tests`, `title_memory_tests`, `detile_covers_tests`,
+`look_once_tests`, `prelude_upload_tests`, `allocation_costs` timing probes,
+fast_same equality), texture/ahead.rs (queue bound, a placed texture filled ahead,
+`drain`), pool/allocator.rs and pool/mod.rs (ranges, best fit, sparse block last,
+placement, piece given back), residency.rs (reserves, hysteresis, limits), texback.rs
+(untileable layouts, ticket invalidation). host/resident.rs has no test of its own.
+
+## 9. Costs
+
+Measured (run names from the code comments; not re-measured today):
+
+- Refresh waiting for the mapping lock: runs 99-101 had frame lines with 300 ms
+  to 3,708 ms of "textures", 1,345 of 1,381 ms and 3,630 of 3,708 ms of it that
+  wait; the reason for `VICTORY_TEXTURE_NO_WAIT`. A kernel read costs about 0.6
+  ms/MB, in place 0.3 (comments in `texture.rs`).
+- The same on an ordinary frame: "textures" 0.9 of 24 ms; 9.75 of 390 ms while the
+  world streamed in with ray tracing (logs of 2026-11-26).
+- Exact refreshes in a cutscene second: 866 ms a frame, 808 waiting for the lock
+  (diag run of 2026-11-26 15:58); the reason for `VICTORY_EXACT_NO_WAIT`.
+- `VICTORY_TEXTURE_READ_AHEAD`: upper bound 12-20 ms a frame of the wide
+  threads in ray-traced streaming, 1-5 ms without; submit-thread time, not frame
+  time (`ahead.rs` comment). No A/B of the frame found in findings.md.
+- `VICTORY_STAGING_NO_ZERO`: 46-75 MB a frame of upload memory written twice with
+  the title's ray tracing while the world streams in; saves thread time, not frame
+  time (`pool/mod.rs` comment). Not in findings.md.
+- The ocean read-back (`texback`): landing held behind a remap froze the relay
+  for 150-707 ms (docs/findings.md "Title's CopyPageMappings ... (A2, 28/11)",
+  logs freeze-nowaitpresent-1128-1128-2011, freeze-async-1128-1128-1751);
+  `VICTORY_REMAP_LAND_LATER` was added for it, "not run in the game" when written,
+  and is now on in the launcher; its own effect is not measured.
+- Alias and twin copies: 23-29 ms a frame of recording with copy skip off, 3.4-9
+  with it on; but two of three runs with it had one 450-550 ms freeze
+  (skip1-1128-0325, skip1c-1128-0347). The card side: alias copies of ours 0.24
+  ms of the card's frame (findings, "The card and the memory, audited and cut").
+- Pool: `VICTORY_BUFFER_POOL` loading freezes 11.3 -> 6.4 s, worst 5.4 -> 3.0 s
+  (runs pool0/pool1), at about 1.5 GB of RAM (Play-VIctory.cmd comment).
+  `VICTORY_WAIT_RESIDENT`: in upbase-1128-0432, 214,000 waits and 60.5 s in a 7
+  minute run, the longest 636 ms (about 38,000 of them list uploads).
+- Texture blocks hold holes: about 45 % early (2.1-2.4 of 5.1-5.8 GB), 13 % later
+  (docs/tried.md: "texture block holes (13 %)" refuted as a lever).
+- Idle texture let-go: 61,000 of them in the first 300 s of play-1125-0203 at
+  78-80 % of the budget, 13,000 made and uploaded again; the reason for
+  `VICTORY_TEXTURE_KEEP` (`host.rs::vram_keep` comment). 88,000 (31 GB) let go after
+  5 s with 7 GB free in play-1125-0127, 24,700 made again.
+- Not measured (no number found): the cost of `Staging::detile` per MB on the
+  current build, of `pool::texture` per call, of the copy queue's latency beyond
+  "ms from the asking until they were there" (printed by the uploads-ahead line),
+  of `VICTORY_PRELUDE_UPLOADS`, `VICTORY_UPLOAD_AHEAD`, `VICTORY_TEX_TOLD` and
+  `VICTORY_TEXTURE_FIRST_UPLOAD` on the frame.
+
+## 10. Things that looked wrong or surprising (as of this reading)
+
+1. `copyskip.rs::skip_on` is on unless `VICTORY_COPY_SKIP=0`, and no launcher
+   sets it; docs/findings.md (2026-11-28) says it was left off until a freeze
+   was explained, and the code comments describe `=1`.
+2. `pool/mod.rs::blocks_ahead`: the launcher's `VICTORY_BLOCKS_AHEAD=2` comment says a
+   worker makes blocks ahead, but the texture pool is stocked by the worker only
+   with `VICTORY_WAIT_RESIDENT=2`; with the launcher's 0 the texture pool makes
+   empty blocks inline in `take_ripe`.
+3. `VICTORY_WAIT_RESIDENT=0` in the launcher: `host::resident` and `host::mapped`
+   return at once, the mode the pool comments say was lost to device losses.
+4. docs/bug-journal.md (2026-11-25, 15:45) says speculative staging is limited
+   to 16 MiB (pressure) or 32 MiB (limited RAM); `residency.rs::prefetch_limit`
+   gives 64 MiB for both and 16 MiB only for critical commit.
+5. `VICTORY_TEXTURE_ROOM_PERCENT` is 80 in the launcher against 90 in the code and
+   in the doc comments; `VICTORY_SHOW_AFTER` is on for any value but 0 (set to
+   anything), unlike the other switches.

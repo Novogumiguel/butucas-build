@@ -1,0 +1,257 @@
+//! Diagnostics: switches that change while the title runs, so that one run
+//! measures both sides in the same scene. `VICTORY_AB=<seconds>,<switch>[,<switch>..]`:
+//! every so many seconds, at a present, the next phase begins; switch number
+//! n is on in the phases whose number has bit n, so that all combinations
+//! come one after another, again and again. Each phase's frame times are
+//! logged at its end (the frames of its first second left out). A switch
+//! named here does not go by its own variable any more.
+//!
+//! `VICTORY_AB=<seconds>r,<switch>..` (up to 24 of them) draws the switches of
+//! each phase at random and gives the next phase the opposite of each: every
+//! phase then says something about every switch, where all combinations of
+//! 12 switches would take hours (`scripts/capture/abmany.py` reads it). The
+//! first 0.3 s of such a phase are left out. Phases with a world frame's draws
+//! only, so the load spends none of them.
+
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+struct Asked {
+    seconds: f64,
+    /// Drawn at random (`r`), in opposite pairs.
+    random: bool,
+    switches: Vec<String>,
+}
+
+fn parse(text: &str) -> Option<Asked> {
+    let mut parts = text.split(',').map(str::trim);
+    let first = parts.next()?;
+    let random = first.ends_with('r');
+    let seconds = first.trim_end_matches('r').parse::<f64>().ok().filter(|s| *s > if random { 0.4 } else { 1.0 })?;
+    let switches: Vec<String> = parts.filter(|s| !s.is_empty()).map(str::to_string).collect();
+    (!switches.is_empty() && switches.len() <= if random { 24 } else { 8 }).then_some(Asked { seconds, random, switches })
+}
+
+fn asked() -> Option<&'static Asked> {
+    static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
+    ASKED.get_or_init(|| parse(&std::env::var("VICTORY_AB").ok()?)).as_ref()
+}
+
+/// The switches that are on now, a bit each.
+static BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether `switch` is on now, if it is one of those that change.
+pub(crate) fn pick(switch: &str) -> Option<bool> {
+    bit(switch).map(on)
+}
+
+/// The number of `switch` among those that change.
+pub(crate) fn bit(switch: &str) -> Option<u32> {
+    Some(asked()?.switches.iter().position(|s| s == switch)? as u32)
+}
+
+/// Whether the switch of that number is on now.
+pub(crate) fn on(bit: u32) -> bool {
+    BITS.load(Relaxed) >> bit & 1 != 0
+}
+
+/// The switches on in phase `number` of `asked`.
+fn bits_of(asked: &Asked, number: u64) -> u32 {
+    let all = (1u64 << asked.switches.len()) as u32 - 1;
+    if !asked.random {
+        return number as u32 & all;
+    }
+    if number < 2 {
+        return if number == 0 { 0 } else { all };
+    }
+    // (splitmix64 of the pair's number)
+    let mut x = (number / 2).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (if number.is_multiple_of(2) { x } else { !x }) as u32 & all
+}
+
+/// What the run has seen of the phase under way.
+struct Phase {
+    started: std::time::Instant,
+    number: u64,
+    began: std::time::Instant,
+    last: std::time::Instant,
+    drawn: u64,
+    frames: Vec<f32>,
+    draws: u64,
+    /// The threads' cycles when the first frame counted ended.
+    cpu: Option<([u64; GROUPS.len()], u64, std::time::Instant)>,
+}
+
+/// The process's threads by name, for the CPU each phase took of them.
+const GROUPS: [&str; 5] = ["list", "submit", "wide", "ours", "rest"];
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+}
+
+/// The cycles of the process's threads so far, by group ([`GROUPS`]), and the
+/// processor's own clock. `look`: also find threads started since (some
+/// milliseconds: once a phase).
+fn cycles(look: bool) -> ([u64; GROUPS.len()], u64) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_INFORMATION};
+    static KNOWN: Mutex<Option<std::collections::HashMap<u32, (usize, usize)>>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_default();
+    let mut sum = [0; GROUPS.len()];
+    // SAFETY: a snapshot of our own, walked with a sized entry; a thread's
+    // handle is kept for as long as the process lives (its cycles stay
+    // readable after it ends); the name is the system's, freed as asked.
+    unsafe {
+        let snapshot = if look { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) } else { INVALID_HANDLE_VALUE };
+        if snapshot != INVALID_HANDLE_VALUE {
+            let own = GetCurrentProcessId();
+            let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == own
+                    && let std::collections::hash_map::Entry::Vacant(new) = known.entry(entry.th32ThreadID)
+                {
+                    let thread = OpenThread(THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID);
+                    if !thread.is_null() {
+                        let (mut name, mut text) = (std::ptr::null_mut(), String::new());
+                        if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
+                            let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+                            text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+                            LocalFree(name.cast());
+                        }
+                        let group = match text.strip_prefix("victory-") {
+                            Some(t) if t.starts_with("list-") => 0,
+                            Some(t) if t.starts_with("submit") => 1,
+                            Some(t) if t.starts_with("wide") => 2,
+                            Some(_) => 3,
+                            None => 4,
+                        };
+                        new.insert((thread as usize, group));
+                    }
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+        }
+        for &(thread, group) in known.values() {
+            let mut n = 0;
+            QueryThreadCycleTime(thread as *mut _, &mut n);
+            sum[group] += n;
+        }
+        (sum, std::arch::x86_64::_rdtsc())
+    }
+}
+
+/// The frames' mean and p50/p90/p95/p99. None of the slow frames are removed
+/// except the phase's first second (switch and pipeline settling).
+fn summary(frames: &mut [f32]) -> (f32, f32, f32, f32, f32) {
+    if frames.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0, 0.0);
+    }
+    let mean = frames.iter().sum::<f32>() / frames.len() as f32;
+    frames.sort_by(f32::total_cmp);
+    (
+        mean,
+        frames[frames.len() / 2],
+        frames[frames.len() * 9 / 10],
+        frames[frames.len() * 95 / 100],
+        frames[frames.len() * 99 / 100],
+    )
+}
+
+/// The title's present ends on this thread. `change`: called when another
+/// phase begins, before any switch changes, with what `switch` is and what it
+/// will be.
+pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
+    let Some(asked) = asked() else {
+        return;
+    };
+    static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let drawn = crate::draw::drawn();
+    let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+    let p = phase.get_or_insert_with(|| Phase {
+        started: now,
+        number: 0,
+        began: now,
+        last: now,
+        drawn,
+        frames: Vec::new(),
+        draws: 0,
+        cpu: None,
+    });
+    if (now - p.began).as_secs_f64() > if asked.random { 0.3 } else { 1.0 } {
+        p.frames.push((now - p.last).as_secs_f32() * 1000.0);
+        p.draws += drawn.saturating_sub(p.drawn);
+        if p.cpu.is_none() && p.number > 0 {
+            let (sum, clock) = cycles(false);
+            p.cpu = Some((sum, clock, now));
+        }
+    }
+    (p.last, p.drawn) = (now, drawn);
+    let number = ((now - p.started).as_secs_f64() / asked.seconds) as u64;
+    if number == p.number {
+        return;
+    }
+    // The load and its screens are no phase: the first one lasts until the world.
+    if asked.random && p.number == 0 && (p.draws as f64) < 1000.0 * p.frames.len() as f64 {
+        (p.started, p.began, p.draws) = (now, now, 0);
+        p.frames.clear();
+        return;
+    }
+    let (was, will) = (bits_of(asked, p.number), bits_of(asked, number));
+    let cpu = p.cpu.take().map_or(String::new(), |(from, clock, at)| {
+        let (to, tsc) = cycles(false);
+        let a_ms = tsc.saturating_sub(clock) as f64 / (at.elapsed().as_secs_f64() * 1000.0).max(1.0);
+        let frames = p.frames.len().saturating_sub(1).max(1) as f64;
+        GROUPS.iter().zip(to.iter().zip(from)).fold(", cpu ms a frame".to_string(), |text, (name, (to, from))| {
+            format!("{text} {name} {:.2}", to.saturating_sub(from) as f64 / a_ms / frames)
+        })
+    });
+    cycles(true);
+    let (mean, median, most, p95, p99) = summary(&mut p.frames);
+    let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
+    tracing::info!(
+        target: "victory_gpu::frames",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, p95 {p95:.1}, p99 {p99:.1}, {:.0} draws a frame{cpu}",
+        p.number,
+        on.join(" "),
+        p.frames.len(),
+        p.draws as f64 / p.frames.len().max(1) as f64
+    );
+    for (n, switch) in asked.switches.iter().enumerate() {
+        change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
+    }
+    BITS.store(will, Relaxed);
+    (p.number, p.began, p.draws) = (number, now, 0);
+    p.frames.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switches_and_seconds_are_read_and_frames_summed_up() {
+        let a = parse("10, VICTORY_A,VICTORY_B").unwrap();
+        let r = parse("1.2r,VICTORY_A,VICTORY_B").unwrap();
+        assert!(r.random && (0..40).step_by(2).all(|n| bits_of(&r, n) ^ bits_of(&r, n + 1) == 3));
+        assert_eq!((a.seconds, a.switches), (10.0, vec!["VICTORY_A".to_string(), "VICTORY_B".to_string()]));
+        assert!(parse("10").is_none());
+        assert!(parse("x,VICTORY_A").is_none());
+        assert!(parse("0,VICTORY_A").is_none());
+        assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0, 30.0, 30.0));
+        assert_eq!(summary(&mut []), (0.0, 0.0, 0.0, 0.0, 0.0));
+        let mut frames = (1..=100).map(|v| v as f32).collect::<Vec<_>>();
+        assert_eq!(summary(&mut frames), (50.5, 51.0, 91.0, 96.0, 100.0));
+        assert_eq!(pick("VICTORY_NONE_SUCH"), None);
+    }
+}

@@ -1,0 +1,205 @@
+//! D3D12.X on host D3D12.
+//!
+//! D3D12.X records commands from code inlined into the title, which writes
+//! packets into the command list while its put pointer is below a limit and
+//! calls the list's method otherwise. Our lists keep the limits at zero, so
+//! every command arrives here as a call, to be run on host D3D12. The
+//! title's GPU addresses are CPU addresses (console memory is unified).
+//!
+//! [`device`] is the device object titles create, [`dxgi`] its adapter side,
+//! [`resource`] heaps and resources, [`fence`] fences, [`queue`] command
+//! queues, [`list`] command allocators and lists, [`descriptor`]
+//! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
+//! [`signature`] command signatures, [`pipeline`] pipeline states,
+//! [`frame`] frame pacing, [`object`] what all console graphics objects
+//! share, [`console`] which console model the title sees. Planned:
+//! `present` (swap chain).
+
+#[cfg(windows)]
+mod ambient;
+#[cfg(feature = "ab")]
+mod burn;
+#[cfg(windows)]
+mod aspect;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod capture;
+#[cfg(windows)]
+mod compose;
+pub mod console;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod census;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod copystat;
+#[cfg(windows)]
+mod copyskip;
+#[cfg(windows)]
+mod declare;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod faultbook;
+#[cfg(windows)]
+mod cores;
+#[cfg(windows)]
+pub use cores::{read_title_bytes, register_off_chain_thread, split_cpu_sets, split_mask};
+#[cfg(windows)]
+mod recorders;
+#[cfg(windows)]
+pub use recorders::{note_pinned as note_pinned_thread, note_thread as note_title_thread, wanted as title_record_wanted, wide_named as title_wide_named};
+#[cfg(windows)]
+mod placement;
+pub mod descriptor;
+pub mod device;
+#[cfg(windows)]
+pub mod dlss;
+#[cfg(windows)]
+mod draw;
+pub mod dxgi;
+#[cfg(windows)]
+pub mod external;
+#[cfg(windows)]
+pub mod fg;
+#[cfg(windows)]
+mod fg_sl;
+pub mod fence;
+pub mod frame;
+mod freeze;
+#[cfg(all(windows, not(feature = "diagnostics")))]
+mod frames;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod book;
+pub mod hdr;
+#[cfg(windows)]
+mod host;
+#[cfg(windows)]
+mod hot;
+/// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
+/// (read by the input module).
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The keys of the keyboard's stand-in gamepad, which the F1 menu changes.
+pub mod keybinds;
+#[cfg(windows)]
+mod indirect;
+#[cfg(windows)]
+mod inplace;
+#[cfg(windows)]
+mod keyicons;
+#[cfg(windows)]
+mod prompts;
+#[cfg(windows)]
+pub use keyicons::set_caps as set_key_caps;
+#[cfg(windows)]
+pub use prompts::{Device as PromptDevice, set_device as set_prompt_device};
+#[cfg(windows)]
+mod port;
+#[cfg(windows)]
+mod port_cbv;
+#[cfg(windows)]
+pub mod port_descriptors;
+#[cfg(windows)]
+mod port_journal;
+#[cfg(windows)]
+mod land;
+#[cfg(windows)]
+mod light;
+#[cfg(windows)]
+mod lazy;
+pub mod list;
+#[cfg(windows)]
+pub mod loading;
+pub mod object;
+pub mod pipeline;
+#[cfg(windows)]
+mod picked;
+#[cfg(windows)]
+mod pool;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod popwatch;
+#[cfg(windows)]
+mod primitive;
+#[cfg(windows)]
+pub mod quality;
+pub mod query;
+pub mod queue;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod replay;
+#[cfg(windows)]
+mod residency;
+pub mod resource;
+pub mod root;
+#[cfg(windows)]
+mod safecopy;
+#[cfg(windows)]
+mod sampler;
+#[cfg(windows)]
+pub mod shader_cache;
+#[cfg(windows)]
+mod memory;
+#[cfg(windows)]
+mod shadow;
+mod sharded;
+#[cfg(windows)]
+mod slowmake;
+#[cfg(windows)]
+mod tiles;
+pub mod signature;
+#[cfg(windows)]
+pub mod streamline;
+mod switch;
+#[cfg(all(windows, feature = "ab"))]
+mod ab;
+#[cfg(windows)]
+mod tdr;
+#[cfg(windows)]
+mod texture;
+pub mod timeline;
+#[cfg(windows)]
+pub mod fast_wait;
+#[cfg(windows)]
+pub mod titlewrite;
+#[cfg(windows)]
+mod upload;
+#[cfg(windows)]
+mod watch;
+#[cfg(windows)]
+mod dirty;
+mod fresh;
+#[cfg(windows)]
+mod texback;
+
+#[cfg(windows)]
+pub use host::on_failure;
+
+/// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
+/// off while the title runs (`ab`).
+#[cfg(all(windows, feature = "ab"))]
+pub fn switched(switch: &str) -> Option<bool> {
+    ab::pick(switch)
+}
+
+/// What the frame is at (`copystat::phase`), for the sampling profiler.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn frame_phase() -> u32 {
+    copystat::phase()
+}
+
+/// Frames the title has begun (its frame waits that ended), for logs.
+pub fn frames_begun() -> u64 {
+    frame::current()
+}
+#[cfg(windows)]
+pub use inplace::{
+    title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_section_slot, title_memory_section_window,
+    title_memory_view,
+};
+#[cfg(windows)]
+pub use memory::{structure_copied, structure_extent, structure_extent_from};
+#[cfg(windows)]
+pub use declare::title_memory_protection;
+#[cfg(windows)]
+pub use shadow::title_memory_write_combined;
+#[cfg(windows)]
+pub use watch::{
+    SoftViews, free_span, map_stats, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, forget_readable,
+    title_memory_made_real,
+    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
+};

@@ -1,0 +1,537 @@
+//! NVIDIA DLSS Super Resolution on the host device, through the NGX API of
+//! NVIDIA's DLSS SDK (`nvsdk_ngx_d.lib`, linked by `build.rs` only when the
+//! user fetched the SDK; `scripts/dlss/fetch.sh`).
+//!
+//! What it is for: the title upscales its frame with AMD FidelityFX
+//! (`victory_hle::modules::fidelityfx_ngx`), whose dispatch names exactly what
+//! DLSS takes: colour, depth and motion vectors at the render size, an
+//! exposure value, the output at the display size, the camera's jitter and
+//! the scale of the motion vectors. That module serves the title's calls
+//! with this one instead (`VICTORY_DLSS=1`).
+//!
+//! The SDK's `NVSDK_NGX_D3D12_Init_with_ProjectID` finds the driver's NGX
+//! core; the feature itself is `nvngx_dlss.dll`, looked for beside our
+//! executable and in `VICTORY_DLSS_DIR` (by default the SDK's own folder,
+//! named at build time). `VICTORY_DLSS_PRESET=<letter>` asks for a render
+//! preset (`J`, `K`, `L`, `M`; unset: the driver's default for the mode).
+//!
+//! The NGX calls are C functions (`NVSDK_CONV` is `__cdecl`). Parameter
+//! names and values are the SDK's (`nvsdk_ngx_defs.h`,
+//! `nvsdk_ngx_helpers_d3d.h`); they are copied here as plain strings, as
+//! the SDK's own helpers set them.
+
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+#[cfg(not(dlss))]
+use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+
+/// How a feature is made: the largest render size, the output size and the
+/// flags of [`Flags`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Create {
+    pub render: [u32; 2],
+    pub output: [u32; 2],
+    pub flags: Flags,
+}
+
+/// What the inputs are like, as DLSS asks at creation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Flags {
+    /// Colour in linear HDR values (not tone mapped).
+    pub hdr: bool,
+    /// Motion vectors at the render size (not the output's).
+    pub low_res_motion: bool,
+    /// Motion vectors include the camera's jitter.
+    pub jittered_motion: bool,
+    /// Depth is 1 near and 0 far.
+    pub inverted_depth: bool,
+    /// DLSS works the exposure out itself (no exposure texture).
+    pub auto_exposure: bool,
+}
+
+/// One upscaling: host textures in the states DLSS needs (inputs readable by
+/// compute shaders, the output in unordered access), and its values.
+pub struct Inputs<'a> {
+    pub color: &'a ID3D12Resource,
+    pub depth: &'a ID3D12Resource,
+    pub motion: &'a ID3D12Resource,
+    /// A 1x1 texture with the exposure, unless [`Flags::auto_exposure`].
+    pub exposure: Option<&'a ID3D12Resource>,
+    pub output: &'a ID3D12Resource,
+    /// The camera's jitter in render pixels, as the title gives it to FSR.
+    pub jitter: [f32; 2],
+    /// What turns the motion vectors into render pixels.
+    pub motion_scale: [f32; 2],
+    /// The part of the inputs rendered this frame (dynamic resolution).
+    pub render: [u32; 2],
+    /// The history is not to be used (a cut).
+    pub reset: bool,
+    pub pre_exposure: f32,
+    pub frame_ms: f32,
+}
+
+#[cfg(dlss)]
+pub use sdk::{Feature, available};
+
+/// Without the SDK: never available.
+#[cfg(not(dlss))]
+pub fn available() -> Result<(), String> {
+    Err("this build has no DLSS (fetch the SDK with scripts/dlss/fetch.sh and build again)".into())
+}
+
+/// Without the SDK there is no feature to make.
+#[cfg(not(dlss))]
+pub struct Feature;
+
+#[cfg(not(dlss))]
+impl Feature {
+    pub fn new(_: &ID3D12GraphicsCommandList, _: Create) -> Result<Feature, String> {
+        available().map(|()| Feature)
+    }
+    pub fn create(&self) -> Create {
+        Create { render: [0; 2], output: [0; 2], flags: Flags::default() }
+    }
+    pub fn evaluate(&self, _: &ID3D12GraphicsCommandList, _: &Inputs) -> Result<(), String> {
+        available()
+    }
+}
+
+/// DLSS's quality mode for an upscale from `render` to `output` wide: the
+/// mode whose ratio is nearest above (DLAA for none).
+pub fn quality(render: [u32; 2], output: [u32; 2]) -> i32 {
+    // NVSDK_NGX_PerfQuality_Value: MaxPerf, Balanced, MaxQuality,
+    // UltraPerformance, UltraQuality, DLAA.
+    let ratio = output[0] as f32 / render[0].max(1) as f32;
+    match ratio {
+        r if r <= 1.01 => 5,
+        r if r <= 1.55 => 2,
+        r if r <= 1.75 => 1,
+        r if r <= 2.05 => 0,
+        _ => 3,
+    }
+}
+
+/// What NGX is given of the title's per-frame values. The title's FSR
+/// conventions are DLSS's (jitter in render pixels as applied to the camera,
+/// motion vectors from this frame's pixel to the last one's, scaled into
+/// render pixels), so they go through as they are; only what NGX would take
+/// wrongly is made safe. A zero motion scale means "none given" (1), a
+/// pre-exposure must be above 0 (1 otherwise), a jitter or frame time that
+/// is not a finite number would poison the history (0), and the rendered
+/// part of the inputs is at most the size the feature was made for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(dlss), allow(dead_code))]
+pub(crate) struct Resolved {
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    pub render: [u32; 2],
+    pub pre_exposure: f32,
+    pub frame_ms: f32,
+}
+
+#[cfg_attr(not(dlss), allow(dead_code))]
+pub(crate) fn resolve(
+    jitter: [f32; 2],
+    motion_scale: [f32; 2],
+    render: [u32; 2],
+    pre_exposure: f32,
+    frame_ms: f32,
+    max_render: [u32; 2],
+) -> Resolved {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let scale = |v: f32| if v == 0.0 || !v.is_finite() { 1.0 } else { v };
+    let size = |v: u32, max: u32| if v == 0 { max } else { v.min(max) };
+    Resolved {
+        jitter: jitter.map(finite),
+        motion_scale: motion_scale.map(scale),
+        render: [size(render[0], max_render[0]), size(render[1], max_render[1])],
+        pre_exposure: if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 },
+        frame_ms: finite(frame_ms).max(0.0),
+    }
+}
+
+/// Whether an NGX log line is only its first look for a core of its own beside
+/// the executable: NGX tries `_nvngx.dll` and `nvngx.dll` in the folders it was
+/// given and then in the driver's store, so error 126 (module not found) while
+/// loading the core is the expected miss. In every run of 28/11 (logs lsum60b,
+/// probes, rtcanteen, reccanteen) the two lines came first and "NGX started on
+/// the host GPU, Super Resolution available" 2 to 30 s later. A start that does
+/// fail returns an error of its own from `start`, so nothing is hidden by
+/// logging these as debug.
+#[cfg(any(dlss, test))]
+fn is_local_core_miss(line: &str) -> bool {
+    line.to_ascii_lowercase().contains("failed to load ngxcore: 126")
+}
+
+#[cfg(dlss)]
+mod sdk {
+    use std::ffi::{CStr, c_char, c_void};
+    use std::sync::{Mutex, OnceLock};
+
+    use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
+    use windows::core::Interface;
+
+    use super::{Create, Inputs, quality};
+
+    type Result32 = u32;
+    const SUCCESS: Result32 = 1;
+    /// `NVSDK_NGX_VERSION_API_MACRO`, the SDK version the headers are of.
+    const VERSION_API: i32 = 0x15;
+    const ENGINE_CUSTOM: i32 = 0;
+    const FEATURE_SUPER_SAMPLING: i32 = 1;
+    const LOGGING_ON: i32 = 1;
+    /// A GUID-like name of ours, as the SDK asks of a project without an
+    /// id from NVIDIA.
+    const PROJECT: &CStr = c"6f1c2a4e-3d5b-4c7a-9e8f-1a2b3c4d5e6f";
+
+    #[repr(C)]
+    struct PathList {
+        path: *const *const u16,
+        length: u32,
+    }
+
+    type Log = extern "C" fn(*const c_char, i32, i32);
+
+    #[repr(C)]
+    struct Logging {
+        callback: Option<Log>,
+        minimum: i32,
+        others_off: bool,
+    }
+
+    #[repr(C)]
+    struct CommonInfo {
+        paths: PathList,
+        internal: *mut c_void,
+        logging: Logging,
+    }
+
+    unsafe extern "C" {
+        fn NVSDK_NGX_D3D12_Init_with_ProjectID(
+            project: *const c_char,
+            engine: i32,
+            engine_version: *const c_char,
+            data_path: *const u16,
+            device: *mut c_void,
+            info: *const CommonInfo,
+            version: i32,
+        ) -> Result32;
+        fn NVSDK_NGX_D3D12_GetCapabilityParameters(out: *mut *mut c_void) -> Result32;
+        fn NVSDK_NGX_D3D12_AllocateParameters(out: *mut *mut c_void) -> Result32;
+        fn NVSDK_NGX_D3D12_DestroyParameters(parameters: *mut c_void) -> Result32;
+        fn NVSDK_NGX_D3D12_CreateFeature(
+            list: *mut c_void,
+            feature: i32,
+            parameters: *mut c_void,
+            out: *mut *mut c_void,
+        ) -> Result32;
+        fn NVSDK_NGX_D3D12_EvaluateFeature_C(
+            list: *mut c_void,
+            feature: *const c_void,
+            parameters: *const c_void,
+            progress: *const c_void,
+        ) -> Result32;
+        fn NVSDK_NGX_D3D12_ReleaseFeature(feature: *mut c_void) -> Result32;
+        fn NVSDK_NGX_Parameter_SetI(parameters: *mut c_void, name: *const c_char, value: i32);
+        fn NVSDK_NGX_Parameter_SetUI(parameters: *mut c_void, name: *const c_char, value: u32);
+        fn NVSDK_NGX_Parameter_SetF(parameters: *mut c_void, name: *const c_char, value: f32);
+        fn NVSDK_NGX_Parameter_SetD3d12Resource(
+            parameters: *mut c_void,
+            name: *const c_char,
+            value: *mut c_void,
+        );
+        fn NVSDK_NGX_Parameter_GetI(
+            parameters: *mut c_void,
+            name: *const c_char,
+            value: *mut i32,
+        ) -> Result32;
+    }
+
+    /// NGX's lines in our log: errors as warnings, the rest for debugging.
+    extern "C" fn log(message: *const c_char, _level: i32, _feature: i32) {
+        if message.is_null() {
+            return;
+        }
+        // SAFETY: NGX passes a NUL-terminated line, valid for the call.
+        let line = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+        let line = line.trim_end();
+        if line.to_ascii_lowercase().contains("error") && !super::is_local_core_miss(line) {
+            tracing::warn!(id = "E-GPU-DLSS-NGX", "NGX: {line}");
+        } else {
+            tracing::debug!("NGX: {line}");
+        }
+    }
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().chain([0]).collect()
+    }
+
+    /// NGX is started on the host device and offers DLSS there; started once.
+    pub fn available() -> Result<(), String> {
+        static STARTED: OnceLock<Result<(), String>> = OnceLock::new();
+        STARTED.get_or_init(start).clone()
+    }
+
+    fn start() -> Result<(), String> {
+        let host = crate::host::host().ok_or("there is no host GPU")?;
+        // With frame generation on, NGX looks where Streamline's own start will (NGX keeps only the
+        // folders its first start was given, `crate::fg`).
+        let dir = std::env::var_os("VICTORY_DLSS_DIR")
+            .or_else(|| crate::fg::ngx_folder().map(Into::into))
+            .unwrap_or_else(|| env!("VICTORY_DLSS_DLL_DIR").into());
+        let dir = wide(&dir);
+        let paths = [dir.as_ptr()];
+        let info = CommonInfo {
+            paths: PathList { path: paths.as_ptr(), length: 1 },
+            internal: std::ptr::null_mut(),
+            logging: Logging { callback: Some(log), minimum: LOGGING_ON, others_off: false },
+        };
+        // NGX writes its own logs there.
+        let data = std::env::temp_dir().join("victory-ngx");
+        let _ = std::fs::create_dir_all(&data);
+        let data = wide(data.as_os_str());
+        // SAFETY: NUL-terminated strings and a live device; NGX copies the
+        // paths it keeps.
+        let code = unsafe {
+            NVSDK_NGX_D3D12_Init_with_ProjectID(
+                PROJECT.as_ptr(),
+                ENGINE_CUSTOM,
+                c"1.0".as_ptr(),
+                data.as_ptr(),
+                host.device.as_raw(),
+                &info,
+                VERSION_API,
+            )
+        };
+        if code != SUCCESS {
+            return Err(format!("NGX did not start on the host GPU (code {code:#x})"));
+        }
+        let mut caps = std::ptr::null_mut();
+        // SAFETY: NGX was started; it owns the parameters it hands out here.
+        let code = unsafe { NVSDK_NGX_D3D12_GetCapabilityParameters(&mut caps) };
+        if code != SUCCESS || caps.is_null() {
+            return Err(format!("NGX has no capabilities to report (code {code:#x})"));
+        }
+        let get = |name: &CStr| {
+            let mut value = 0;
+            // SAFETY: NGX's own parameters and a NUL-terminated name.
+            let code = unsafe { NVSDK_NGX_Parameter_GetI(caps, name.as_ptr(), &mut value) };
+            (code == SUCCESS).then_some(value)
+        };
+        let available = get(c"SuperSampling.Available").unwrap_or(0);
+        let driver = get(c"SuperSampling.NeedsUpdatedDriver").unwrap_or(0);
+        let init = get(c"SuperSampling.FeatureInitResult").unwrap_or(0);
+        // SAFETY: the capability parameters are given back, as the SDK asks.
+        unsafe { NVSDK_NGX_D3D12_DestroyParameters(caps) };
+        if available != 1 {
+            return Err(format!(
+                "DLSS is not available on the host GPU (needs a newer driver: {driver}, feature init result {init:#x})"
+            ));
+        }
+        tracing::info!("DLSS: NGX started on the host GPU, Super Resolution available");
+        Ok(())
+    }
+
+    /// One DLSS feature: its handle and the parameters it is evaluated with.
+    pub struct Feature {
+        handle: *mut c_void,
+        parameters: Mutex<usize>,
+        create: Create,
+    }
+
+    // SAFETY: NGX handles and parameters are used from one thread at a time
+    // (the mutex), on a free-threaded device.
+    unsafe impl Send for Feature {}
+    // SAFETY: as above.
+    unsafe impl Sync for Feature {}
+
+    /// A feature's NGX objects, given back when this is dropped.
+    struct Released {
+        handle: usize,
+        parameters: usize,
+    }
+
+    impl Drop for Released {
+        fn drop(&mut self) {
+            // SAFETY: made by `Feature::new`, given back once.
+            unsafe {
+                NVSDK_NGX_D3D12_ReleaseFeature(self.handle as *mut c_void);
+                NVSDK_NGX_D3D12_DestroyParameters(self.parameters as *mut c_void);
+            }
+        }
+    }
+
+    impl Drop for Feature {
+        /// Lists that evaluate the feature may not have run yet, or not been
+        /// sent: its NGX objects go once every submission running or queued
+        /// now has finished (`crate::host::retire`).
+        fn drop(&mut self) {
+            let parameters = *self.parameters.get_mut().unwrap_or_else(|e| e.into_inner());
+            crate::host::retire(Released { handle: self.handle as usize, parameters });
+        }
+    }
+
+    impl Feature {
+        /// Makes the feature, recording its first work into `list`.
+        pub fn new(list: &ID3D12GraphicsCommandList, create: Create) -> Result<Feature, String> {
+            available()?;
+            let mut parameters = std::ptr::null_mut();
+            // SAFETY: NGX was started.
+            let code = unsafe { NVSDK_NGX_D3D12_AllocateParameters(&mut parameters) };
+            if code != SUCCESS || parameters.is_null() {
+                return Err(format!("NGX gave no parameters (code {code:#x})"));
+            }
+            let f = create.flags;
+            let flags = i32::from(f.hdr)
+                | i32::from(f.low_res_motion) << 1
+                | i32::from(f.jittered_motion) << 2
+                | i32::from(f.inverted_depth) << 3
+                | i32::from(f.auto_exposure) << 6;
+            let mode = quality(create.render, create.output);
+            // SAFETY: parameters NGX gave and NUL-terminated names.
+            unsafe {
+                let ui = |n: &CStr, v| NVSDK_NGX_Parameter_SetUI(parameters, n.as_ptr(), v);
+                let i = |n: &CStr, v| NVSDK_NGX_Parameter_SetI(parameters, n.as_ptr(), v);
+                ui(c"CreationNodeMask", 1);
+                ui(c"VisibilityNodeMask", 1);
+                ui(c"Width", create.render[0]);
+                ui(c"Height", create.render[1]);
+                ui(c"OutWidth", create.output[0]);
+                ui(c"OutHeight", create.output[1]);
+                i(c"PerfQualityValue", mode);
+                i(c"DLSS.Feature.Create.Flags", flags);
+                i(c"DLSS.Enable.Output.Subrects", 0);
+                if let Some(preset) = preset() {
+                    for n in [
+                        c"DLSS.Hint.Render.Preset.DLAA",
+                        c"DLSS.Hint.Render.Preset.Quality",
+                        c"DLSS.Hint.Render.Preset.Balanced",
+                        c"DLSS.Hint.Render.Preset.Performance",
+                        c"DLSS.Hint.Render.Preset.UltraPerformance",
+                        c"DLSS.Hint.Render.Preset.UltraQuality",
+                    ] {
+                        ui(n, preset);
+                    }
+                }
+            }
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: an open list, parameters set above.
+            let code = unsafe {
+                NVSDK_NGX_D3D12_CreateFeature(list.as_raw(), FEATURE_SUPER_SAMPLING, parameters, &mut handle)
+            };
+            if code != SUCCESS || handle.is_null() {
+                // SAFETY: given back, the feature was not made.
+                unsafe { NVSDK_NGX_D3D12_DestroyParameters(parameters) };
+                return Err(format!("DLSS was not made for {create:?} (code {code:#x})"));
+            }
+            tracing::info!(?create, mode, flags = format_args!("{flags:#x}"), preset = ?preset(), "DLSS: feature made");
+            Ok(Feature { handle, parameters: Mutex::new(parameters as usize), create })
+        }
+
+        pub fn create(&self) -> Create {
+            self.create
+        }
+
+        /// Records one upscaling into `list`.
+        pub fn evaluate(&self, list: &ID3D12GraphicsCommandList, inputs: &Inputs) -> Result<(), String> {
+            let v = super::resolve(
+                inputs.jitter,
+                inputs.motion_scale,
+                inputs.render,
+                inputs.pre_exposure,
+                inputs.frame_ms,
+                self.create.render,
+            );
+            let guard = self.parameters.lock().unwrap_or_else(|e| e.into_inner());
+            let parameters = *guard as *mut c_void;
+            // SAFETY: the feature's parameters, live textures held by the
+            // caller's list, NUL-terminated names.
+            let code = unsafe {
+                let res = |n: &CStr, r: Option<&ID3D12Resource>| {
+                    NVSDK_NGX_Parameter_SetD3d12Resource(
+                        parameters,
+                        n.as_ptr(),
+                        r.map_or(std::ptr::null_mut(), |r| r.as_raw()),
+                    )
+                };
+                let f = |n: &CStr, v| NVSDK_NGX_Parameter_SetF(parameters, n.as_ptr(), v);
+                let ui = |n: &CStr, v| NVSDK_NGX_Parameter_SetUI(parameters, n.as_ptr(), v);
+                res(c"Color", Some(inputs.color));
+                res(c"Output", Some(inputs.output));
+                res(c"Depth", Some(inputs.depth));
+                res(c"MotionVectors", Some(inputs.motion));
+                res(c"ExposureTexture", inputs.exposure);
+                f(c"Jitter.Offset.X", v.jitter[0]);
+                f(c"Jitter.Offset.Y", v.jitter[1]);
+                f(c"MV.Scale.X", v.motion_scale[0]);
+                f(c"MV.Scale.Y", v.motion_scale[1]);
+                NVSDK_NGX_Parameter_SetI(parameters, c"Reset".as_ptr(), i32::from(inputs.reset));
+                ui(c"DLSS.Render.Subrect.Dimensions.Width", v.render[0]);
+                ui(c"DLSS.Render.Subrect.Dimensions.Height", v.render[1]);
+                f(c"DLSS.Pre.Exposure", v.pre_exposure);
+                f(c"DLSS.Exposure.Scale", 1.0);
+                f(c"FrameTimeDeltaInMsec", v.frame_ms);
+                NVSDK_NGX_D3D12_EvaluateFeature_C(list.as_raw(), self.handle, parameters, std::ptr::null())
+            };
+            drop(guard);
+            if code == SUCCESS { Ok(()) } else { Err(format!("DLSS evaluation failed (code {code:#x})")) }
+        }
+    }
+
+    /// `VICTORY_DLSS_PRESET=<letter>` as NGX's preset number (J 10, K 11, ...).
+    fn preset() -> Option<u32> {
+        static PRESET: OnceLock<Option<u32>> = OnceLock::new();
+        *PRESET.get_or_init(|| {
+            let set = std::env::var("VICTORY_DLSS_PRESET").ok()?;
+            let letter = set.trim().chars().next()?.to_ascii_uppercase();
+            letter.is_ascii_uppercase().then(|| u32::from(letter) - u32::from('A') + 1)
+        })
+    }
+}
+
+/// `VICTORY_DLSS=ngx`: DLSS Super Resolution straight through NGX (this module,
+/// with `victory_hle::modules::fidelityfx_ngx` serving the title's FidelityFX
+/// calls). `VICTORY_DLSS=1` is the Streamline path instead (`crate::streamline`);
+/// the two never run together.
+pub fn ngx_asked() -> bool {
+    std::env::var_os("VICTORY_DLSS").is_some_and(|v| v == "ngx")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_titles_values_go_through_and_unsafe_ones_are_made_safe() {
+        let max = [960, 540];
+        let ok = resolve([0.25, -0.5], [-960.0, 540.0], [960, 540], 2.0, 16.6, max);
+        assert_eq!(
+            ok,
+            Resolved { jitter: [0.25, -0.5], motion_scale: [-960.0, 540.0], render: [960, 540], pre_exposure: 2.0, frame_ms: 16.6 }
+        );
+        let bad = resolve([f32::NAN, f32::INFINITY], [0.0, f32::NAN], [0, 2000], 0.0, -1.0, max);
+        assert_eq!(
+            bad,
+            Resolved { jitter: [0.0, 0.0], motion_scale: [1.0, 1.0], render: [960, 540], pre_exposure: 1.0, frame_ms: 0.0 }
+        );
+        assert_eq!(resolve([0.0; 2], [1.0; 2], [800, 450], f32::NAN, 0.0, max).render, [800, 450]);
+        assert_eq!(resolve([0.0; 2], [1.0; 2], [800, 450], f32::NAN, 0.0, max).pre_exposure, 1.0);
+    }
+
+    #[test]
+    fn only_the_miss_of_the_core_is_quiet() {
+        let miss = "[t] [NGXLoadLibrary:332] error: failed to load NGXCore: 126 (D:\\run\\_nvngx.dll)";
+        assert!(is_local_core_miss(miss));
+        assert!(!is_local_core_miss(&miss.replace("126", "5")));
+        assert!(!is_local_core_miss("error: failed to load nvngx_dlss: 126 (D:\\run\\nvngx_dlss.dll)"));
+    }
+
+    #[test]
+    fn the_mode_follows_the_ratio() {
+        assert_eq!(quality([3840, 2160], [3840, 2160]), 5);
+        assert_eq!(quality([2560, 1440], [3840, 2160]), 2);
+        assert_eq!(quality([2258, 1270], [3840, 2160]), 1);
+        assert_eq!(quality([1920, 1080], [3840, 2160]), 0);
+        assert_eq!(quality([1280, 720], [3840, 2160]), 3);
+    }
+}
