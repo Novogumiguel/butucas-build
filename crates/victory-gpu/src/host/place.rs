@@ -84,7 +84,7 @@ impl Placed {
     /// Whether the list copies out of memory of its own, given the source's
     /// bytes at submission.
     #[cfg(feature = "ab")]
-    pub(super) fn from_cpu(&self) -> bool {
+    pub(super) fn reads_cpu(&self) -> bool {
         self.from.is_some()
     }
 

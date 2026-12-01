@@ -822,6 +822,7 @@ mod tests {
         // (Another test may set it for the whole process: only the default is checked.)
         if std::env::var_os("VICTORY_FRAME_GEN").is_none() {
             assert!(!wanted());
+            #[cfg(dlss)]
             assert!(ngx_folder().is_none());
         }
     }

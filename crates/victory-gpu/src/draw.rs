@@ -839,7 +839,8 @@ pub(crate) fn take_dropped() -> u64 {
     n
 }
 
-/// The draws dropped since the start.
+/// The draws dropped since the start (the frame lines of a build without diagnostics).
+#[cfg(not(feature = "diagnostics"))]
 pub(crate) fn dropped_ever() -> u64 {
     DROPPED_BEFORE.load(Ordering::Relaxed) + DROPPED.load(Ordering::Relaxed)
 }

@@ -1965,10 +1965,10 @@ impl Host {
                 if let Some(list) = of(steps[p])
                     && let Some(Step::Placed(c)) = list.deferred().copies.get(steps[p].1)
                 {
-                    from = Some((c.from_cpu(), touches(written, c.src, c.src + c.len)));
+                    from = Some((c.reads_cpu(), touches(written, c.src, c.src + c.len)));
                 }
                 let n = DONE[3].load(Ordering::Relaxed);
-                if n % 16 == 0 {
+                if n.is_multiple_of(16) {
                     let near: Vec<String> = (p.saturating_sub(2)..(i + 2).min(does.len()))
                         .filter(|&k| k <= p + 12 || k + 3 >= i)
                         .map(|k| format!("{k}:{:x?}@{:?}", does[k], part(steps[k])))

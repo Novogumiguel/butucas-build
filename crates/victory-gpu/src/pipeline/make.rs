@@ -2130,7 +2130,7 @@ mod tests {
         };
         // (the default: `VICTORY_BVH_BUILDER` and `VICTORY_RT_RESOLVE` unset; the pass is
         // named by the title's facts, so there is nothing to look at without them)
-        let Some(name) = super::known::names().first() else { return };
+        let Some(name) = crate::pipeline::known::names().first() else { return };
         let resolve = Pending::new(vec![shader(name)], None);
         let why = missing(&resolve).expect("no host pipeline");
         assert!(why.starts_with("left out: "), "{why}");
