@@ -1,5 +1,7 @@
 # AGENTS.md — VIctory
 
+If `AGENTS.private.md` is here, this is the private checkout: read it before a commit, a push or a publication.
+
 Xbox Series D3D12.X → Windows D3D12 / NVIDIA RTX compatibility layer and shader recompiler in Rust.
 
 **The goal:** 60 fps at p95 (16.7 ms), without frame generation, with nothing missing from the picture. Where it stands
