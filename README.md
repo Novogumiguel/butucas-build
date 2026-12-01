@@ -63,7 +63,8 @@ Almost gone, not proven gone. A second flicker, of the early fences, is open, an
 
 ### What else is open
 
-The title's ray tracing is off; an estimate of indirect light stands in. Some 150 draws a frame are left out (passes known to be
+Series X at 3440x1440 runs at some 21 fps (`pan6-1201-1801`: 47.1 ms median, 77.9 at 95 %, builds of the same evening).
+Frame generation shows twice the frames only while the game has the focus (`pan5-1201-1757`). The title's ray tracing is off; an estimate of indirect light stands in. Some 150 draws a frame are left out (passes known to be
 slow or wrong here). `VICTORY_WC_NO_BACK` ended the one run it was last tried in.
 
 ## Playing
@@ -71,7 +72,9 @@ slow or wrong here). `VICTORY_WC_NO_BACK` ended the one run it was last tried in
 1. Have **your own, lawfully obtained** copy in a folder outside this one, and name it in `VICTORY_GAME_DIR`, or in a `local.cmd`
    beside the launcher: `if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=<folder>"`.
 2. Build (below).
-3. Start [`Play-VIctory.cmd`](Play-VIctory.cmd). It sets every default, preloads shaders only if the translator, its settings,
+3. Start [`Launcher.cmd`](Launcher.cmd): a panel with the console, resolution, DLSS, frame generation, card, window, ray tracing, light,
+   controls and frame-rate counter, which starts `Play-VIctory.cmd` with what you picked (amber notes mark what is not proven). Or start
+   [`Play-VIctory.cmd`](Play-VIctory.cmd) itself. It sets every default, preloads shaders only if the translator, its settings,
    the driver or the exe's path changed, and runs `target\release\victory.exe`.
 
 What is known of your copy of the title (places in its image, programs that need care, a format's tables) is not in this

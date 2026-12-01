@@ -655,6 +655,11 @@ pub(crate) fn present_end(frame: u64) {
 /// Frames shown a second (times 100), as last logged; 0 without generation.
 static SHOWN_X100: AtomicU32 = AtomicU32::new(0);
 
+/// The frames shown a second with generation on, as last logged; `None` without.
+pub(crate) fn shown_rate() -> Option<f64> {
+    Some(SHOWN_X100.load(Ordering::Relaxed)).filter(|&n| n > 0).map(|n| f64::from(n) / 100.0)
+}
+
 /// For the window's caption: the rate of frames shown, with generation on.
 pub(crate) fn caption() -> String {
     match SHOWN_X100.load(Ordering::Relaxed) {

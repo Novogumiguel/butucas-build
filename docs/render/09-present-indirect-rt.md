@@ -400,6 +400,9 @@ Clock and present:
 | `VICTORY_HDR_WHITE` | not set (203) | SDR white in nits on the HDR10 chain, 80..1000 | once |
 | `VICTORY_UI_LETTERBOX` | not set | keep the interface at an aspect on a wider output (`16x9` or a ratio) | once |
 | `VICTORY_PANEL` | not set | the numbers panel (F3 toggles) | once |
+| `VICTORY_FPS_LINE` | not set (launcher 2) | the frame rate: 2 letters half seen through, one blended draw in the right corner (`host/fps.rs`); 1 or not set the box at the left; 0 none | menu |
+| `VICTORY_KEEP_ASPECT` | not set (the panel 1) | a full screen window of the picture's shape with a black window behind (`lifecycle.rs`) | once |
+| `VICTORY_ADAPTER` | not set | the card, by a part of its name (`host.rs` `chosen_adapter`) | once |
 
 Upscaling, frame generation, Reflex:
 

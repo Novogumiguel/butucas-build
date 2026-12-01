@@ -25,7 +25,7 @@
 //! that panel is: white text on a black box, copied onto the swap chain's
 //! buffer, in the middle of the picture.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -101,7 +101,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
-    Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "BOX, LEFT"), ("2", "CLEAR, RIGHT"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MOUSE", label: "MOUSE LOOK AND CAPTURE", values: &[("1", "ON"), ("0", "OFF")], live: false },
@@ -155,17 +155,46 @@ fn live(item: &Item) -> bool {
     item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
 }
 
-/// Whether the frame-rate line is shown at the top while the menu is closed
-/// (`VICTORY_FPS_LINE=0`: not; the menu changes it).
-fn fps_line_on() -> &'static AtomicBool {
-    static ON: OnceLock<AtomicBool> = OnceLock::new();
-    ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
+/// How the frame-rate line is shown at the top while the menu is closed (`VICTORY_FPS_LINE`; the
+/// menu changes it): `0` not, `2` letters half seen through in the right corner (`fps.rs`), anything
+/// else or unset the box in the left corner.
+fn fps_line_as() -> &'static AtomicU8 {
+    static AS: OnceLock<AtomicU8> = OnceLock::new();
+    AS.get_or_init(|| AtomicU8::new(fps_mode(&get("VICTORY_FPS_LINE"))))
+}
+
+fn fps_mode(value: &str) -> u8 {
+    match value {
+        "0" => 0,
+        "2" => CLEAR,
+        _ => 1,
+    }
+}
+
+const CLEAR: u8 = 2;
+
+/// The clear line's text: the rates and, while any are being made, the shaders' count.
+fn clear_line() -> Option<String> {
+    let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+    if fps <= 0.0 || super::panel::shown().load(Ordering::Relaxed) {
+        return None;
+    }
+    let generated = match crate::streamline::shown_per_frame() {
+        1 => crate::fg::shown_rate().filter(|shown| *shown > fps * 1.2),
+        per => Some(fps * f64::from(per)),
+    };
+    let mut line = generated.map_or_else(|| format!("{fps:.0} FPS"), |shown| format!("{fps:.0} / {shown:.0} FPS"));
+    let making = crate::pipeline::making();
+    if making > 0 {
+        line.push_str(&format!("  {making} SHADERS"));
+    }
+    Some(line)
 }
 
 /// That line: the frames rendered a second and, while frame generation shows more, those shown.
 /// It also carries the loading lines (`crate::loading`).
 fn fps_line() -> Option<String> {
-    if !fps_line_on().load(Ordering::Relaxed) {
+    if fps_line_as().load(Ordering::Relaxed) != 1 {
         return None;
     }
     // The stats panel has that corner (F3), and says the same.
@@ -361,6 +390,8 @@ pub(super) struct Menu {
     /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
     painted: Option<String>,
     buffers: Option<Buffers>,
+    /// The clear frame-rate line's pipeline (`Some(None)`: it could not be made).
+    clear: Option<Option<super::fps::FpsLine>>,
     failed: bool,
     /// The control (a place in `BINDS`) waiting for its new key.
     capturing: Option<usize>,
@@ -388,7 +419,7 @@ impl Menu {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| i.var).chain(BINDS.iter().map(|b| b.var)).map(|var| shown_value(var, get(var))).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, capturing: None }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, clear: None, failed: false, capturing: None }
     }
 
     fn open() -> bool {
@@ -493,7 +524,7 @@ impl Menu {
         match var {
             // Off (0) or the frames shown for each one rendered, from the next present on.
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
-            "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
+            "VICTORY_FPS_LINE" => fps_line_as().store(fps_mode(value), Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             _ => {}
         }
@@ -660,11 +691,24 @@ impl Menu {
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+        // Closed: the frame-rate line in a top corner, if it is wanted and there is a rate.
+        let open = Self::open();
+        if !open && fps_line_as().load(Ordering::Relaxed) == CLEAR {
+            let Some(line) = clear_line() else { return };
+            #[cfg(feature = "diagnostics")]
+            let _ours = crate::replay::record::unrecorded();
+            if self.clear.as_ref().is_none_or(|c| c.as_ref().is_some_and(|c| !c.fits(format))) {
+                std::mem::forget(self.clear.take());
+                self.clear = Some(super::fps::FpsLine::new(host, format).ok());
+            }
+            if let Some(Some(clear)) = &self.clear {
+                clear.draw(host, list, back, (width, height), &line);
+            }
+            return;
+        }
         if self.failed {
             return;
         }
-        // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
-        let open = Self::open();
         let line = if open { None } else { fps_line() };
         if !open && line.is_none() {
             return;
@@ -744,7 +788,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, capturing: None };
+        let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
         menu.started = menu.values.clone();
         for at in 0..TOTAL {
             menu.at = at;
@@ -761,7 +805,7 @@ mod tests {
 
     #[test]
     fn a_preload_is_explained_only_while_it_is_picked() {
-        let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, capturing: None };
+        let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
         menu.started = menu.values.clone();
         for at in 0..TOTAL {
             menu.at = at;
@@ -792,7 +836,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).chain(BINDS.iter().map(|_| String::new())).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, capturing: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).chain(BINDS.iter().map(|_| String::new())).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -805,7 +849,7 @@ mod tests {
 
     #[test]
     fn every_key_name_and_note_has_a_picture() {
-        let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, capturing: None };
+        let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
         menu.started = menu.values.clone();
         // each usable key on the longest label, and the note it leaves
         for vk in (0..=0xFF_u8).filter(|&vk| keybinds::usable(vk)) {

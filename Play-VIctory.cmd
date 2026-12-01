@@ -28,6 +28,10 @@ if not exist "%runner%" (
 )
 rem VICTORY_TUDO=1: the set that is compiled and not run yet, on together (scripts\tudo.cmd; Play-VIctory-tudo.cmd sets it).
 if "%VICTORY_TUDO%"=="1" call "%~dp0scripts\tudo.cmd"
+rem The console the title sees: series-s (what is measured) or series-x. Launcher.cmd sets this and the rest of a player's choices.
+if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"
+rem The frame rate: letters half seen through in the top right corner (2), the box in the left one (1) or nothing (0).
+if not defined VICTORY_FPS_LINE set "VICTORY_FPS_LINE=2"
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=D:\VIctory-data\cache-pareto"
 if not defined VICTORY_DATA_DIR set "VICTORY_DATA_DIR=D:\VIctory-data\data"
@@ -381,15 +385,15 @@ if not "%VICTORY_CLEAN_MEMORY%"=="0" powershell -NoProfile -ExecutionPolicy Bypa
 if defined diag (
   echo Log: %VICTORY_DATA_DIR%\last-diag.log
   if not "%VICTORY_LOG_WINDOW%"=="0" start "VIctory log" powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\tail-log.ps1" -Path "%VICTORY_DATA_DIR%\last-diag.log"
-  "%runner%" run "%game_exe%" --console series-s --execute 2> "%VICTORY_DATA_DIR%\last-diag.log"
+  "%runner%" run "%game_exe%" --console %VICTORY_CONSOLE% --execute 2> "%VICTORY_DATA_DIR%\last-diag.log"
 ) else (
   if defined VICTORY_LOG_FILE (
     if not "%VICTORY_LOG_WINDOW%"=="0" start "VIctory log" powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\tail-log.ps1" -Path "%VICTORY_LOG_FILE%"
     rem (read before this block ran; the game would open the file this shell already writes, be refused 20 times and say so)
     set "VICTORY_LOG_FILE="
-    "%runner%" run "%game_exe%" --console series-s --execute 2> "%VICTORY_LOG_FILE%"
+    "%runner%" run "%game_exe%" --console %VICTORY_CONSOLE% --execute 2> "%VICTORY_LOG_FILE%"
   ) else (
-    "%runner%" run "%game_exe%" --console series-s --execute
+    "%runner%" run "%game_exe%" --console %VICTORY_CONSOLE% --execute
   )
 )
 exit /b %errorlevel%

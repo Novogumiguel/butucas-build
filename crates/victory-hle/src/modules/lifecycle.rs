@@ -116,8 +116,63 @@ fn fullscreen(hwnd: HWND) {
         let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
         wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
         wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32);
-        wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, width, height,
+        let wide = kept_width(width, height);
+        let x = (width - wide) / 2;
+        if x > 0 {
+            backdrop(hwnd, width, height);
+        }
+        wm::SetWindowPos(hwnd, std::ptr::null_mut(), x, 0, wide, height,
             wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+    }
+}
+
+/// The width of the full screen window: with `VICTORY_KEEP_ASPECT=1` the picture's shape (16:9, or
+/// `VICTORY_DISPLAY_WIDE`'s) on a wider screen, which would stretch it; else the whole screen's.
+fn kept_width(width: i32, height: i32) -> i32 {
+    if !enabled("VICTORY_KEEP_ASPECT") {
+        return width;
+    }
+    let (w, h) = std::env::var("VICTORY_DISPLAY_WIDE").ok().as_deref().and_then(parse_window_limit).unwrap_or((16, 9));
+    width.min((i64::from(height) * i64::from(w) / i64::from(h.max(1))) as i32)
+}
+
+/// The black window behind a full screen picture narrower than the screen (0: none).
+static BACKDROP: AtomicUsize = AtomicUsize::new(0);
+
+/// Puts the black window right behind `hwnd`, or away with it when it is minimised. On the windows' thread.
+fn backdrop_follows(hwnd: HWND) {
+    let behind = BACKDROP.load(Ordering::Relaxed) as HWND;
+    if behind.is_null() {
+        return;
+    }
+    // SAFETY: both windows are of this thread.
+    unsafe {
+        let show = if wm::IsIconic(hwnd) != 0 { wm::SWP_HIDEWINDOW } else { wm::SWP_SHOWWINDOW };
+        wm::SetWindowPos(behind, hwnd, 0, 0, 0, 0, wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE | show);
+    }
+}
+
+/// Makes a black window over the whole screen, kept right behind `hwnd` ([`backdrop_follows`]).
+unsafe fn backdrop(hwnd: HWND, width: i32, height: i32) {
+    const CLASS: PCWSTR = w!("victory.backdrop");
+    // SAFETY: the caller's thread owns `hwnd`; a window of a class of ours with the system's procedure.
+    unsafe {
+        let class = wm::WNDCLASSW {
+            lpfnWndProc: Some(wm::DefWindowProcW),
+            hbrBackground: windows_sys::Win32::Graphics::Gdi::GetStockObject(windows_sys::Win32::Graphics::Gdi::BLACK_BRUSH),
+            lpszClassName: CLASS,
+            ..std::mem::zeroed()
+        };
+        wm::RegisterClassW(&class);
+        let behind = wm::CreateWindowExW(
+            wm::WS_EX_NOACTIVATE | wm::WS_EX_TOOLWINDOW, CLASS, std::ptr::null(), wm::WS_POPUP,
+            0, 0, width, height, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+        );
+        if behind.is_null() {
+            return;
+        }
+        BACKDROP.store(behind as usize, Ordering::Relaxed);
+        backdrop_follows(hwnd);
     }
 }
 
@@ -303,7 +358,12 @@ extern "system" fn window_proc(
     match message {
         wm::WM_KILLFOCUS => mouse::detach(hwnd, false),
         wm::WM_NCDESTROY => mouse::detach(hwnd, true),
-        wm::WM_ACTIVATE | wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => mouse::tick(),
+        wm::WM_ACTIVATE | wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => {
+            mouse::tick();
+            if message == wm::WM_ACTIVATE || message == wm::WM_SIZE {
+                backdrop_follows(hwnd);
+            }
+        }
         // the cursor is ours while the mouse is captured: none shown
         wm::WM_SETCURSOR if lparam & 0xffff == wm::HTCLIENT as isize && mouse::cursor_hidden() => {
             // SAFETY: no cursor, on the window's own thread.

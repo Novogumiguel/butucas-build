@@ -1052,7 +1052,7 @@ fn create() -> windows::core::Result<Host> {
             #[cfg(test)]
             D3D12CreateDevice(test_adapter().as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)?;
             #[cfg(not(test))]
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            D3D12CreateDevice(chosen_adapter().and_then(|a| a.cast::<windows::core::IUnknown>().ok()).as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)?;
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -1163,6 +1163,19 @@ pub(crate) fn test_adapter() -> Option<windows::core::IUnknown> {
             .ok()?
             .cast()
             .ok()
+    }
+}
+
+/// `VICTORY_ADAPTER=<part of a card's name>`: the card the title runs on, the first whose name holds
+/// that text (no difference of case). Unset, empty or held by no card: `None`, the system's first.
+pub(crate) fn chosen_adapter() -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter1> {
+    let asked = std::env::var("VICTORY_ADAPTER").ok().filter(|a| !a.trim().is_empty())?.trim().to_lowercase();
+    // SAFETY: plain DXGI adapter queries.
+    unsafe {
+        let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        (0..).map_while(|i| factory.EnumAdapters1(i).ok()).find(|a| {
+            a.GetDesc1().is_ok_and(|d| String::from_utf16_lossy(&d.Description).to_lowercase().contains(&asked))
+        })
     }
 }
 
@@ -5516,6 +5529,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod indirect_trace;
 mod font;
+mod fps;
 mod lean;
 mod menu;
 mod panel;
@@ -13258,6 +13272,10 @@ fn title_window() -> Option<HWND> {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
+                // (the black window behind a full screen picture is one: `lifecycle::backdrop`)
+                && windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE) as u32
+                    & windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW.0
+                    == 0
             {
                 *(found.0 as *mut Option<HWND>) = Some(hwnd);
                 return false.into();
