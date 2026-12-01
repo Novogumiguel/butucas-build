@@ -2137,6 +2137,19 @@ mod tests {
             eprintln!("no host depth bounds support; skipped");
             return;
         }
+        // (a machine without a card has the software adapter, which says it has depth bounds
+        // and does not reject the draw)
+        // SAFETY: plain queries of live objects.
+        let software = unsafe {
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            adapter.GetDesc1().unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        };
+        if software {
+            eprintln!("the software adapter; skipped");
+            return;
+        }
         let Some(dxc) = dxc() else {
             eprintln!("no PC dxc.exe; skipped");
             return;
