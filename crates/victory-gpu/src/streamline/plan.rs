@@ -9,7 +9,10 @@ use super::abi;
 /// patched to it, see the app's `native_1440p::prepare_upscaler`), named as
 /// DLSS names its modes. `ultra` is the short name the NGX path's own parser
 /// (`apps/victory/src/upscale.rs`) takes: both parsers read the one variable,
-/// so each takes the other's names.
+/// so each takes the other's names. `title` is the NGX path's name for the
+/// title's own pick, which with the launcher's settings is FSR at quality, so
+/// here it is quality: refused, it stopped the run the other parser had told
+/// to use it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Dlaa,
@@ -23,7 +26,7 @@ impl Mode {
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "dlaa" | "native" => Mode::Dlaa,
-            "quality" => Mode::Quality,
+            "quality" | "title" => Mode::Quality,
             "balanced" => Mode::Balanced,
             "performance" => Mode::Performance,
             "ultraperformance" | "ultra-performance" | "ultra_performance" | "ultra" => Mode::UltraPerformance,

@@ -100,7 +100,7 @@ impl Mode {
 pub(super) fn prepare(image: &mut PreparedImage, mode: Mode) -> Result<()> {
     ensure!(
         image.is_known_build(),
-        "VICTORY_DLSS_MODE: the places to change are known only in one retail build (use VICTORY_DLSS_MODE=title)"
+        "VICTORY_DLSS_MODE: the places to change are known only for the build the title folder names (`image.build`), and this is not it or there is no title folder (see \"Playing\" in README.md); VICTORY_DLSS_MODE=title leaves the title's own pick"
     );
     let (pick, mode_at, native_load, scaled_load) = (place("upscale.pick")?, place("upscale.mode")?, place("upscale.native")?, place("upscale.scaled")?);
     ensure!(*field::<8>(image, pick)? == stock::<8>("upscale.pick")?, "unexpected bytes in the renderer pick");

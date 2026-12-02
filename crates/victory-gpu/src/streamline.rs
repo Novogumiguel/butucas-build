@@ -7,7 +7,7 @@
 //!   from the same colour, depth, motion vectors, exposure and reactive mask
 //!   into the same output, at the same place of the title's command list.
 //!   `VICTORY_DLSS_MODE` (dlaa, quality, balanced, performance,
-//!   ultraperformance) is the render scale the app patches the title's
+//!   ultraperformance; `title` is quality) is the render scale the app patches the title's
 //!   renderer to; the DLSS mode follows the sizes the title then passes.
 //!   `VICTORY_DLSS_PRESET` (default, j, k, l, m) picks the model.
 //! - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present. The
@@ -118,7 +118,7 @@ impl Asked {
         let framegen = on("VICTORY_FRAMEGEN");
         let mode = match var("VICTORY_DLSS_MODE") {
             Some(name) => Mode::from_name(&name).ok_or_else(|| {
-                format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
+                format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance, title")
             })?,
             // Frame generation alone keeps the scene at the output's size.
             None if framegen && !on("VICTORY_DLSS") => Mode::Dlaa,
