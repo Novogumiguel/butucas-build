@@ -129,7 +129,8 @@ fn fullscreen(hwnd: HWND) {
 /// The width of the full screen window: with `VICTORY_KEEP_ASPECT=1` the picture's shape (16:9, or
 /// `VICTORY_DISPLAY_WIDE`'s) on a wider screen, which would stretch it; else the whole screen's.
 fn kept_width(width: i32, height: i32) -> i32 {
-    if !enabled("VICTORY_KEEP_ASPECT") {
+    // (with `VICTORY_SCREEN_SWAP` the picture is put in the middle of a chain of the whole screen's size.)
+    if !enabled("VICTORY_KEEP_ASPECT") || enabled("VICTORY_SCREEN_SWAP") {
         return width;
     }
     let (w, h) = std::env::var("VICTORY_DISPLAY_WIDE").ok().as_deref().and_then(parse_window_limit).unwrap_or((16, 9));
@@ -173,6 +174,36 @@ unsafe fn backdrop(hwnd: HWND, width: i32, height: i32) {
         }
         BACKDROP.store(behind as usize, Ordering::Relaxed);
         backdrop_follows(hwnd);
+    }
+}
+
+/// The pictures of the title's icon, large and small, out of the user's own copy ([`set_icons`]).
+static ICONS: std::sync::OnceLock<[Vec<u8>; 2]> = std::sync::OnceLock::new();
+
+/// Reads the icon the title's manifest names, beside it. A copy without one keeps the system's icon.
+pub fn set_icons(manifest: &str, folder: &std::path::Path) {
+    let read = |name: &str| manifest_attribute(manifest, name).and_then(|file| std::fs::read(folder.join(file)).ok()).unwrap_or_default();
+    let _ = ICONS.set([read("Square150x150Logo"), read("Square44x44Logo")]);
+}
+
+/// The value of an attribute of the manifest (the first of that name).
+pub fn manifest_attribute<'a>(manifest: &'a str, name: &str) -> Option<&'a str> {
+    let at = manifest.find(&format!("{name}=\""))? + name.len() + 2;
+    let value = &manifest[at..];
+    Some(&value[..value.find('"')?])
+}
+
+/// Gives a window of the title its icon: the taskbar's and the title bar's.
+unsafe fn icons(hwnd: HWND) {
+    let Some(icons) = ICONS.get() else { return };
+    for (which, png) in [(wm::ICON_BIG, &icons[0]), (wm::ICON_SMALL, &icons[1])] {
+        // SAFETY: the bytes live as long as the process; a picture the system cannot read gives no icon.
+        unsafe {
+            let icon = wm::CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x0003_0000, 0, 0, wm::LR_DEFAULTCOLOR);
+            if !icon.is_null() {
+                wm::SendMessageW(hwnd, wm::WM_SETICON, which as usize, icon as isize);
+            }
+        }
     }
 }
 
@@ -339,6 +370,7 @@ fn hook(hwnd: HWND) {
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if wm::GetParent(hwnd).is_null() {
             fullscreen(hwnd);
+            icons(hwnd);
             english_input();
             // the mouse (`VICTORY_MOUSE=1`): look, buttons, capture
             mouse::attach(hwnd);

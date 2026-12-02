@@ -207,6 +207,13 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
+    // The window: the title's own icon, and its name after ours (`VICTORY_CAPTION`: another text).
+    victory_hle::modules::lifecycle::set_icons(&manifest, title_dir);
+    if std::env::var_os("VICTORY_CAPTION").is_none() {
+        let name = victory_hle::modules::lifecycle::manifest_attribute(&manifest, "DefaultDisplayName").filter(|n| !n.starts_with("ms-resource"));
+        // SAFETY: nothing else runs yet; the window's caption reads this later.
+        unsafe { std::env::set_var("VICTORY_CAPTION", name.map_or_else(|| "Butuca's Build".to_owned(), |n| format!("Butuca's Build | {n}"))) };
+    }
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",

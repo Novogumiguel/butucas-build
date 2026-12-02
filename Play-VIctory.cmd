@@ -32,6 +32,8 @@ rem The console the title sees: series-s (what is measured) or series-x. Launche
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"
 rem The frame rate: letters half seen through in the top right corner (2), the box in the left one (1) or nothing (0).
 if not defined VICTORY_FPS_LINE set "VICTORY_FPS_LINE=2"
+rem A full screen window gets a swap chain of the screen's size: the system shows our buffers as they are (independent flip)
+if not defined VICTORY_SCREEN_SWAP set "VICTORY_SCREEN_SWAP=1"
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=D:\VIctory-data\cache-pareto"
 if not defined VICTORY_DATA_DIR set "VICTORY_DATA_DIR=D:\VIctory-data\data"

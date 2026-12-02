@@ -5548,6 +5548,7 @@ pub(crate) use resident::{mapped, mapped_listed, not_resident, not_resident_list
 use resident::{RESIDENT, uav_made_by, wait_resident, waits_line};
 #[cfg(feature = "diagnostics")]
 use resident::made_by;
+mod screen;
 mod send;
 
 /// With `VICTORY_FIRST_SEND_AHEAD=1`: makes the memory of the first world
@@ -12675,7 +12676,12 @@ impl Meter {
             }
         }
         if self.caption.is_none() {
-            // The window's own text, read without a message.
+            // The text of `VICTORY_CAPTION` (the app sets it), or the window's own, read without a message.
+            if let Some(text) = std::env::var("VICTORY_CAPTION").ok().filter(|t| !t.is_empty()) {
+                self.caption = Some(text.encode_utf16().collect());
+            }
+        }
+        if self.caption.is_none() {
             let mut buffer = vec![0u16; 512];
             // SAFETY: a window handle and a buffer of that length.
             let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
@@ -12685,8 +12691,8 @@ impl Meter {
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{}", crate::fg::caption()),
-            per => format!(" | VIctory {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => format!(" | {fps:.0} FPS | {ms:.1} ms{}", crate::fg::caption()),
+            per => format!(" | {fps:.0} FPS | frame generation {:.0} FPS | {ms:.1} ms", fps * f64::from(per)),
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -12796,13 +12802,16 @@ impl Host {
             return None;
         }
         // (overlay if any, base view, overlay view): what the composer is given.
+        // (a lone plane too, where the swap chain is the screen's: it is scaled to it.)
+        let screen = if hdr { None } else { screen::screen_swap() };
         let compose_in = match planes {
             Some((over, over_state, base_fmt, over_fmt)) => Some((Some((over, over_state)), base_fmt, over_fmt)),
-            None => single.map(|base_fmt| (None, base_fmt, base_fmt)),
+            None => single.or_else(|| screen.and_then(|_| crate::compose::view(&desc))).map(|base_fmt| (None, base_fmt, base_fmt)),
         };
+        let screen = screen.filter(|_| compose_in.is_some());
         let format = if hdr {
             DXGI_FORMAT_R10G10B10A2_UNORM
-        } else if planes.is_some() {
+        } else if planes.is_some() || screen.is_some() {
             DXGI_FORMAT_R8G8B8A8_UNORM
         } else {
             let Some(format) = swap_format(desc.Format) else {
@@ -12811,7 +12820,8 @@ impl Host {
             };
             format
         };
-        let (width, height) = (desc.Width as u32, desc.Height);
+        let picture = (desc.Width as u32, desc.Height);
+        let (width, height) = screen.unwrap_or(picture);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -12945,6 +12955,8 @@ impl Host {
                         [(texture, base_fmt), (over_in.map_or(texture, |o| o.0), over_fmt)],
                         &back,
                         (width, height),
+                        screen.map(|s| screen::fitted(picture, s)),
+                        over_in.is_none(),
                         hdr.then(|| crate::hdr::Compose {
                             base: base_space,
                             over: over_space,
@@ -13264,7 +13276,7 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
-fn title_window() -> Option<HWND> {
+pub(super) fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.

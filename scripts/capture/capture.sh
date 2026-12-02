@@ -283,13 +283,11 @@ while [ $(date +%s) -lt $((from + MEASURE + 1)) ]; do
     [ -z "$built" ] && tasklist | grep -qiE "^(rustc|link)\.exe" && built=" (a build ran during the measure)"
     sleep 2
 done
-# The screen copy and the memory counters come after the measure: a GDI copy
-# of the screen stalls the game's present for a second or more (the freezes of
-# freeze-nowaitpresent-1128-1128-2011 and freeze-async-1128-1128-1751 ended with the
-# write of screen.png), so taken inside the window it spoils the frame times.
-# What the screen showed: lighting, missing geometry and artifacts are
-# judged on it. The game's window is brought to the front first.
-shot="\$p=$mine | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1; if (\$p) { (New-Object -ComObject WScript.Shell).AppActivate(\$p.Id) | Out-Null; Start-Sleep -Milliseconds 500 }; Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \$i=New-Object System.Drawing.Bitmap \$b.Width,\$b.Height; [System.Drawing.Graphics]::FromImage(\$i).CopyFromScreen(\$b.Location,[System.Drawing.Point]::Empty,\$b.Size); \$i.Save('$W\screen.png')"
+# The picture of the game's window and the memory counters come after the measure: a copy
+# taken inside the window stalls the present for a second or more and spoils the frame times.
+# The window alone is copied (PrintWindow, full content), never the screen: the desktop may hold
+# what is nobody's business, and the game may stand behind another window.
+shot="\$p=$mine | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1; if (\$p) { Add-Type -AssemblyName System.Drawing; Add-Type -Namespace S -Name W -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool PrintWindow(IntPtr h, IntPtr d, uint f); [DllImport(\"user32.dll\")] public static extern bool GetWindowRect(IntPtr h, out RECT r); public struct RECT { public int L, T, R, B; }'; \$r=New-Object S.W+RECT; [void][S.W]::GetWindowRect(\$p.MainWindowHandle,[ref]\$r); \$i=New-Object System.Drawing.Bitmap (\$r.R-\$r.L),(\$r.B-\$r.T); \$g=[System.Drawing.Graphics]::FromImage(\$i); \$d=\$g.GetHdc(); [void][S.W]::PrintWindow(\$p.MainWindowHandle,\$d,2); \$g.ReleaseHdc(\$d); \$i.Save('$W\screen.png') }"
 if [ "$SESSION" = 0 ]; then
     # (Session 0 has no screen to copy from; the picture comes during the rest of the measure.)
     printf '%s\r\n' "$shot" > "$D/shot.ps1"

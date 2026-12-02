@@ -87,6 +87,9 @@ float4 ps(V v) : SV_Target {
     }
     float4 o = over.SampleLevel(smooth_, ouv, 0) * inside;
     if (out_pq == 0) {
+        if (over_on == 2) {
+            return float4(s.rgb, 1);
+        }
         return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
     }
     float a = over_on != 0 ? saturate(o.a) : 0;
@@ -273,8 +276,12 @@ impl Composer {
         planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
         back: &ID3D12Resource,
         (width, height): (u32, u32),
+        at: Option<[u32; 4]>,
+        alone: bool,
         hdr: Option<crate::hdr::Compose>,
     ) -> windows::core::Result<()> {
+        // (where the picture lies on the back buffer; black around it.)
+        let [x, y, w, h] = at.unwrap_or([0, 0, width, height]);
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
@@ -315,13 +322,16 @@ impl Composer {
             }
             let rtv = host.rtv(Some(back), None);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            if (w, h) != (width, height) {
+                list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], None);
+            }
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             // The band the interface keeps at its console aspect on this
             // output: its share of the width (< 1 only on a wider screen),
             // 0 to leave the shader on its original path.
-            let fit = ui_band(width, height).map_or(0.0, |(_, band)| band as f32 / width as f32);
+            let fit = ui_band(w, h).map_or(0.0, |(_, band)| band as f32 / w as f32);
             // (the same band maths places the series x interface draw.)
             // the six constants of the shader's Fit block; all zero but the fit
             // with hdr off, which leaves the shader on its original path. with
@@ -335,7 +345,7 @@ impl Composer {
                     h.paper_nits.to_bits(),
                     h.over_on as u32,
                 ],
-                None => [fit.to_bits(), 0, 0, 0, 0, 0],
+                None => [fit.to_bits(), 0, 0, 0, 0, if alone { 2 } else { 0 }],
             };
             // SAFETY: the pointer is to six live u32, as many as the root signature declares.
             list.SetGraphicsRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
@@ -344,8 +354,10 @@ impl Composer {
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
             list.RSSetViewports(&[D3D12_VIEWPORT {
-                Width: width as f32,
-                Height: height as f32,
+                TopLeftX: x as f32,
+                TopLeftY: y as f32,
+                Width: w as f32,
+                Height: h as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]);
@@ -579,6 +591,8 @@ mod tests {
                     &output,
                     (3, 1),
                     None,
+                    false,
+                    None,
                 )
                 .unwrap();
             cmds.ResourceBarrier(&[crate::host::transition(
@@ -687,6 +701,8 @@ mod tests {
                     [(&base, sdr), (&base, sdr)],
                     &output,
                     (1, 1),
+                    None,
+                    false,
                     Some(hdr),
                 )
                 .unwrap();
