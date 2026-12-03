@@ -27,7 +27,9 @@ pub enum Device {
 /// `VICTORY_PROMPTS`: which device's buttons the title's prompts show.
 /// `auto` (the default of `Play-VIctory.cmd`): those of the device the player
 /// touched last; `xbox` leaves the title's own icons; `ps` (PlayStation) and
-/// `keys` (keyboard and mouse) fix the choice. Read once. Unset: `xbox`.
+/// `keys` (keyboard and mouse) fix the choice. Read through
+/// [`crate::keybinds::setting`] (the launcher's and the F1 menu's choice first), and again
+/// after each change, so the menu's choice shows at once. Unset: `xbox`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Auto,
@@ -49,8 +51,29 @@ fn parse_mode(value: Option<&str>) -> Mode {
 
 /// See [`Mode`].
 pub fn mode() -> Mode {
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| parse_mode(std::env::var("VICTORY_PROMPTS").ok().as_deref()))
+    use std::sync::atomic::AtomicU32;
+    // the mode as a number (0 xbox, 1 auto, 2 ps, 3 keys) and the generation of the settings it was read at
+    static CODE: AtomicU8 = AtomicU8::new(0);
+    static AT: AtomicU32 = AtomicU32::new(u32::MAX);
+    let generation = crate::keybinds::generation();
+    if AT.swap(generation, Ordering::Relaxed) != generation {
+        let mode = parse_mode(crate::keybinds::setting("VICTORY_PROMPTS").as_deref());
+        CODE.store(
+            match mode {
+                Mode::Fixed(Device::Xbox) => 0,
+                Mode::Auto => 1,
+                Mode::Fixed(Device::PlayStation) => 2,
+                Mode::Fixed(Device::Keyboard) => 3,
+            },
+            Ordering::Relaxed,
+        );
+    }
+    match CODE.load(Ordering::Relaxed) {
+        1 => Mode::Auto,
+        2 => Mode::Fixed(Device::PlayStation),
+        3 => Mode::Fixed(Device::Keyboard),
+        _ => Mode::Fixed(Device::Xbox),
+    }
 }
 
 static LAST: AtomicU8 = AtomicU8::new(0);

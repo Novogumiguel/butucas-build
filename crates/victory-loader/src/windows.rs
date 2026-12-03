@@ -84,6 +84,16 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    for gap in victory_core::facts::gaps() {
+        tracing::warn!(
+            id = "E-TITLE-FACTS-MISSING",
+            feature = gap.id,
+            keys = gap.keys.join(" "),
+            "{} is off: the title folder's title.toml lacks keys for it. {}. Update the title folder.",
+            gap.name,
+            gap.cost
+        );
+    }
     if std::env::var_os(crate::hooks::NO_WATCHDOG_ENV).is_some() {
         // SAFETY: just mapped, and no title code has run.
         let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
@@ -93,6 +103,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         let applied = unsafe { crate::hooks::fence_park(loaded.base(), &prepared.original_hash) };
         tracing::info!(applied, "title fence wait hook ({})", crate::fence_park::ENV);
+        unapplied("fence_park", applied);
     }
     // SAFETY: just mapped, and no title code has run.
     let ring = unsafe { crate::hooks::native_ring(loaded.base(), &prepared.original_hash) };
@@ -103,6 +114,8 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     let tables = unsafe { crate::hooks::r2_tables(loaded.base(), &prepared.original_hash) };
     if tables > 0 {
         tracing::info!(applied = tables, "title hooks of VICTORY_NATIVE_R2=2 (the two table allocations and the chunk records)");
+    } else if std::env::var_os("VICTORY_NATIVE_R2").is_some_and(|v| v == "2") {
+        unapplied("native_r2", 0);
     }
     // SAFETY: just mapped, and no title code has run.
     let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
@@ -123,6 +136,18 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     );
     crate::threads::mapped(&loaded);
     Ok(loaded)
+}
+
+/// A hook that was asked for, whose facts are all there, and that still applied nowhere: the image is another build, or
+/// the bytes at its places are not the expected ones. Said once, with the feature's name.
+fn unapplied(feature: &str, applied: usize) {
+    if applied == 0 && !victory_core::facts::lacks(feature) {
+        tracing::warn!(
+            id = "E-LOADER-HOOK-NOT-APPLIED",
+            feature,
+            "{feature} is off: the title's image or the bytes at its places are not the ones the title folder's facts name (another build of the title?). The frame is slower."
+        );
+    }
 }
 
 /// Maps the DLLs the title ships in `title_dir` that `main` imports,

@@ -19,7 +19,10 @@
 //! After the settings come the keys of the keyboard's stand-in pad
 //! (`crate::keybinds`): Enter on one waits for the next key pressed and
 //! makes it that control's key at once (Esc gives up), Left/Right put the
-//! default back. Those are saved as `VICTORY_KEY_...` with the rest.
+//! default back. The keys, the mouse choices and the button icons are the
+//! controls: they apply at once (the mouse on or off at the next start) and are
+//! saved at once, in the controls file the launcher's Controles tab shows too,
+//! so they need no Save. PageDown and PageUp jump between the sections.
 //!
 //! In every build, as the stats panel is. Drawn as
 //! that panel is: white text on a black box, copied onto the swap chain's
@@ -32,7 +35,7 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -104,7 +107,11 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "BOX, LEFT"), ("2", "CLEAR, RIGHT"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
+    // The controls: kept in the controls file (`keybinds::SETTINGS`) the moment they change, never in the settings file.
+    Item { var: "VICTORY_PROMPTS", label: "BUTTON ICONS", values: &[("auto", "AUTO (LAST DEVICE USED)"), ("xbox", "XBOX"), ("ps", "PLAYSTATION"), ("keys", "KEYBOARD")], live: true },
     Item { var: "VICTORY_MOUSE", label: "MOUSE LOOK AND CAPTURE", values: &[("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_MOUSE_SENS", label: "MOUSE SENSITIVITY", values: &[("1", "1 SLOW"), ("2", "2"), ("3", "3 (DEFAULT)"), ("4", "4"), ("5", "5 FAST")], live: true },
+    Item { var: "VICTORY_MOUSE_INVERT_Y", label: "MOUSE INVERT Y", values: &[("", "NO"), ("1", "YES")], live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     Item { var: "VICTORY_MENU_RES", label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160"), ("wide", "5120X1440 (32:9)"), ("ultrawide", "3440X1440 (21:9)")], live: false },
@@ -148,11 +155,25 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
 ];
 /// The lines after the settings.
-const ACTIONS: [&str; 5] =
-    ["SAVE AND RESTART NOW", "SAVE FOR NEXT START", "PRELOAD SHADERS (RESTARTS THE GAME)", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
+const ACTIONS: [&str; 6] = [
+    "SAVE AND RESTART NOW",
+    "SAVE FOR NEXT START",
+    "PRELOAD SHADERS (RESTARTS THE GAME)",
+    "RESET ALL TO PLAY DEFAULTS",
+    "RESET THE KEYS TO DEFAULT",
+    "CLOSE",
+];
 
 fn get(var: &str) -> String {
+    if keybinds::SETTINGS.iter().any(|s| s.0 == var) {
+        return keybinds::setting(var).unwrap_or_default();
+    }
     std::env::var(var).unwrap_or_default()
+}
+
+/// Whether `var` is one of the controls kept in the controls file.
+fn is_control(var: &str) -> bool {
+    keybinds::SETTINGS.iter().any(|s| s.0 == var)
 }
 
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
@@ -251,7 +272,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+            const WATCHED: [u16; 9] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_NEXT, VK_PRIOR];
             let mut was = [false; WATCHED.len()];
             // while capturing, every key the input module reports; the
             // first scan only takes the keys' state, so that the Enter that
@@ -411,10 +432,8 @@ fn bind_at(row: usize) -> Option<usize> {
     row.checked_sub(ITEMS.len()).filter(|&j| j < BINDS.len())
 }
 
-/// The key a saved value stands for: the default when it is empty or not a usable key.
-fn bound_key(j: usize, value: &str) -> u8 {
-    keybinds::parse(value).unwrap_or(BINDS[j].default)
-}
+/// The first line of each section (the settings, the keys, the actions), for PageUp and PageDown.
+const SECTIONS: [usize; 3] = [0, ITEMS.len(), ITEMS.len() + BINDS.len()];
 
 impl Menu {
     pub(super) fn new() -> Menu {
@@ -424,7 +443,7 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS.iter().map(|i| i.var).chain(BINDS.iter().map(|b| b.var)).map(|var| shown_value(var, get(var))).collect();
+        let values: Vec<String> = ITEMS.iter().map(|i| shown_value(i.var, get(i.var))).collect();
         Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, clear: None, failed: false, capturing: None }
     }
 
@@ -437,7 +456,7 @@ impl Menu {
         let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
             "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
-            "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
+            "UP/DOWN PICK  LEFT/RIGHT CHANGE  PGUP/PGDN SECTION".to_owned(),
             String::new(),
         ];
         for row in first..(first + ROWS).min(total) {
@@ -448,9 +467,15 @@ impl Menu {
                 let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
                 format!("{cursor} {:<27} < {shown} >{mark}", item.label)
             } else if let Some(j) = bind_at(row) {
-                // the keys apply at once, so they are always live
-                let shown = if self.capturing == Some(j) { "PRESS A KEY".to_owned() } else { keybinds::name(bound_key(j, &self.values[row])) };
-                let mark = if self.values[row] != self.started[row] { " *LIVE" } else { " LIVE" };
+                // the keys apply and are saved at once; one that is not the default is starred, and one
+                // that another control has too says which
+                let vk = keybinds::key(j);
+                let shown = if self.capturing == Some(j) { "PRESS A KEY".to_owned() } else { keybinds::name(vk) };
+                let mark = match keybinds::conflict(j, vk) {
+                    Some(k) => format!(" ALSO {}", BINDS[k].label.trim_start_matches("KEY: ")),
+                    None if vk != BINDS[j].default => " *".to_owned(),
+                    None => String::new(),
+                };
                 format!("{cursor} {:<27} < {shown} >{mark}", BINDS[j].label)
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len() - BINDS.len()])
@@ -463,7 +488,7 @@ impl Menu {
         out.push(String::new());
         let about = if self.at == ITEMS.len() + BINDS.len() + PRELOAD { ABOUT_PRELOAD } else { [""; 3] };
         out.extend(about.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.chars().take(COLUMNS as usize).collect() });
+        out.push(if self.note.is_empty() { if bind_at(self.at).is_some() { "ENTER, THEN THE NEW KEY. LEFT/RIGHT: DEFAULT. SAVED AT ONCE".to_owned() } else { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } } else { self.note.chars().take(COLUMNS as usize).collect() });
         out
     }
 
@@ -474,24 +499,29 @@ impl Menu {
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
         self.values[i] = item.values[next as usize].0.to_owned();
-        if live(item) {
-            self.apply_live(i);
+        if is_control(item.var) {
+            // kept for the next start now; shown at once unless it is read at start only
+            keybinds::set_setting(item.var, Some(&self.values[i]));
+            self.note = if keybinds::save() { if live(item) { "SAVED".to_owned() } else { "SAVED. APPLIES AT THE NEXT START".to_owned() } } else { "COULD NOT SAVE THE CONTROLS FILE".to_owned() };
+        } else {
+            if live(item) {
+                self.apply_live(i);
+            }
+            self.note.clear();
         }
-        self.note.clear();
     }
 
-    /// Gives control `j` the key `vk` (or its default, for `None`), at once,
-    /// and says which other control has the same key if one does.
+    /// Gives control `j` the key `vk` (or its default, for `None`), at once, keeps it for the
+    /// next start, and says which other control has the same key if one does.
     fn bind(&mut self, j: usize, vk: Option<u8>) {
-        let row = ITEMS.len() + j;
-        self.values[row] = vk.filter(|&vk| vk != BINDS[j].default).map(keybinds::value).unwrap_or_default();
-        let vk = bound_key(j, &self.values[row]);
+        let vk = vk.unwrap_or(BINDS[j].default);
         keybinds::set(j, vk);
+        let saved = keybinds::save();
         // the same key on two controls presses both; allowed, but said
-        let other = (0..BINDS.len()).find(|&k| k != j && keybinds::key(k) == vk);
-        self.note = match other {
+        self.note = match keybinds::conflict(j, vk) {
             Some(k) => format!("{} IS ALSO {}", keybinds::name(vk), BINDS[k].label.trim_start_matches("KEY: ")),
-            None => format!("{} IS NOW {}", BINDS[j].label.trim_start_matches("KEY: "), keybinds::name(vk)),
+            None if saved => format!("{} IS NOW {}", BINDS[j].label.trim_start_matches("KEY: "), keybinds::name(vk)),
+            None => "COULD NOT SAVE THE CONTROLS FILE".to_owned(),
         };
     }
 
@@ -539,7 +569,7 @@ impl Menu {
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
         let Some(path) = std::env::var_os("VICTORY_MENU_FILE") else {
-            self.note = "NO SETTINGS FILE: START WITH VICTORY PLAY".to_owned();
+            self.note = "NOT SAVED: THIS START KEEPS NO SETTINGS FILE. USE THE LAUNCHER".to_owned();
             return false;
         };
         let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
@@ -548,10 +578,9 @@ impl Menu {
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
             .filter(|(k, _)| k.starts_with("VICTORY_"))
             .collect();
-        // the settings, then the keys, by the same places as `values`
-        let vars = ITEMS.iter().map(|i| i.var).chain(BINDS.iter().map(|b| b.var));
-        for (i, var) in vars.enumerate() {
-            if self.values[i] == self.started[i] {
+        // the settings, by the same places as `values` (the controls are in the controls file)
+        for (i, var) in ITEMS.iter().map(|i| i.var).enumerate() {
+            if self.values[i] == self.started[i] || is_control(var) {
                 continue;
             }
             kept.retain(|(k, _)| k != var);
@@ -662,6 +691,9 @@ impl Menu {
             match vk {
                 VK_UP => self.at = (self.at + total - 1) % total,
                 VK_DOWN => self.at = (self.at + 1) % total,
+                // the first line of the next section (or of the one before, from the middle of one)
+                VK_NEXT => self.at = SECTIONS.iter().copied().find(|&s| s > self.at).unwrap_or(0),
+                VK_PRIOR => self.at = SECTIONS.iter().rev().copied().find(|&s| s < self.at).unwrap_or(SECTIONS[2]),
                 VK_LEFT if self.at < ITEMS.len() => self.change(self.at, -1),
                 VK_RIGHT if self.at < ITEMS.len() => self.change(self.at, 1),
                 VK_RETURN if self.at < ITEMS.len() => self.change(self.at, 1),
@@ -687,6 +719,10 @@ impl Menu {
                         }
                     }
                     3 => self.reset(),
+                    4 => {
+                        keybinds::reset_all();
+                        self.note = if keybinds::save() { "ALL KEYS BACK TO DEFAULT".to_owned() } else { "COULD NOT SAVE THE CONTROLS FILE".to_owned() };
+                    }
                     _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
                 },
                 _ => {}
@@ -794,7 +830,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
+        let mut menu = Menu { values: vec![String::new(); ITEMS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
         menu.started = menu.values.clone();
         for at in 0..TOTAL {
             menu.at = at;
@@ -811,7 +847,7 @@ mod tests {
 
     #[test]
     fn a_preload_is_explained_only_while_it_is_picked() {
-        let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
+        let mut menu = Menu { values: vec![String::new(); ITEMS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
         menu.started = menu.values.clone();
         for at in 0..TOTAL {
             menu.at = at;
@@ -842,7 +878,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).chain(BINDS.iter().map(|_| String::new())).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -855,11 +891,11 @@ mod tests {
 
     #[test]
     fn every_key_name_and_note_has_a_picture() {
-        let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
+        let mut menu = Menu { values: vec![String::new(); ITEMS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
         menu.started = menu.values.clone();
         // each usable key on the longest label, and the note it leaves
         for vk in (0..=0xFF_u8).filter(|&vk| keybinds::usable(vk)) {
-            menu.values[ITEMS.len() + bind::RIGHT_STICK_RIGHT] = keybinds::value(vk);
+            keybinds::set(bind::RIGHT_STICK_RIGHT, vk);
             menu.at = ITEMS.len() + bind::RIGHT_STICK_RIGHT;
             menu.note = format!("{} IS ALSO {}", keybinds::name(vk), "RIGHT STICK RIGHT");
             for line in menu.lines() {
@@ -872,9 +908,15 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_key_reads_back_and_the_default_saves_as_unset() {
-        assert_eq!(bound_key(bind::A, ""), BINDS[bind::A].default);
-        assert_eq!(bound_key(bind::A, &keybinds::value(b'P')), b'P');
-        assert_eq!(bound_key(bind::A, "nonsense"), BINDS[bind::A].default);
+    fn the_sections_are_where_page_down_jumps() {
+        assert_eq!(SECTIONS, [0, ITEMS.len(), ITEMS.len() + BINDS.len()]);
+        assert!(bind_at(SECTIONS[1]) == Some(0) && bind_at(SECTIONS[2]).is_none());
+        // every control the menu shows is one the controls file keeps
+        for var in ["VICTORY_PROMPTS", "VICTORY_MOUSE", "VICTORY_MOUSE_SENS", "VICTORY_MOUSE_INVERT_Y"] {
+            let item = ITEMS.iter().find(|i| i.var == var).unwrap_or_else(|| panic!("{var}"));
+            assert!(is_control(var));
+            let kept = keybinds::SETTINGS.iter().find(|s| s.0 == var).unwrap().1;
+            assert!(item.values.iter().all(|(v, _)| kept.contains(v)), "{var}");
+        }
     }
 }

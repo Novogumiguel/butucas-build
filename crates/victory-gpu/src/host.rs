@@ -12086,6 +12086,9 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        if made.is_ok() {
+            crate::memcensus::mapped_in("upload", std::panic::Location::caller(), data.cast(), size);
+        }
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
@@ -13000,6 +13003,9 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        if made.is_ok() {
+            crate::memcensus::mapped_in("shared", std::panic::Location::caller(), data.cast(), size);
+        }
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
@@ -13093,6 +13099,9 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        if made.is_ok() {
+            crate::memcensus::mapped_in("card, mapped", std::panic::Location::caller(), data.cast(), size);
+        }
         #[cfg(feature = "diagnostics")]
         if made.is_ok() {
             crate::copystat::mapped_in("card, mapped", std::panic::Location::caller(), data.cast(), size);
@@ -13118,6 +13127,7 @@ impl Host {
         let made = crate::pool::bar_buffer(&self.device, size)?;
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::memcensus::mapped_in("card, mapped (block)", std::panic::Location::caller(), made.1.cast(), size);
         #[cfg(feature = "diagnostics")]
         {
             crate::copystat::mapped_in("card, mapped (block)", std::panic::Location::caller(), made.1.cast(), size);

@@ -77,7 +77,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          cat > notes.md <<'EOF'
+          # the annotated tag's message is the "what changed" line the launcher shows beside its update button
+          obj=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
+          msg=""
+          if [ "${obj%% *}" = tag ]; then msg=$(gh api "repos/$GH_REPO/git/tags/${obj#* }" --jq .message | head -c 600); fi
+          if [ -n "$msg" ] && [ "$msg" != "$TAG" ]; then printf 'Novidades: %s\n\n' "$(printf '%s' "$msg" | tr '\n' ' ')" > notes.md; else : > notes.md; fi
+          cat >> notes.md <<'EOF'
           Butuca's Build: an Xbox Series title's own code on Windows, on an NVIDIA RTX card, from files you supply. This zip has the program already built.
 
           DLSS runs through NVIDIA's Streamline files, which `COMECE-AQUI.cmd` downloads from NVIDIA (the program holds no NVIDIA code).

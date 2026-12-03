@@ -8,7 +8,36 @@
 /// a `diagnostics` build: its counting allocator in `victory-gpu` is the global allocator there.
 #[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: victory_hle::memcensus::Watch<mimalloc::MiMalloc> = victory_hle::memcensus::Watch(mimalloc::MiMalloc);
+
+/// mimalloc's own counters for the memory census (`VICTORY_MEM_CENSUS=1`): resident, committed and peak bytes.
+#[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
+fn heap_probe() -> String {
+    unsafe extern "C" {
+        fn mi_process_info(
+            elapsed: *mut usize,
+            user: *mut usize,
+            system: *mut usize,
+            rss: *mut usize,
+            peak_rss: *mut usize,
+            commit: *mut usize,
+            peak_commit: *mut usize,
+            faults: *mut usize,
+        );
+    }
+    let mut v = [0usize; 8];
+    let p = v.as_mut_ptr();
+    // SAFETY: eight words for the eight outputs; the function only writes them.
+    unsafe { mi_process_info(p, p.add(1), p.add(2), p.add(3), p.add(4), p.add(5), p.add(6), p.add(7)) };
+    format!(
+        "mimalloc holds {} MB resident ({} MB at the peak), {} MB committed ({} MB at the peak), {} page faults",
+        v[3] >> 20,
+        v[4] >> 20,
+        v[5] >> 20,
+        v[6] >> 20,
+        v[7]
+    )
+}
 
 #[cfg(all(windows, target_env = "msvc", feature = "agility"))]
 mod agility;
@@ -255,6 +284,11 @@ fn write_profile() {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(feature = "mimalloc", not(feature = "diagnostics"), windows))]
+    {
+        victory_hle::memcensus::start();
+        victory_hle::memcensus::set_heap_probe(heap_probe);
+    }
     #[cfg(feature = "pgo")]
     write_profile();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.

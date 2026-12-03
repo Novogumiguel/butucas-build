@@ -38,6 +38,11 @@ pub fn file(name: &str) -> Option<Vec<u8>> {
     std::fs::read(folder()?.join(name)).ok()
 }
 
+/// Whether the facts have this key, of any kind.
+pub fn has(key: &str) -> bool {
+    table().contains_key(key)
+}
+
 /// A list of strings; empty when it is not there.
 pub fn list(key: &str) -> Vec<&'static str> {
     match table().get(key) {

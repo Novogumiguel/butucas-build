@@ -8,8 +8,8 @@
 //!   up between polls, and turned into a speed over the last few polls, so a
 //!   title that reads once a frame still sees every move. The stick is back at
 //!   0 a few polls after the mouse stops.
-//!   `VICTORY_MOUSE_SENS` (default 1; 2 turns twice as fast),
-//!   `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_MOUSE_DEADZONE` (default 0.2: the
+//!   `VICTORY_MOUSE_SENS` (default 1; 2 turns twice as fast; the F1 menu changes it
+//!   and `VICTORY_MOUSE_INVERT_Y=1` at once), `VICTORY_MOUSE_DEADZONE` (default 0.2: the
 //!   stick's smallest push, so the title's own dead zone does not swallow a
 //!   slow move), `VICTORY_MOUSE_CURVE` (default 1.0; below 1 makes slow
 //!   moves count more).
@@ -28,6 +28,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::PadState;
+
+// A setting of the controls: the player's choice (launcher or F1 menu), else the environment's.
+use victory_gpu::keybinds::setting;
 
 /// Mouse buttons as the input module reports them: a bit each (left, right,
 /// middle, the two side buttons), then one for each wheel direction while a
@@ -109,8 +112,8 @@ impl Tuning {
         };
         let default = Tuning::default();
         Tuning {
-            sens: number("VICTORY_MOUSE_SENS").filter(|&s| s > 0.0).unwrap_or(default.sens),
-            invert_y: std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"),
+            sens: setting("VICTORY_MOUSE_SENS").and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(default.sens),
+            invert_y: setting("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"),
             dead_zone: number("VICTORY_MOUSE_DEADZONE").map_or(default.dead_zone, |d| d.clamp(0.0, 0.9)),
             curve: number("VICTORY_MOUSE_CURVE").map_or(default.curve, |c| c.clamp(0.1, 4.0)),
         }
@@ -325,7 +328,7 @@ mod host {
 
     pub(crate) fn enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_MOUSE").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| setting("VICTORY_MOUSE").is_some_and(|v| v == "1"))
     }
 
     /// The cursor is taken: the window shows no cursor.
@@ -528,6 +531,8 @@ mod host {
     /// The host's mouse, read by the input module's poll.
     pub(crate) struct Mouse {
         look: Look,
+        /// The settings' generation `look` was tuned at: sensitivity and Y inversion follow the F1 menu live.
+        tuned: u32,
         wheel: Wheel,
         wheel_to: WheelTo,
         rest: i32,
@@ -539,6 +544,7 @@ mod host {
         pub(crate) fn new() -> Mouse {
             Mouse {
                 look: Look::new(Tuning::from_env()),
+                tuned: victory_gpu::keybinds::generation(),
                 wheel: Wheel::default(),
                 wheel_to: WheelTo::from_env(),
                 rest: 0,
@@ -551,6 +557,11 @@ mod host {
         /// buttons held (zero while the mouse is not ours).
         pub(in crate::modules::gameinput) fn pad(&mut self, held: u8) -> PadState {
             tick();
+            let generation = victory_gpu::keybinds::generation();
+            if generation != self.tuned {
+                self.tuned = generation;
+                self.look.tuning = Tuning::from_env();
+            }
             let now = Instant::now();
             let dt = self.last.replace(now).map_or(0.0, |was| (now - was).as_secs_f32());
             let (dx, dy, turn) = MOTION.take();

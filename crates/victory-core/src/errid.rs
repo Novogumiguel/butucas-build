@@ -42,6 +42,8 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ("E-GPU-CORES-VICTORY-CORE-SPLIT-APPLIED", "VICTORY_CORE_SPLIT is not applied: VICTORY_SUBMIT_CORE / VICTORY_RELAY_CORE took cores of their own"),
     ("E-GPU-CORES-VICTORY-CORE-SPLIT-APPLIED-2", "VICTORY_CORE_SPLIT is not applied: fewer than four cores, or too few left for the rest"),
     ("E-GPU-CORES-VICTORY-CORE-SPLIT-PROCESS", "VICTORY_CORE_SPLIT: the process's default CPU sets could not be set"),
+    ("E-GPU-CPUS-MASK", "VICTORY_CPUS is not applied: the process's processors are not known"),
+    ("E-GPU-CPUS-SET", "VICTORY_CPUS: the process's processors could not be set"),
     ("E-GPU-DECLARE-FLIGHT-CHANGED-BYTES-MEMORY", "a flight changed bytes of memory the title's protection says shaders cannot write (VICTORY_DECLARE_BOUND)"),
     ("E-GPU-DESCRIPTOR-FENCE-HEAPS-RECORDS-THEY", "no fence for the heaps' records: they are waited for"),
     ("E-GPU-DESCRIPTOR-HEAPS-RECORDS-FENCE-COULD", "the heaps' records fence could not be signalled (VICTORY_HEAPS_ON_CARD)"),
@@ -230,6 +232,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ("E-GPU-INDIRECT-TRACE-START-FILE", "the indirect trace start marker file could not be written"),
     ("E-GPU-INPLACE-TITLE-MEMORY-OPENED-PLACE", "title memory not opened in place: a copy instead"),
     ("E-GPU-INPLACE-VIEW-TITLE-S-PAGES", "no view of the title's pages beside its own"),
+    ("E-GPU-KEYBINDS-CONTROLS-FILE-NOT-SAVED", "controls file not saved"),
     ("E-GPU-KEYBINDS-KEY-CAN-DRIVE-STAND", "not a key that can drive the stand-in pad; the default is kept"),
     ("E-GPU-LIST-ALLOCATE-UPLOAD-ROOM-LIST", "allocate_upload: no room for the list's upload memory, answering null"),
     ("E-GPU-LIST-COPY-BETWEEN-STAND-TARGET", "copy between a stand-in target and title-format texels skipped"),
@@ -468,6 +471,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ("E-LOADER-DESCRIPTOR-SITES-RENDERER-PORT-2-PATCHED-2", "renderer port 2: not patched"),
     ("E-LOADER-FRAME-RATE-FRAME-RATE-PATCHED", "frame rate: not patched"),
     ("E-LOADER-FRAME-RATE-FRAME-RATE-PATCHED-TITLE", "frame rate: not patched, the title's bytes there are not the ones expected (another build?)"),
+    ("E-LOADER-HOOK-NOT-APPLIED", "a title hook on by default is not applied: the title's image or the bytes there are not the ones the facts name (another build?)"),
     ("E-LOADER-HOOKS-FENCE-PARK-NO-PAGE", "fence park: no page within reach of the title's code"),
     ("E-LOADER-HOOKS-FSR-CONSTANT-SCALE-0", "no FSR constant for this scale (0.5, 0.4, 1/3, 0.75); FSR keeps its own (use ..=1)"),
     ("E-LOADER-HOOKS-HOOK-SKIPPED-BYTES-EXPECTED", "hook skipped: the bytes are not the expected ones"),
@@ -486,6 +490,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ("E-PIPE-RECT-REFUSED", "host pipeline refused with the rectangle geometry stage"),
     ("E-RESIDENCY-HOST-PRESSURE", "host memory pressure: limiting texture prefetch and idle upload storage"),
     ("E-TEXBACK-NOT-TILED", "a texture copied back could not be tiled"),
+    ("E-TITLE-FACTS-MISSING", "a feature on by default needs keys the title folder's title.toml lacks: it does nothing (named once at the start)"),
 ];
 
 /// The one-line meaning of an id, if it is registered.

@@ -15,6 +15,8 @@ mod host;
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
+#[cfg(windows)]
+pub use victory_gpu::memcensus;
 pub use victory_gpu::frames_begun;
 /// The cell the title's frame rate getter reads with `VICTORY_FRAME_DT_FIX=1`.
 pub use victory_gpu::frame::measured_fps_address;

@@ -484,7 +484,10 @@ pub(crate) fn log(frames: f64) {
         None => placed,
     };
     if hi == 0 {
-        tracing::info!(target: "victory_gpu::frames", "native r2: range of R2 not known (no title facts or the title has not made it yet){placed}");
+        // Without the title's facts the loader already said so once (E-TITLE-FACTS-MISSING): no line every second for it.
+        if !victory_core::facts::lacks("native_r2") {
+            tracing::info!(target: "victory_gpu::frames", "native r2: range of R2 not known (the title has not made it yet or its hooks did not apply){placed}");
+        }
         return;
     }
     tracing::info!(

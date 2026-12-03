@@ -2,9 +2,9 @@
 
 *A line of the VIctory compatibility layer.*
 
-Runs an Xbox Series title's own code natively on Windows, on an **NVIDIA RTX** card, from files **you** supply. A loader
-maps the title's x86-64 image, console calls are answered by Windows ones, console D3D12.X goes to the host's D3D12, and
-console shaders are recompiled to DXIL. Written in Rust.
+Runs an Xbox Series X|S title's own code natively on Windows, on an **NVIDIA RTX** card, from files **you** supply. A loader
+maps the title's x86-64 image, console calls (the GDK runtime, `xgameruntime`) are answered by Windows ones, console D3D12.X
+(`d3d12_xs`) goes to the host's D3D12, and console RDNA2 wave64 shaders are recompiled to DXIL for wave32. Written in Rust.
 
 > **No game is in this repository, nor any part of one.** It is of use only with a copy you obtained lawfully. It offers, links to
 > and helps with no other, and does not endorse piracy. Not affiliated with or endorsed by any game developer, publisher,
@@ -47,6 +47,15 @@ Um passo é só seu: a **pasta do título** (`VICTORY_TITLE_DIR`), uma pasta de 
 não tem ferramenta que a gere. Sem ela o jogo não entra no mundo e o launcher para com um aviso.
 
 ## Where it stands (3 December 2026)
+
+| Stage | State |
+|---|---|
+| Boots, reaches the menu, loads a save | ✅ |
+| Plays in the world (keyboard and mouse, XInput pad, DualShock 4 over USB) | ✅ |
+| DLSS (Streamline) and DLSS frame generation on RTX | ✅ |
+| 60 fps at the median without frame generation | 🟡 55.5 fps |
+| 60 fps at p95 without frame generation | ❌ 38.8 fps (25.8 ms) |
+| Tests | `cargo test --workspace`, run by CI on every push |
 
 **The goal is 60 fps at p95 (16.7 ms), without frame generation, with nothing missing from the picture. It is not met: 55.5 fps at the median now, p95 25.8 ms.**
 

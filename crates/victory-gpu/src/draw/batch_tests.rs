@@ -89,7 +89,7 @@ float4 main(uint id : SV_VertexID) : SV_Position {
         // This synthetic VS has no resource accesses or buffer stores.
         stages: Vec::new(), slots: 0, inputs: Vec::new(), rects: false, over: false,
         name: "batch draw boundary".into(), state: "no targets or depth".into(),
-        bake_shader: Default::default(),
+        bake_shader: Default::default(), stamp: None,
     }
 }
 

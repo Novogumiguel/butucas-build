@@ -965,6 +965,8 @@ pub(crate) struct HostPipeline {
     /// (`State::is_bake_draw`), asked once (`VICTORY_EARLY_QUICK`). A shader
     /// made from pieces finds its stock hashes once, so the answer holds.
     pub(crate) bake_shader: std::sync::OnceLock<bool>,
+    /// The memory census (`VICTORY_MEM_CENSUS`): the second of its last bind.
+    pub(crate) stamp: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1290,6 +1292,7 @@ impl HostPipeline {
                 over: false,
                 state: String::new(),
                 bake_shader: std::sync::OnceLock::new(),
+                stamp: crate::memcensus::stamp(),
             });
         }
         let Some(g) = g else {
@@ -1347,6 +1350,7 @@ impl HostPipeline {
                 over: false,
                 state: String::new(),
                 bake_shader: std::sync::OnceLock::new(),
+                stamp: crate::memcensus::stamp(),
             });
         }
 
@@ -1532,6 +1536,7 @@ impl HostPipeline {
                 )
             },
             bake_shader: std::sync::OnceLock::new(),
+            stamp: crate::memcensus::stamp(),
         })
     }
 }

@@ -1049,6 +1049,7 @@ pub(crate) fn copy_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Res
     let mut data = std::ptr::null_mut();
     // SAFETY: a buffer the CPU may map; dropped (its piece back) if not.
     unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+    crate::memcensus::mapped_in("copies of title memory, PC (pool)", std::panic::Location::caller(), data.cast(), size);
     if again {
         // SAFETY: the piece is ours alone, `size` bytes of it mapped.
         unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };

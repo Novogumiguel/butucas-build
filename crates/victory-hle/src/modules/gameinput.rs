@@ -1,6 +1,6 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`KEYS`). The keyboard is a device of its own
+//! stand-in gamepad (`fallback`; its keys: `victory_gpu::keybinds`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+use victory_gpu::keybinds::control as bind;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -61,131 +62,33 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
-/// What a key does on the keyboard's pad.
-#[derive(Clone, Copy, PartialEq)]
-enum Press {
-    Button(u32),
-    LeftTrigger,
-    RightTrigger,
-    /// A stick pushed all the way: x, y (up positive).
-    LeftStick(i8, i8),
-    RightStick(i8, i8),
-}
-
-/// The keyboard's pad: virtual key, its name on the screen, what it does.
-/// The one table behind the input, the scripted keys and the keycaps the
-/// title's button icons show ([`keycaps`]); docs/README-fxceless.md shows
-/// it too. The title has
-/// no keyboard controls or key prompts of its own: it reads keyboard
-/// readings but ignores them, and its prompts show the pad's buttons.
-const KEYS: [(u8, &str, Press); 26] = [
-    (0x0D, "ENTER", Press::Button(A)),
-    (0xA0, "SHIFT", Press::Button(A)),
-    (0x08, "BACKSPACE", Press::Button(B)),
-    (b'R', "R", Press::Button(B)),
-    (0x20, "SPACE", Press::Button(X)),
-    (b'F', "F", Press::Button(Y)),
-    (b'Q', "Q", Press::Button(LEFT_SHOULDER)),
-    (b'E', "E", Press::Button(RIGHT_SHOULDER)),
-    (b'Z', "Z", Press::LeftTrigger),
-    (b'C', "C", Press::RightTrigger),
-    (b'W', "W", Press::LeftStick(0, 1)),
-    (b'A', "A", Press::LeftStick(-1, 0)),
-    (b'S', "S", Press::LeftStick(0, -1)),
-    (b'D', "D", Press::LeftStick(1, 0)),
-    (0xA2, "CTRL", Press::Button(LEFT_STICK)),
-    (b'I', "I", Press::RightStick(0, 1)),
-    (b'J', "J", Press::RightStick(-1, 0)),
-    (b'K', "K", Press::RightStick(0, -1)),
-    (b'L', "L", Press::RightStick(1, 0)),
-    (b'V', "V", Press::Button(RIGHT_STICK)),
-    (0x1B, "ESC", Press::Button(MENU)),
-    (0x09, "TAB", Press::Button(VIEW)),
-    (0x26, "UP", Press::Button(UP)),
-    (0x28, "DOWN", Press::Button(DOWN)),
-    (0x25, "LEFT", Press::Button(LEFT)),
-    (0x27, "RIGHT", Press::Button(RIGHT)),
-];
-
-impl Press {
-    /// The pad control it works, by its name on the pad.
-    fn control(self) -> &'static str {
-        match self {
-            Press::Button(A) => "A",
-            Press::Button(B) => "B",
-            Press::Button(X) => "X",
-            Press::Button(Y) => "Y",
-            Press::Button(LEFT_SHOULDER) => "LB",
-            Press::Button(RIGHT_SHOULDER) => "RB",
-            Press::LeftTrigger => "LT",
-            Press::RightTrigger => "RT",
-            Press::LeftStick(..) | Press::Button(LEFT_STICK) => "LS",
-            Press::RightStick(..) | Press::Button(RIGHT_STICK) => "RS",
-            Press::Button(MENU) => "MENU",
-            Press::Button(VIEW) => "VIEW",
-            Press::Button(_) => "DPAD",
-        }
-    }
-}
-
-/// The keycap each pad control's icon in the title's prompts shows
-/// instead, in [`KEYS`] order: the control's first key, a stick's four keys
-/// (`LS` `WASD`), the d-pad's arrows by name.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn keycaps() -> Vec<(&'static str, String)> {
-    let mut caps: Vec<(&'static str, String)> = Vec::new();
-    for &(_, name, press) in &KEYS {
-        let control = match press {
-            Press::Button(UP) => "UP",
-            Press::Button(DOWN) => "DOWN",
-            Press::Button(LEFT) => "LEFT",
-            Press::Button(RIGHT) => "RIGHT",
-            _ => press.control(),
-        };
-        let stick = matches!(press, Press::LeftStick(..) | Press::RightStick(..));
-        match caps.iter_mut().find(|c| c.0 == control) {
-            Some(cap) if stick => cap.1.push_str(name),
-            Some(_) => {}
-            None => caps.push((control, name.to_owned())),
-        }
-    }
-    caps
-}
-
-/// The caps the prompts show: [`keycaps`], and with the mouse on
-/// (`VICTORY_MOUSE=1`) the mouse for what it works: the left button is the
-/// right trigger, the right button the left trigger, the motion the right
-/// stick.
-#[cfg(windows)]
-fn prompt_caps() -> Vec<(&'static str, String)> {
-    caps_with_mouse(keycaps(), mouse::enabled())
-}
-
-/// [`prompt_caps`] without the environment: `caps` with the mouse's controls
-/// relabelled when `mouse` is on.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn caps_with_mouse(mut caps: Vec<(&'static str, String)>, mouse: bool) -> Vec<(&'static str, String)> {
-    if mouse {
-        for (control, label) in [("LT", "RMB"), ("RT", "LMB"), ("RS", "MOUSE")] {
-            if let Some(cap) = caps.iter_mut().find(|c| c.0 == control) {
-                cap.1 = label.to_owned();
-            }
-        }
-    }
-    caps
-}
-
-/// The virtual key of a letter, a digit or a name in [`KEYS`] (any case).
+/// The virtual key of a letter, a digit or a key's name as the F1 menu spells it
+/// ([`victory_gpu::keybinds::name`], any case), for the scripted keys.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn key_named(name: &str) -> Option<u8> {
     match name.as_bytes() {
         &[c] if c.is_ascii_alphanumeric() => Some(c.to_ascii_uppercase()),
-        _ => KEYS
-            .iter()
-            .find(|k| k.1.eq_ignore_ascii_case(name))
-            .map(|k| k.0),
+        _ => (0x08..=0xFE_u8).find(|&vk| victory_gpu::keybinds::usable(vk) && victory_gpu::keybinds::name(vk).eq_ignore_ascii_case(name)),
     }
 }
+
+/// The stand-in pad's buttons by control of `victory_gpu::keybinds`.
+const BOUND_BUTTONS: [(usize, u32); 14] = [
+    (bind::MENU, MENU),
+    (bind::VIEW, VIEW),
+    (bind::A, A),
+    (bind::B, B),
+    (bind::X, X),
+    (bind::Y, Y),
+    (bind::UP, UP),
+    (bind::DOWN, DOWN),
+    (bind::LEFT, LEFT),
+    (bind::RIGHT, RIGHT),
+    (bind::LEFT_SHOULDER, LEFT_SHOULDER),
+    (bind::RIGHT_SHOULDER, RIGHT_SHOULDER),
+    (bind::LEFT_STICK, LEFT_STICK),
+    (bind::RIGHT_STICK, RIGHT_STICK),
+];
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -314,26 +217,23 @@ impl Touch {
     }
 }
 
-/// The keyboard's pad with `keys` held, by [`KEYS`].
+/// The keyboard's pad with `keys` held: each control's key as the F1 menu and the
+/// launcher have it now (`victory_gpu::keybinds`, read at every poll, so a change shows at once).
 fn fallback(keys: &[KeyState]) -> PadState {
-    let mut pad = PadState::default();
-    let held = KEYS.iter().filter(|k| keys.iter().any(|h| h.virtual_key == k.0));
-    for &(_, _, press) in held {
-        match press {
-            Press::Button(bit) => pad.buttons |= bit,
-            Press::LeftTrigger => pad.left_trigger = 1.0,
-            Press::RightTrigger => pad.right_trigger = 1.0,
-            Press::LeftStick(x, y) => {
-                pad.left_x += f32::from(x);
-                pad.left_y += f32::from(y);
-            }
-            Press::RightStick(x, y) => {
-                pad.right_x += f32::from(x);
-                pad.right_y += f32::from(y);
-            }
-        }
+    // 1 while the control's key is held
+    let on = |control: usize| {
+        let vk = victory_gpu::keybinds::key(control);
+        if keys.iter().any(|k| k.virtual_key == vk) { 1.0 } else { 0.0 }
+    };
+    PadState {
+        buttons: BOUND_BUTTONS.iter().filter(|(control, _)| on(*control) != 0.0).fold(0, |all, (_, bit)| all | bit),
+        left_trigger: on(bind::LEFT_TRIGGER),
+        right_trigger: on(bind::RIGHT_TRIGGER),
+        left_x: on(bind::LEFT_STICK_RIGHT) - on(bind::LEFT_STICK_LEFT),
+        left_y: on(bind::LEFT_STICK_UP) - on(bind::LEFT_STICK_DOWN),
+        right_x: on(bind::RIGHT_STICK_RIGHT) - on(bind::RIGHT_STICK_LEFT),
+        right_y: on(bind::RIGHT_STICK_UP) - on(bind::RIGHT_STICK_DOWN),
     }
-    pad
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -616,9 +516,9 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, one_pad());
-        // The title's pad-button icons show these keys (`VICTORY_KEY_ICONS`).
+        // The title's pad-button icons show the keys in use (read at each draw); the mouse's controls when it looks.
         #[cfg(windows)]
-        victory_gpu::set_key_caps(prompt_caps());
+        victory_gpu::set_mouse_prompts(mouse::enabled());
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -1422,7 +1322,7 @@ mod host {
         }
     }
 
-    /// The pad buttons of the keys [`scripted`] holds now, by [`KEYS`].
+    /// The pad buttons of the keys [`scripted`] holds now, by the stand-in pad's keys.
     fn scripted_buttons() -> u32 {
         let held: Vec<KeyState> = scripted()
             .into_iter()
@@ -1529,7 +1429,7 @@ mod host {
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
     /// time), with or without focus. A key is a letter, a digit, or a name
-    /// in [`KEYS`] (`Enter`, `Space`, `Esc`, ...; [`key_named`]).
+    /// by name (`Enter`, `Space`, `Esc`, ...; [`key_named`]).
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
@@ -1588,21 +1488,6 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_mouse_relabels_the_controls_it_works_and_no_others() {
-        let keys = keycaps();
-        let cap = |caps: &[(&str, String)], c: &str| caps.iter().find(|x| x.0 == c).map(|x| x.1.clone());
-        let on = caps_with_mouse(keys.clone(), true);
-        assert_eq!(cap(&on, "LT").as_deref(), Some("RMB"));
-        assert_eq!(cap(&on, "RT").as_deref(), Some("LMB"));
-        assert_eq!(cap(&on, "RS").as_deref(), Some("MOUSE"));
-        for c in ["A", "B", "X", "Y", "LB", "RB", "LS"] {
-            assert_eq!(cap(&on, c), cap(&keys, c), "{c} is a key either way");
-            assert!(cap(&on, c).is_some(), "{c} has a cap");
-        }
-        assert_eq!(caps_with_mouse(keys.clone(), false), keys);
-    }
-
     use std::sync::Arc;
 
     use super::*;
@@ -1691,17 +1576,6 @@ mod tests {
         assert_eq!(at(PadState { left_trigger: 0.9, ..Default::default() }), Some(Used::Xbox));
         assert_eq!(at(PadState { left_trigger: 1.0, ..Default::default() }), None);
         assert_eq!(at(PadState { left_x: 0.9, ..Default::default() }), Some(Used::Xbox));
-    }
-
-    /// Every icon the prompts replace has a key cap, and the caps are short
-    /// enough for a cap about as wide as it is tall (the longest is `ENTER`).
-    #[test]
-    fn every_prompt_icon_has_a_key_cap() {
-        let caps = keycaps();
-        for control in ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "LS", "RS"] {
-            let cap = caps.iter().find(|c| c.0 == control).unwrap_or_else(|| panic!("{control}"));
-            assert!(!cap.1.is_empty() && cap.1.len() <= 9, "{control}: {}", cap.1);
-        }
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
@@ -1901,7 +1775,8 @@ mod tests {
         register(hub, KEYBOARD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+        use victory_gpu::keybinds::key as bound;
+        let keys = vec![key(bound(bind::LEFT_STICK_UP)), key(bound(bind::A)), key(bound(bind::RIGHT_STICK_RIGHT)), key(bound(bind::RIGHT_TRIGGER))];
         host.lock().unwrap().keys = keys.clone();
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
@@ -1935,7 +1810,7 @@ mod tests {
     #[test]
     fn the_mouse_joins_the_keyboard_and_the_pads() {
         let (hub, host) = fake_with(true);
-        host.lock().unwrap().keys = vec![key(b'C'), key(b'I')];
+        host.lock().unwrap().keys = vec![key(victory_gpu::keybinds::key(bind::RIGHT_TRIGGER)), key(victory_gpu::keybinds::key(bind::RIGHT_STICK_UP))];
         host.lock().unwrap().mouse =
             PadState { left_trigger: 1.0, right_x: 0.4, right_y: 0.3, buttons: RIGHT_STICK, ..Default::default() };
         hub.poll();
@@ -1960,41 +1835,35 @@ mod tests {
         release(r);
     }
 
-    /// Every key works one control, every control of the pad has a key, and
-    /// every control's icon a keycap.
+    /// Every control of the pad has a key that works it and only it, and a key changed
+    /// in the menu works its control at the next poll.
     #[test]
-    fn every_pad_control_has_a_key_and_a_keycap() {
-        let mut seen = Vec::new();
+    fn every_pad_control_has_a_key_and_a_rebound_key_works() {
+        use victory_gpu::keybinds::{BINDS, key as bound};
         let mut buttons = 0;
-        for &(vk, name, press) in &KEYS {
-            assert!(!seen.contains(&vk), "{name} twice");
-            seen.push(vk);
-            assert_eq!(key_named(name), Some(vk));
-            let pad = fallback(&[key(vk)]);
-            assert_ne!(pad, PadState::default(), "{name} does nothing");
+        for (control, _) in BINDS.iter().enumerate() {
+            let pad = fallback(&[key(bound(control))]);
+            assert_ne!(pad, PadState::default(), "{} does nothing", BINDS[control].var);
             buttons |= pad.buttons;
-            if let Press::LeftStick(x, y) = press {
-                assert_eq!((pad.left_x, pad.left_y), (f32::from(x), f32::from(y)));
-            }
         }
         assert_eq!(buttons, 0x3FFF, "a button without a key");
-        let all = fallback(&KEYS.map(|k| key(k.0)));
+        let all: Vec<KeyState> = (0..BINDS.len()).map(|c| key(bound(c))).collect();
+        let all = fallback(&all);
         assert_eq!((all.left_trigger, all.right_trigger), (1.0, 1.0));
         // Opposite directions cancel out.
         assert_eq!((all.left_x, all.left_y, all.right_x, all.right_y), (0.0, 0.0, 0.0, 0.0));
 
-        assert_eq!(
-            keycaps().iter().map(|(c, k)| format!("{c} {k}")).collect::<Vec<_>>(),
-            [
-                "A ENTER", "B BACKSPACE", "X SPACE", "Y F", "LB Q", "RB E", "LT Z", "RT C",
-                "LS WASD", "RS IJKL", "MENU ESC", "VIEW TAB", "UP UP", "DOWN DOWN",
-                "LEFT LEFT", "RIGHT RIGHT",
-            ]
-        );
+        // a key that no control has does nothing; once it is the A button's, it presses A
+        let spare = (b'0'..=b'9').find(|&vk| (0..BINDS.len()).all(|c| bound(c) != vk)).unwrap();
+        assert_eq!(fallback(&[key(spare)]), PadState::default());
+        let was = bound(victory_gpu::keybinds::control::A);
+        victory_gpu::keybinds::set(victory_gpu::keybinds::control::A, spare);
+        assert_eq!(fallback(&[key(spare)]).buttons, A);
+        victory_gpu::keybinds::set(victory_gpu::keybinds::control::A, was);
     }
 
     #[test]
-    fn scripted_keys_are_named_as_in_the_table() {
+    fn scripted_keys_are_named_as_the_menu_spells_them() {
         assert_eq!(key_named("Enter"), Some(0x0D));
         assert_eq!(key_named("space"), Some(0x20));
         assert_eq!(key_named("x"), Some(b'X'));

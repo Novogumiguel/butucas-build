@@ -1,0 +1,12 @@
+# Features that are on by default and need facts of the title folder (title.toml). Read by victory-core (facts.rs, at the start of a run)
+# and by the launcher panel (folders.ps1). Key names only: no values. One feature a line, fields split by "|":
+#   id | switch | keys (spaces) | name (pt) | name (en) | what it costs without them (en, for the log)
+# switch: "-" always on, or VAR=value: on when VAR is unset or equal to value (Play-VIctory.cmd sets the default).
+native_r2|VICTORY_NATIVE_R2=2|image.build r2.area_global r2.records_global r2.chunk_global r2.heap_bytes r2.alloc.rva r2.tables.rva r2.tables.expect r2.tables.inc_global r2.tables.ctx_offset r2.init.rva r2.init_call.rva r2.init_call.expect|memória nativa R2|native R2 memory|native R2 is off: the list threads do more CPU work and the frame is slower
+fence_park|VICTORY_FENCE_PARK=1|image.build fence_park.rva fence_park.expect|espera de fence econômica|cheap fence wait|the fence wait spins instead of sleeping: about 0.2 of a CPU core more
+frame_pace|-|frame.0.at frame.0.bytes frame.1.at frame.1.bytes frame.2.at frame.2.bytes|limite de FPS|frame rate limit|the frame rate limit is not applied: the title runs at its own pace
+leave_out|-|leave_out|passes pesadas deixadas de fora|heavy passes left out|two heavy passes are not left out: slower frames
+wide_programs|-|pipeline.water_light pipeline.wide_heavy emit.wide_kernels|programas largos (água, cabelo, decals)|wide programs (water, hair, decals)|heavy 64-lane programs are not recognised: water, hair or decals can be slow, dark or wrong
+ambient|VICTORY_AMBIENT=1.5|ambient.resolve ambient.radiance ambient.air ambient.march ambient.probes ambient.miss|luz indireta de apoio|stand-in bounce light|the stand-in for the bounce light is off: interiors can come out dark
+scene_lists|-|draw.bake_pixel draw.bake_geometry pipeline.scene_input|reconhecimento de passes da cena|scene pass recognition|bake and first-scene passes are not recognised: hitches or a wrong picture while the scene loads
+ray_programs|VICTORY_BVH_BUILDER=0|pipeline.ray_resolve pipeline.ray_activate|programas de raios deixados de fora|ray programs left out|ray-tracing programs are not left out without the builder: wrong light or extra work

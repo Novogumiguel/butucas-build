@@ -46,7 +46,7 @@ Variáveis `VICTORY_*` que importam a um jogador (o painel já escolhe todas; s�
 | `VICTORY_PRELOAD_AUTO=0` | não prepara os shaders antes de jogar (a primeira partida fica pior) |
 | `VICTORY_LOG_WINDOW=0` | não abre a janela de mensagens |
 
-## Os cinco problemas mais comuns
+## Os seis problemas mais comuns
 
 | Sintoma | Causa e ajuste |
 |---|---|
@@ -55,6 +55,7 @@ Variáveis `VICTORY_*` que importam a um jogador (o painel já escolhe todas; s�
 | "Não achei uma placa NVIDIA RTX" ou erro de driver | O programa só roda em placa NVIDIA RTX. Instale ou atualize o driver em https://www.nvidia.com/drivers e reinicie o PC. Em PC com duas placas, escolha a NVIDIA em **Desempenho**, **Placa de vídeo** |
 | A primeira partida demora ou parece parada | Na primeira vez (e depois de atualizar o programa ou o driver) o programa prepara os shaders, o que pode levar vários minutos. Não feche a janela. As partidas seguintes começam bem mais rápido |
 | O jogo fecha sozinho, trava ou a imagem sai escura ou errada | 1) Painel: **Restaurar padrão** e deixe a aba **Experimental** toda desligada. 2) Feche outros programas: com pouca memória livre o PC engasga. 3) Abra a aba **Pastas** e confira se tudo está em verde. 4) Jogue de novo, depois **Copiar diagnóstico** e cole na conversa |
+| Cerca de 20 FPS, ou a CPU em 100 % | 1) Veja a faixa acima das abas: "A pasta do título está incompleta" quer dizer que algumas otimizações ficam desligadas até a pasta do título ser atualizada (**Copiar diagnóstico** lista as chaves que faltam). 2) Veja o aviso de RAM (menos de 16 GB fica lento). 3) Feche o navegador e outros programas. 4) No Gerenciador de Tarefas, Desempenho, Memória, se "Confirmado" estiver perto do limite, o arquivo de paginação do sistema é pequeno demais: em Configurações avançadas do sistema, Desempenho, Memória virtual, escolha tamanho gerenciado pelo Windows em um SSD com espaço livre e reinicie |
 
 ## Mais
 

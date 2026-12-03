@@ -171,8 +171,41 @@ static LAST_LARGE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 const LOAD_OVER: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+/// `VICTORY_SEND_KEEP_MB=N` (off: 768, read once) keeps less of the PC's
+/// memory: a frame sends 16 to 25 MB, so a spare of 256 MB should hold the
+/// submissions in the air; the counter "made new" of [`lean_line`] says when
+/// it does not (made on the submitting thread, 5.4 ms a frame in p4-1129-1516).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        return 256 << 20;
+    }
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    let lean = *MB.get_or_init(|| std::env::var("VICTORY_SEND_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb.clamp(32, 768)));
+    lean.map_or(768 << 20, |mb| mb << 20)
+}
+
+/// Bytes of the PC's memory the lean switches leave unmade or let go, since
+/// the stats line before: [0] first-send memory not made ahead
+/// (`VICTORY_FIRST_SEND_LEAN`), [1] spare memory let go over the lean cap,
+/// [2] memory made new for a submission (every spare was too small), [3] spare
+/// held after the last give-back. Free RAM is the cause (findings, claude/ram-32).
+pub(super) static LEAN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The "send memory" stats line when a lean switch is on.
+pub(super) fn lean_line(frames: f64) -> Option<String> {
+    if first_send_lean().is_none() && std::env::var_os("VICTORY_SEND_KEEP_MB").is_none() && !crate::memcensus::on() {
+        return None;
+    }
+    let r = |i: usize| LEAN[i].swap(0, Ordering::Relaxed) as f64;
+    let held = LEAN[3].load(Ordering::Relaxed) as f64;
+    let peak = FLY[1].swap(FLY[0].load(Ordering::Relaxed), Ordering::Relaxed) as f64 / (1 << 20) as f64;
+    Some(format!(
+        "send memory (VICTORY_FIRST_SEND_LEAN, VICTORY_SEND_KEEP_MB; peak out with submissions {peak:.0} MB): {:.1} MB not made ahead, {:.1} MB let go over the cap, {:.2} made new a frame, spare held {:.0} MB",
+        r(0) / (1 << 20) as f64,
+        r(1) / (1 << 20) as f64,
+        r(2) / frames,
+        held / (1 << 20) as f64
+    ))
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -197,12 +230,31 @@ fn memory(host: &Host, size: u64) -> Option<(Memory, bool)> {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some((spare.swap_remove(i), false));
+            let m = spare.swap_remove(i);
+            in_flight(m.size as i64);
+            return Some((m, false));
         }
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    make(host, size.max(8 << 20).next_power_of_two()).map(|m| (m, true))
+    LEAN[2].fetch_add(1, Ordering::Relaxed);
+    let made = make(host, size.max(8 << 20).next_power_of_two());
+    if let Some(m) = &made {
+        in_flight(m.size as i64);
+    }
+    made.map(|m| (m, true))
+}
+
+/// Bytes of send memory out with submissions now, and their peak since the stats line (the memory census: peak use against
+/// what is retained).
+static FLY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+fn in_flight(delta: i64) {
+    let now = if delta >= 0 {
+        FLY[0].fetch_add(delta as u64, Ordering::Relaxed) + delta as u64
+    } else {
+        FLY[0].fetch_sub((-delta) as u64, Ordering::Relaxed).saturating_sub((-delta) as u64)
+    };
+    FLY[1].fetch_max(now, Ordering::Relaxed);
 }
 
 /// New memory of exactly `size` bytes.
@@ -244,13 +296,43 @@ fn first_send_ahead() -> Option<u64> {
     })
 }
 
+/// `VICTORY_FIRST_SEND_LEAN=1` (off, read once): the memory made ahead is
+/// 256 MB, not `VICTORY_FIRST_SEND_MB`, when the PC has under that many GB
+/// of RAM available as the title loads (the value of the switch, default 24:
+/// the game holds 18 to 20 GB at once, and 1 GiB written page by page is 1 GB
+/// resident for 2 minutes after the last large send). The first send then
+/// makes what it lacks, as it did before the memory was made ahead.
+fn first_send_lean() -> Option<u64> {
+    static GB: OnceLock<Option<u64>> = OnceLock::new();
+    *GB.get_or_init(|| {
+        let v = std::env::var("VICTORY_FIRST_SEND_LEAN").ok()?;
+        match v.trim() {
+            "" | "0" => None,
+            "1" => Some(24),
+            n => n.parse::<u64>().ok(),
+        }
+    })
+}
+
 /// Called once a frame by the title's present: with
 /// `VICTORY_FIRST_SEND_AHEAD=1`, starts the thread that makes the memory of
 /// the first send ([`first_send_ahead`]).
 pub(crate) fn ahead() {
-    let Some(size) = first_send_ahead() else {
+    let Some(mut size) = first_send_ahead() else {
         return;
     };
+    if let (Some(gb), Some(free)) = (first_send_lean(), crate::host::available_physical_ram())
+        && free < gb << 30
+        && size > 256 << 20
+    {
+        LEAN[0].fetch_add(size - (256 << 20), Ordering::Relaxed);
+        tracing::info!(
+            "first send ahead (VICTORY_FIRST_SEND_LEAN): {} GB of RAM available, under {gb}, so 256 MB are made ahead, not {} MB",
+            free >> 30,
+            size >> 20
+        );
+        size = 256 << 20;
+    }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-send-ahead".into()).spawn(move || {
@@ -296,6 +378,7 @@ pub(crate) fn ahead() {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
+    in_flight(-(memory.size as i64));
     let mut gone = Vec::new();
     let over = LAST_LARGE.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() > LOAD_OVER);
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -315,8 +398,10 @@ pub(super) fn give_back(memory: Memory) {
         };
         let memory = spare.remove(at);
         held -= memory.size;
+        LEAN[1].fetch_add(memory.size, Ordering::Relaxed);
         gone.push(memory);
     }
+    LEAN[3].store(spare.iter().map(|m| m.size).sum(), Ordering::Relaxed);
     drop(spare);
     // (Letting go of a block this large takes the kernel long, and this is
     // the landing thread.)

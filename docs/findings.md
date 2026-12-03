@@ -3413,3 +3413,95 @@ TGTDIR=/e/cargo-build/vt-weakcpu CAPTURE_LOG=warn,victory_gpu=info AT=70 bash /d
 TGTDIR=/e/cargo-build/vt-weakcpu CAPTURE_LOG=warn,victory_gpu=info AT=70 bash /d/VIctory-data/abrun.sh w8 150 "ADAPT WARM_AT_CLOSE FRONT_AHEAD" VICTORY_FULLSCREEN=1 VICTORY_KEEP_ASPECT=1 VICTORY_SCREEN_SWAP=1 VICTORY_CPUS=8
 ```
 w16 is the control (ADAPT should be 0). w8 reads ADAPT on the spins, and whether the two speculative helper pools (warm, front) help or cost at 8. Read in the log: the "fewer logical processors" line, the "(VICTORY_ADAPT)" lines (is it saturated at 8 at all: if saturated samples are few, the switch had nothing to do), and the "by thread name" CPU. Optional third, separate runs for the readers' count and list threads: `VICTORY_CPUS=8` against `VICTORY_CPUS=8 VICTORY_ADAPT=1` (and `VICTORY_THIN_THREADS=4` at 8).
+
+## claude/ram-32: census of the process's memory, 32 GB PCs (3/12, read from logs and code; no run yet)
+
+Split with claude/ram-title: this section holds OUR memory (copies of title memory, upload heaps, write watch, our caches and pools, the PC memory the card maps). The title's own memory (page pool, console heaps, textures in both places, streaming staging) is the other branch's. Marks: [seen] in a log, [code] read in code, [inf] inferred.
+
+**The PC is at the player's level already** [seen, profile/*/report.md and mem.txt, 40 runs of 3/12]: available 3.9 to 6.8 GB of 32 during every capture, pages input 0.5 to 7.0 thousand a second, system commit 38 to 45 GB of 47.9. Process: working set 17.6 to 19.8 GB, commit 19.4 to 21.4 GB, private working set 8.0 to 10.3 GB, card dedicated 7.6 to 8.6 GB, shared (PC memory the card maps) 2.1 to 3.8 GB. So 9 to 10 GB of the working set is mapped (shareable) pages, not private.
+
+**Memory map of memcen3-1203-0631 (diagnostics, street save, 100 s in; committed MB / MB in memory, one page in 16 sampled)** [seen]:
+
+| Kind | Committed | In memory | Whose |
+|---|---|---|---|
+| the title's heaps (private, console addresses) | 3,069 | 1,609 | title |
+| views of the title's pages (mapped, console addresses) | 9,118 | 3,648 | title |
+| process heap segments | 1,706 | 1,652 | ours and the runtime's |
+| windows of title memory, 4 MiB allocations | 87 | 75 | ours |
+| write-combined (buffers shared with the card) | 10,800 | 5,542 | ours and the driver's mirror |
+| other private allocations of 1 MB and more | 3,802 | 3,682 | ours and the driver's |
+| files and other mappings at host addresses | 9,906 | 5,492 | driver cache files, our pipeline library, other views (not split yet) |
+| programs and libraries | 673 | 255 | |
+
+Write-combined by block size [seen]: 456 of 8 MiB 3,556 MB; 48 of 64 MiB 3,072; 63 of 32 MiB 1,988; 1 of 1 GiB 1,024; the 32 and 64 MiB ones are largely the driver's commit mirror of card allocations (probe-wc, 30/11: committed, little touched). Private non-write-combined: 3 of 1 GiB 1,707 MB (the driver's reservations for pipelines and list memory, nearly all touched), 87 of 8 MiB 687, 1 of 251.6, 1 of 174 (the title heap's CPU snapshot), 1 of 174 write-combined (its card-visible twin).
+
+**Our mapped buffers by maker (6,703 MB committed, 5,865 MB in memory)** [seen]:
+- host copies of title memory, card-visible PC memory ("card, mapped (block)", shadow.rs:778): 355 allocations 3,002 MB (2,933 in memory); 6,189 buffers and 4,120 MB made in them over the run, 3,495 copies 3,128 MB alive. This is the "3.4 GB of PC memory the card maps" (shared usage 3.4 to 3.8 GB in the same runs).
+- send memory (send.rs:213): 5 allocations 1,080 MB, 1,077 in memory. Launchers set VICTORY_FIRST_SEND_AHEAD=1 with VICTORY_FIRST_SEND_MB=1024: one 1 GiB buffer made and every page written at load, kept until 120 s after the last send over 48 MB [code]. A frame sends 16 to 25 MB [seen].
+- list scratch and uploads (mod.rs:407): 100 allocations 749 MB (400 in memory); host.rs:2249 610 MB (380); shadow.rs:7960 545 MB (545); texture staging texture.rs:2838 145 MB (70); host.rs:2199 137 MB (96); host.rs:10550 120 MB (120); gather.rs:215 109 MB (61).
+
+**Who is not ours to shrink** (other branch): title heaps 1.6 GB, title page views 3.6 GB in memory.
+
+Ranking and cuts: see the next lines of this section as they are built.
+
+**Budget (owner goal: no paging on a 32 GB PC).** A 32 GB PC has about 31.9 GB usable. Windows, a browser and a chat program take 6 to 8 GB in use (the player's PC: 27.7 of 31.9 GB with the game; this PC at rest: 12.2 GB committed before the game). Windows pages when available (free plus standby) falls under about 2 GB, and the standby list is what keeps the title's files warm, so the number used here is: **working set of the game at most 16 GB and commit at most 18 GB**, which leaves 4 GB or more free beside 8 GB of other programs. Today: working set 17.6 to 19.8 GB, commit 19.4 to 21.4 GB [seen], so the gap to close is 2 to 4 GB of working set. A cut counts toward it only when it removes pages (a smaller allocation, one never touched); a page trimmed from the working set that the game reads again is paging and does not count.
+
+**Corrected budget (owner, 16 GB PC: no paging).** Windows and services take 3.5 to 4 GB of 16, so the whole process must fit in about 11 GB in use, and its commit in the commit limit (16 GB plus the default pagefile, about 19 to 20 GB) with Windows' own 4 GB beside it: about 15 GB of commit. Today 18 to 20 GB in use and 19.4 to 21.4 GB commit [seen]: 8 to 9 GB of memory and 5 to 6 GB of commit to remove. The commit is the harder limit: the driver charges commit for every byte it puts in the card's memory (probe, 30/11), so 8 GB of VRAM in use is 8 GB of commit however little of it is in RAM [seen in the memory map: 10.8 GB write-combined committed, 5.5 GB in memory]. The launcher says 24 GB as the line under which it warns, with the real numbers (19 GB of memory, 21 GB of commit).
+
+**Ranking toward 11 GB in use / 15 GB commit, our memory only (GB of memory in use; commit in brackets). [seen] number from the map, [code] read, [inf] inferred, "measure" a run names it.**
+
+| # | Block | Now | Question from scratch | Cut | Verdict |
+|---|---|---|---|---|---|
+| 1 | Card-visible host copies of title memory (shadow.rs:778) | 2.9 (3.0) | Must the bytes live in PC RAM? Only the CPU's compare and landing read them; the card reads them over the bus. A copy in card memory takes 0 of RAM but 3.1 GB of the card, which is full (8.7 of 11 GB, textures wait). | 2.9 only if the card can give 3.1 GB: not without a smaller picture | measure first: how many of the 3,495 copies the CPU reads after the first send (the `copied from` lines of copystat list them); the ones it never reads (card-only) can be card-resident and cost no RAM |
+| 2 | Driver's 1 GiB reservations (pipelines, list memory) | 1.7 (1.7) | 17,561 translations, pipelines are made and never let go; 0.16 MB each in the reservations (probe) | up to 1.0 by letting go pipelines idle for minutes (the library on disk remakes them) | measure: pipelines alive and idle seconds; a re-make is a hitch, so only idle over 5 min |
+| 3 | Send memory (send.rs:213), 1 GiB made ahead and written | 1.1 (1.1) | A frame sends 16 to 25 MB; the ahead memory only avoids first-send faults | 0.75 for 2 min after each large send; spare cap 768 to 256 saves up to 0.5 | built: `VICTORY_FIRST_SEND_LEAN`, `VICTORY_SEND_KEEP_MB`, off, counter "send memory" |
+| 4 | Process heap segments | 1.65 (1.7) | 665 MB in 58 blocks of 1 MiB and more, not traced (251.6, 82, 61, 48) | unknown, 0.3 to 0.6 | measure: a heap census by call site (not built) |
+| 5 | List scratch, uploads, shared CPU sides (mod.rs:407, host.rs:2249/2199/10550, shadow.rs:7960, gather.rs, texture staging) | 1.3 (2.1) | Upload memory is write-combined and written once per use; sized by the largest list ever, kept | 0.4 to 0.6 with caps by use (high-water per minute) | measure: high-water bytes in use against bytes held, per maker (the map has makers) |
+| 6 | Title heap snapshot, CPU 174 MB and card-visible 174 MB | 0.35 (0.35) | The CPU snapshot is for compares; the card twin for reads | 0.17 if one is dropped | the AGENTS 'one move per byte' rule; measure who reads the CPU one |
+| 7 | Driver and pipeline library files (mapped, clean) | 2.5 in the working set (4.9) | Clean file pages: Windows drops them without the pagefile | 0 paging cost; not a commit item | leave |
+| 8 | Commit of the card's mirror (write-combined 32 and 64 MiB blocks) | 0 of RAM (5.3 commit) | The driver charges commit per byte of card memory | only a smaller card footprint (textures, targets) | not ours |
+
+Sum of what is cuttable by our code with the evidence in hand: 1.2 to 1.6 GB (rows 3 to 6 and the safe part of 2), against 8 to 9 needed. The rest is rows 1 and 8, which need the card's memory or the title's, and the title's own 5.2 GB (heaps 1.6 + page views 3.6, claude/ram-title). A 16 GB PC with no paging is not reachable by trimming ours; it needs row 1 moved to the card for copies the CPU never reads, and the title's side lazily backed. Measure before building either.
+
+**Correction (3/12, claude/ram-32): the card-mapped blocks are not in RAM.** The map's "card, mapped (block)" allocations (shadow.rs:778, 3.0 GB, "in memory" 2.9 GB) are D3D12_HEAP_TYPE_GPU_UPLOAD blocks (resizable BAR, card memory the CPU maps). The walk's "in memory" bit is the page table's valid bit, which is also set for BAR pages. Proof from the same run (memcen3-1203-0631) [seen]: private working set by the counter is 9.64 GB, while the walk's private "in memory" sums to 12.5 GB; the 2.9 GB difference is exactly the BAR blocks. So of the 5.5 GB "write-combined in memory", about 2.9 GB is card memory, and it costs commit (3.0 GB, the driver's charge) and card memory, not RAM. Private RAM is 9.6 GB: title heaps 1.6, process heap 1.65, write-combined that is really in RAM about 2.2 (send memory 1.08, uploads and scratch), other private 3.7 (1 GiB driver reservations 1.7). Mapped working set is 9.9 GB: title page views 3.6, mapped files and views at host addresses 5.5, libraries 0.26; views of the same pages at two addresses count twice in the working set, so the physical total is lower than 19.5 GB by an amount not known yet. The earlier ranking row 1 ("2.9 GB card-visible copies in RAM") is therefore wrong for RAM; it stands for commit and card memory.
+
+## claude/ram-title: the title's own memory as we host it (3/12, ledger built, not run in the game)
+
+Marks: [seen] in a log of this tree, [code] read in the code, [probe] measured with a small program on this PC, [inf] inferred.
+
+Budget (owner, 3/12): no paging on a 16 GB PC. Windows takes 3.5 to 4 GB, so the whole process fits in about 11 GB in use, and its commit fits in RAM plus the default paging file. Today: 18.7 to 19.8 GB working set, 9.1 to 10.5 GB private, 20.3 to 21.4 GB commit [seen lm0, uswide, cfo1 mem.txt]. To remove: 8 to 9 GB in use. The title's share of it is the smaller part (below); the rest is ours (claude/ram-32).
+
+**Where the title's bytes are** [seen memcen3-1203-0631 and co2-ab3-1202-2034, diagnostics builds, committed / resident; resident is one page in sixteen asked of the working set]:
+
+| Block | Committed | Resident | Notes |
+|---|---|---|---|
+| the title's heaps (private, console addresses) | 3.07 GB | 1.6 GB | 1.4 GB commit charge that is not resident: untouched or sent to the pagefile |
+| views of the title's pages (mapped, console addresses) | 9.1 GB | 3.6 GB | pagefile-backed sections, committed when first mapped or written (code) |
+| mapped at host addresses (our whole-section windows, driver cache, pipeline library) | 9.9 to 10.4 GB | 5.5 to 5.7 GB | the windows show the same physical pages as the title's views, so the working set counts them twice [inf] |
+
+So the title's unique pages are somewhere between 5.5 and 9 GB committed and 3.6 to 5.7 GB resident; its heaps another 1.6 GB resident. The commit total (20 GB) is the private 9 to 10 GB plus about 10 GB of sections [inf, matches the sum]. The working set (19.8 GB) overstates RAM by the double-counted section pages; the task manager's "in use" is lower, but the player's 87 % is real.
+
+**What cannot be given back** [probe, PowerShell P/Invoke, 256 MB to 1 GB section made the way `make_section` makes it]: `VirtualFree(MEM_DECOMMIT)` on a view of a reserved pagefile section fails (error 87), at 64 KiB and at 128 MB; `VirtualAlloc(MEM_RESET)` on it returns the address and changes nothing (working set and free memory the same, content kept); `DiscardVirtualMemory` fails (158). A page of a section goes only when the section does (every view unmapped, handle closed). So there is no "decommit what the title freed" for the page pool; the lever is the size of the sections (`VICTORY_SECTION_MB`, 16 in the launcher today) and whether the title frees whole chunks. For the title's private heaps the real calls already pass through (decommit and reset work there).
+
+**The title asks nothing of the figures we give it**: `XMemGetWorkingSetStatistics` was never asked in the diagnostics logs (0 lines in memcen3, co2-ab3, wide1), the adapter's memory sizes are the console's and the title sizes by device type [code, `console.rs`]. So no pool of the title shrinks by telling it a smaller budget; the Series S type would, but it changes the assets (the picture), which is out of bounds.
+
+**Ranking toward the 8 to 9 GB** (title side only; GB are resident unless said; verdicts by the rule "refute first"):
+
+1. PC copy of GPU-only data in the page pool (textures streamed by DirectStorage, 2.1 GB alive on the card as host textures [seen memcen3], PC pages the same size or more) [inf]: up to 2 to 3 GB. Not buildable now: pages of a section cannot be dropped (probe), and the title may still read or partly rewrite them (the census says the title reads the page pool: 3.9 MB landed a frame). Needs (a) the ledger's numbers, (b) a proof that no title CPU read touches texture pages after the upload (static, with the decompiler; or a guard-fault probe in a diagnostics run), (c) a way to free: pages of such textures in sections of their own (a texture's pages in small sections the title's allocator unmaps). Measure first.
+2. Pages the title owns but shows in no view (committed, not mapped now) and pages it freed that sections still hold: the ledger prints both, and what 1, 4 and 16 MiB sections would give back of each. Prediction: small for freed (the title frees few), unknown for idle. Run decides; the switch to cut is `VICTORY_SECTION_MB` (exists) plus, for idle pages, a release rule that the title's allocator semantics must allow (a title that unmaps a page and maps it back later expects the bytes). Measure first.
+3. Commit not resident: 1.4 GB in the heaps and an unknown part of the 9 to 10 GB sections (commit is charged when a view is mapped, `commit_shown`, the whole view, not the touched pages). Lazy commit by a fault handler would cut commit by up to 4 to 5 GB [inf] and RAM by nothing; costs a fault (13 us) a first touch and a risk with every reader of ours that goes through title memory (`read_into`, the write watch, landing). No: RAM is the goal, commit stays inside RAM plus the default paging file (24 GB on this PC; the launcher checks it).
+4. Whole-section windows (host views over all committed pages, 5.5 GB in the working set): no RAM, only the working-set figure. Skip.
+5. DirectStorage staging: bounded at 256 MiB, buffers freed after a request [code]. Not a block.
+
+Not title side but the biggest of the 8 to 9 GB, for the owner's picture: write-combined blocks 5.5 GB resident of 10.8 committed, process heap 1.7, command allocators 1.7 (three 1 GiB reservations), shadow copies of title memory 2.8 GB alive (windows outside buffers 2.0) [seen memcen3]: these are claude/ram-32's.
+
+**Built (off): `VICTORY_RAM_LEDGER=1`** (`victory-hle/src/modules/xmem/ledger.rs`; release builds too, no diagnostics feature): from 60 s after the title's first physical pages, ten times, 30 s apart: the process and the PC (working set, commit, free, commit left); the title's physical pages (sections, reserved, committed, owned, shown by a view, owned and shown nowhere, freed and held, and what 1, 4 and 16 MiB sections would give back); the address space by eight classes with committed and resident (the files told from pagefile-backed mappings), and the title's private allocations with the most committed memory that is not resident. It changes nothing. **The one run needed**: a capture of the street save, PGO release, `VICTORY_RAM_LEDGER=1`, 5 minutes (so the ledger prints about eight times); read the "ram ledger" lines. With them the cuts of 1 and 2 are sized and chosen; before that a switch would be a guess.
+
+**Launcher check** (`scripts/setup.ps1`, step 8b): warns, before play, when the PC has under 20 GB of RAM or under 24 GB of RAM plus paging file, in plain words; the figures are the measured ones and move down as cuts land.
+
+**Built 3/12 (claude/ram-32): `VICTORY_MEM_CENSUS=1` (off, read once; release-like `quick --features ab` build; changes no behaviour), merged with the title's `VICTORY_RAM_LEDGER=1`.** One 5-minute street run answers the open rows (lines "memory census, ..." of target `victory_gpu::memcensus`, once a second except the walk, every 60 s on a thread of its own, about 0.5 s):
+- Row 1 and 6: "host copies by kind" (two-sided, BAR window, window, buffer, in place: copies and MB; read by the CPU ever, after 30 s of life, never read and over 30 s old), "host copies whose CPU side a site read" (12 sites of `shadow.rs`: verify, snapshots, copy back, compares, landing), "host copies of 64 MiB and more" (each with the sites that read it: the 174 MB heap) and "CPU reads of host copies' CPU sides per frame" by site, with the share in copies of 64 MiB and more.
+- Row 2: "host pipelines idle": alive, unbound for over 60, 300 and 900 s, and the 1 GiB private reservations' committed and valid MB at the last walk, with MB valid a pipeline.
+- Row 4: "large heap allocations by stack" (every live allocation of 1 MiB and more of the global allocator, by the first four return addresses as `victory.exe+RVA`, resolved with the run's PDB) and "heap": mimalloc's resident, committed and peak bytes. The release heap is mimalloc, not the system heap the diagnostics map measured.
+- Row 5: the send memory's peak out with submissions against what is held ("send memory" line), and per maker (upload, shared, card mapped, pool, with file:line) the allocations and committed MB in "address space walk, by holder", with the buffers and bytes made.
+- The write-combined commit: "address space walk, by holder" lists every allocation group with committed and valid MB: ours by maker and heap kind (a "card, mapped" holder is card memory through the BAR, not RAM), "write-combined, no maker" (the driver's, by block size), mapped files by name, the title's views, the 1 GiB reservations.

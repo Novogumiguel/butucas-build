@@ -34,6 +34,8 @@ use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
 
+mod ledger;
+
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: LazyLock<bool> = LazyLock::new(|| {
@@ -1063,6 +1065,8 @@ fn make_section(pages: usize) -> Option<Arc<Section>> {
         tracing::warn!(pages, %error, id = "E-HLE-XMEM-XMEMALLOCATEPHYSICALPAGES-FAILED", "XMemAllocatePhysicalPages failed");
         return None;
     }
+    // The memory ledger (`VICTORY_RAM_LEDGER=1`) starts with the first pages.
+    ledger::start();
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());

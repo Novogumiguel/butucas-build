@@ -40,6 +40,8 @@ mod copystat;
 #[cfg(windows)]
 mod copyskip;
 #[cfg(windows)]
+pub mod memcensus;
+#[cfg(windows)]
 mod declare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
@@ -93,7 +95,7 @@ mod keyicons;
 #[cfg(windows)]
 mod prompts;
 #[cfg(windows)]
-pub use keyicons::set_caps as set_key_caps;
+pub use keyicons::set_mouse as set_mouse_prompts;
 #[cfg(windows)]
 pub use prompts::{Device as PromptDevice, set_device as set_prompt_device};
 #[cfg(windows)]

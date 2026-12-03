@@ -8,7 +8,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $root
-$pt = (Get-UICulture).Name -like 'pt*'
+# Same rule as the panel: Windows' language or its regional format; VICTORY_PANEL_LANG=en (or pt) forces one.
+$pt = if ($env:VICTORY_PANEL_LANG) { $env:VICTORY_PANEL_LANG -eq 'pt' } else { 'pt' -in (Get-UICulture).TwoLetterISOLanguageName, (Get-Culture).TwoLetterISOLanguageName }
 $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
 function T([string]$p, [string]$e) { if ($pt) { $p } else { $e } }
 function Say([string]$m, [string]$c = 'Gray') { Write-Host $m -ForegroundColor $c }
@@ -197,6 +198,13 @@ else {
     if ($LASTEXITCODE -ne 0) { Say (T 'A compilacao falhou: leia o erro acima.' 'The build failed: read the error above.') 'Red'; $stop += (T 'compilacao' 'build') }
     else { Ok (T 'Compilado.' 'Built.') }
 }
+
+# 8b. Memory: the shared check (scripts/memcheck.ps1, also used by the panel). Warns only.
+. (Join-Path $PSScriptRoot 'memcheck.ps1')
+try {
+    $mem = Get-MemoryCheck
+    if ($mem.ok) { Ok ((T 'Memoria: ' 'Memory: ') + $mem.text) } else { Say $mem.text 'Yellow' }
+} catch { }
 
 # 9. The launcher.
 Say ''

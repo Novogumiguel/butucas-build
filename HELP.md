@@ -19,10 +19,11 @@ This project does not include the game and does not help get copies. Read [LEGAL
 - **NVIDIA files (DLSS)**: `nvidia-sdk\Streamline\bin\x64`; Folders tab, **Download NVIDIA files**.
 - Each `local.cmd` line looks like `@if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=D:\Games\my-copy"`. A variable already set in Windows wins over the file.
 
-## The five most common problems
+## The six most common problems
 
 1. **Button says FIX FOLDERS, or a folder is missing.** Folders tab: the orange line says what is missing. Game folder: the one with the game's executable, from the player's own copy. Title folder: must hold `title.toml` and `bcpack-tables.bin`. Use **Change...**.
 2. **Program files missing, `victory.exe` gone.** An antivirus may have quarantined it: restore it, or unzip the package again and check the zip's SHA-256 against the `.sha256` file.
 3. **"No NVIDIA RTX card found" or a driver error.** Only NVIDIA RTX cards work. Install or update the driver at https://www.nvidia.com/drivers and restart. With two cards, pick the NVIDIA one under Performance, Graphics card.
 4. **First start is slow or looks stuck.** The first start (and the first after a program or driver update) prepares shaders and can take several minutes. Do not close it.
 5. **Game closes, freezes, or the picture is dark or wrong.** **Restore defaults**, keep **Experimental** off, close other programs (low free memory makes the PC stall), check the Folders tab is all green, play again, then **Copy diagnostic** and paste it in the chat.
+6. **About 20 fps, or the CPU at 100 %.** Look at the strip over the tabs: "The title folder is incomplete" means some optimizations are off until the title folder is updated (**Copy diagnostic** lists the missing keys). Look at the RAM chip (under 16 GB is slow). Close the browser and other programs. In Task Manager, Performance, Memory, if "Committed" is near its limit, the system pagefile is too small: in Windows settings, Advanced system settings, Performance, Virtual memory, choose Windows-managed size on an SSD with free space, then restart.

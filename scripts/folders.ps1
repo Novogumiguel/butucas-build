@@ -102,6 +102,30 @@ function Mask([string]$s) {
     $s
 }
 # The text a helper (a person or an assistant) needs. No personal paths; $extra: lines the caller adds (the panel's choices).
+# The features on by default that need keys the title folder's title.toml lacks (scripts\title-facts.txt, shared with the layer's
+# own start-up check). Returns @{ name; keys } per feature; empty when the folder is fine or not readable yet (the folder
+# check says that). A switch VAR=value is met when VAR is unset in this process or equal.
+function Get-FactsGap {
+    $tf = Join-Path $PSScriptRoot 'title-facts.txt'
+    $folder = $script:Folders | Where-Object { $_.kind -eq 'title' } | Select-Object -First 1
+    $toml = if ($folder) { Join-Path (Folder-Value $folder) 'title.toml' }
+    if (-not (Test-Path -LiteralPath $tf) -or -not $toml -or -not (Test-Path -LiteralPath $toml)) { return @() }
+    $have = @{}
+    foreach ($l in [IO.File]::ReadLines($toml)) { if ($l -match '^\s*"?([A-Za-z0-9_.]+)"?\s*=') { $have[$Matches[1]] = $true } }
+    foreach ($l in [IO.File]::ReadLines($tf)) {
+        if ($l.StartsWith('#') -or -not $l.Trim()) { continue }
+        $f = $l -split '\|'
+        if ($f.Count -lt 6) { continue }
+        if ($f[1] -ne '-') {
+            $var, $val = $f[1] -split '=', 2
+            $cur = [Environment]::GetEnvironmentVariable($var)
+            if ($cur -and $cur -ne $val) { continue }
+        }
+        $miss = @($f[2] -split '\s+' | Where-Object { $_ -and -not $have.ContainsKey($_) })
+        if ($miss) { @{ name = $(if ($pt) { $f[3] } else { $f[4] }); keys = $miss } }
+    }
+}
+
 function Get-Diagnostic([string[]]$extra = @()) {
     $o = New-Object Collections.Generic.List[string]
     $pre = Join-Path $root 'target\release\PREBUILT'
@@ -122,6 +146,8 @@ function Get-Diagnostic([string[]]$extra = @()) {
         $o.Add("$($f.key): set=$(if ($set) { 'yes' } else { 'no (default)' }) valid=$(if ($c.ok) { 'yes' } else { 'NO' }) path=$(Mask $val)")
     }
     $o.Add("program: victory.exe present=" + $(if (Test-Path (Join-Path $root 'target\release\victory.exe')) { 'yes' } else { 'NO' }) + ", nvidia files present=" + $(if (Test-Path (Join-Path $root 'nvidia-sdk\Streamline\bin\x64\sl.dlss.dll')) { 'yes' } else { 'no' }))
+    $gap = @(Get-FactsGap)
+    $o.Add("title facts missing for default features: " + $(if ($gap) { ($gap | ForEach-Object { $_.keys -join ' ' }) -join ' ' } else { 'none' }))
     foreach ($l in $extra) { $o.Add($l) }
     if (Test-Path $script:RunLog) {
         $hit = @(Select-String -Path $script:RunLog -Pattern '\b(WARN|ERROR|PANIC)\b|panicked' -ErrorAction SilentlyContinue | ForEach-Object { $_.Line })

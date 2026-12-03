@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -160,6 +160,11 @@ pub(crate) struct Shadow {
     pub(crate) lazy: crate::lazy::Held,
     /// Its pieces, for the compare on the card.
     pub(crate) hot_pieces: crate::host::hot::Pieces,
+    /// The memory census (`VICTORY_MEM_CENSUS`): the sites that read the CPU side, as bits of [`crate::memcensus::SITES`], all
+    /// and after 30 s of the copy's life, and when it was made.
+    reads: AtomicU32,
+    late_reads: AtomicU32,
+    born: u64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1011,6 +1016,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
                 continue;
             }
             done += hi - lo;
+            shadow.note_read(0, hi - lo);
             // SAFETY: inside the mapping; nothing is in the air and the
             // submission lock is held.
             let held = unsafe { std::slice::from_raw_parts(shadow.data.add(lo - start).cast_const(), hi - lo) };
@@ -2605,7 +2611,10 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+                Some(before) => {
+                    shadow.note_read(1, to - from);
+                    (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to)
+                }
                 None => (0, 0, 0, 0, 0),
             }
         })
@@ -4870,7 +4879,23 @@ impl Shadow {
             hot_gone: AtomicBool::new(false),
             lazy: Default::default(),
             hot_pieces: Default::default(),
+            reads: AtomicU32::new(0),
+            late_reads: AtomicU32::new(0),
+            born: crate::host::moment(),
         }
+    }
+
+    /// The census: `n` bytes of the CPU side were read at `site` ([`crate::memcensus::SITES`]).
+    #[inline]
+    fn note_read(&self, site: usize, n: usize) {
+        if !crate::memcensus::on() {
+            return;
+        }
+        self.reads.fetch_or(1 << site, Ordering::Relaxed);
+        if crate::host::long_ago(self.born, 30_000, 0) {
+            self.late_reads.fetch_or(1 << site, Ordering::Relaxed);
+        }
+        crate::memcensus::read(site, n, self.len >= 64 << 20);
     }
 
     /// Notes every page as taken at [`FRESH_TAKEN`], before the copy is
@@ -5089,6 +5114,7 @@ impl Shadow {
                     let (lo, hi) = self.piece(piece);
                     let whole = from <= lo && hi <= to;
                     let (lo, hi) = (lo.max(from), hi.min(to));
+                    self.note_read(2, hi - lo);
                     // SAFETY: as below; `hi <= total`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(self.data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
@@ -5105,11 +5131,13 @@ impl Shadow {
             // then. The snapshot's memory stays where it is until the
             // range is done with (`copy_back_done`).
             let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
+            self.note_read(2, parts.iter().map(|&(a, b)| b.saturating_sub(a)).sum());
             Prep::note_snaps(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
             return;
         }
         for (from, to) in parts {
             if from < to {
+                self.note_read(2, to - from);
                 // SAFETY: the copy's mapping and the snapshot's allocation
                 // (`pooled`) both hold `total` bytes, and `to <= total`.
                 unsafe {
@@ -5176,6 +5204,7 @@ impl Shadow {
             // work for small ranges.
             let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
             for (at, n) in differing {
+                self.note_read(3, n);
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
@@ -5247,6 +5276,7 @@ impl Shadow {
         };
         now.clear();
         now.reserve(n);
+        self.note_read(4, n);
         // SAFETY: inside the copy's mapping (checked above), read into
         // room just reserved; the card may write the mapping meanwhile, and
         // each byte read is one it held at some moment.
@@ -5284,6 +5314,7 @@ impl Shadow {
     /// `from` on), as (offset, bytes) in order; compared on several threads
     /// when the range is big.
     fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
+        self.note_read(5, to.saturating_sub(from));
         let (start, data) = (self.start as usize, self.data as usize);
         let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
             let mut found = Vec::new();
@@ -6390,6 +6421,7 @@ impl Shadow {
         while at < to {
             let n = SAMPLE.min(to - at);
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
+                self.note_read(6, n);
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
                 // so these bytes are inside the copy's mapping.
                 let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
@@ -6452,6 +6484,7 @@ impl Shadow {
         while at < to {
             let n = (PAGE - at % PAGE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+            shadow.note_read(7, n);
             // SAFETY: inside the copy's mapping (`[start, end)`); only compared.
             let held = unsafe { std::slice::from_raw_parts(shadow.data.add(at - start).cast_const(), n) };
             if held != &title[..n] {
@@ -7014,6 +7047,7 @@ impl Shadow {
         if self.card.is_none() || at >= to {
             return Vec::new();
         }
+        self.note_read(11, to - at);
         // SAFETY: inside the mapping; the caller holds the submission lock,
         // under which it is written but for what is being landed.
         unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), to - at) }.to_vec()
@@ -7167,6 +7201,7 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
+        self.note_read(8, gpu.len());
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
         let Some(first) = first_difference(gpu, old) else {
             return 0;
@@ -7235,6 +7270,7 @@ impl Shadow {
         // range declared and not done with, which no refresh writes; what
         // does write it (the title's bytes put in under shader writes)
         // holds the lock held here.
+        self.note_read(8, gpu.len());
         let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
         let Some(first) = first_difference(gpu, held) else {
             return 0;
@@ -7380,6 +7416,7 @@ impl Shadow {
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
+            self.note_read(9, hi - lo);
             let merged =
                 unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
@@ -7419,7 +7456,10 @@ impl Shadow {
         // keeps out what else writes them. Title memory that is not there
         // is looked at again when the next flight that declared the range
         // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        {
+            self.note_read(10, n);
+            unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        }
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this
@@ -8595,6 +8635,94 @@ pub(crate) fn pretake_per_frame() {
             tracing::warn!(id = "E-GPU-PRETAKE-THREAD", "the pretake thread could not be started (VICTORY_PRETAKE)");
         }
     });
+}
+
+
+/// The memory census (`VICTORY_MEM_CENSUS`): host copies by kind, with who reads their CPU side. Kinds: "two-sided" (the
+/// CPU side in the PC's memory, the card side in the card's), "BAR window" (card memory the CPU maps: commit, not RAM),
+/// "in place" (no copy), "window", "buffer" (the copy is PC memory the card reads over the bus).
+pub(crate) fn census_lines() -> Vec<String> {
+    let mut all: Vec<Arc<Shadow>> = Vec::new();
+    all.extend(BUFFERS.read().unwrap_or_else(|e| e.into_inner()).values().filter_map(|e| e.shadow.clone()));
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.values().map(|(s, _)| s.clone()));
+    all.sort_unstable_by_key(|s| Arc::as_ptr(s) as usize);
+    all.dedup_by_key(|s| Arc::as_ptr(s) as usize);
+    let kind = |s: &Shadow| -> &'static str {
+        if s.place.is_some() {
+            "in place"
+        } else if s.card.is_some() {
+            "two-sided"
+        } else if s.mapped {
+            "BAR window"
+        } else if s.window {
+            "window"
+        } else {
+            "buffer"
+        }
+    };
+    // kind -> (copies, bytes, read ever (copies, bytes), read after 30 s (copies, bytes), never read and older than 30 s (copies, bytes))
+    #[derive(Default)]
+    struct Row {
+        n: u64,
+        bytes: u64,
+        read: (u64, u64),
+        late: (u64, u64),
+        quiet: (u64, u64),
+    }
+    let mut rows: std::collections::BTreeMap<&str, Row> = Default::default();
+    let mut by_site = [(0u64, 0u64); 12];
+    let mut big = Vec::new();
+    for s in &all {
+        let row = rows.entry(kind(s)).or_default();
+        let (reads, late) = (s.reads.load(Ordering::Relaxed), s.late_reads.load(Ordering::Relaxed));
+        let old = crate::host::long_ago(s.born, 30_000, 0);
+        row.n += 1;
+        row.bytes += s.len;
+        if reads != 0 {
+            row.read.0 += 1;
+            row.read.1 += s.len;
+        }
+        if late != 0 {
+            row.late.0 += 1;
+            row.late.1 += s.len;
+        }
+        if old && reads == 0 {
+            row.quiet.0 += 1;
+            row.quiet.1 += s.len;
+        }
+        for (i, site) in by_site.iter_mut().enumerate() {
+            if reads & 1 << i != 0 {
+                site.0 += 1;
+                site.1 += s.len;
+            }
+        }
+        if s.len >= 64 << 20 {
+            let names: Vec<&str> = (0..12).filter(|i| reads & 1 << i != 0).map(|i| crate::memcensus::SITES[i]).collect();
+            big.push(format!("{:#x}+{} MB {}: read by [{}]", s.start, s.len >> 20, kind(s), names.join(", ")));
+        }
+    }
+    let mb = |b: u64| b >> 20;
+    let kinds: Vec<String> = rows
+        .iter()
+        .map(|(k, r)| {
+            format!(
+                "{k}: {} copies {} MB, read by the CPU ever {} ({} MB), after 30 s of life {} ({} MB), never read and over 30 s old {} ({} MB)",
+                r.n, mb(r.bytes), r.read.0, mb(r.read.1), r.late.0, mb(r.late.1), r.quiet.0, mb(r.quiet.1)
+            )
+        })
+        .collect();
+    let sites: Vec<String> = by_site
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.0 > 0)
+        .map(|(i, s)| format!("{}: {} copies {} MB", crate::memcensus::SITES[i], s.0, mb(s.1)))
+        .collect();
+    vec![
+        format!("host copies by kind: {}", kinds.join("; ")),
+        format!("host copies whose CPU side a site read, ever: {}", sites.join("; ")),
+        format!("host copies of 64 MiB and more: {}", big.join("; ")),
+    ]
 }
 
 /// For the write-behind pump: each window copy of title memory once, cloned

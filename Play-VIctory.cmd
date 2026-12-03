@@ -133,6 +133,7 @@ if "%VICTORY_BVH_BUILDER%"=="1" if not defined VICTORY_BVH_FAULTS_ALL set "VICTO
 if not defined VICTORY_THIN set "VICTORY_THIN=1"
 rem VICTORY_FOUND_KEEP: the threads keep what they found of the buffer map when a buffer is made or a copy comes (ported from VIctory-Fast; in-run A/B -0.55 ms).
 if not defined VICTORY_FOUND_KEEP set "VICTORY_FOUND_KEEP=1"
+rem Controls: a choice the player made (launcher Controles tab or F1 menu, in %LOCALAPPDATA%\victory\controls.txt) wins over the next four defaults and VICTORY_KEY_<CONTROL>.
 rem VICTORY_PROMPTS: the button prompts follow the device last used (auto), or are fixed: xbox, ps, keys.
 if not defined VICTORY_PROMPTS set "VICTORY_PROMPTS=auto"
 rem VICTORY_MOUSE: the mouse looks (right stick), left/right/middle = RT/LT/R3, wheel = d-pad up/down, and the window holds the cursor

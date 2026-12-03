@@ -124,6 +124,10 @@ pub(super) fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        crate::memcensus::tick(frames);
+        if let Some(line) = send::lean_line(frames) {
+            tracing::info!("{line}");
+        }
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(

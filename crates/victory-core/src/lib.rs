@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod errid;
+pub mod facts;
 pub mod logging;
 pub mod policy;
 pub mod r2gap;

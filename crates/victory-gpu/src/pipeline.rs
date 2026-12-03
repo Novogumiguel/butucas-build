@@ -786,7 +786,14 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let ready = make::ready(&pipeline(this).host);
+    if let Some(stamp) = ready.and_then(|h| h.stamp.as_ref()) {
+        let now = crate::memcensus::seconds();
+        if stamp.load(std::sync::atomic::Ordering::Relaxed) != now {
+            stamp.store(now, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    ready
 }
 
 /// Whether `this` will never have a host pipeline: refused, or never asked for.

@@ -2,18 +2,21 @@
 
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-/// The key cap each pad control's icon shows, by the pad control's name
-/// (`LB`, `A`, ...): set once by the input module.
-static CAPS: std::sync::OnceLock<Vec<(&'static str, String)>> = std::sync::OnceLock::new();
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// See [`CAPS`].
-pub fn set_caps(caps: Vec<(&'static str, String)>) {
-    let _ = CAPS.set(caps);
+/// Whether the mouse looks and shoots (`VICTORY_MOUSE=1`): its prompts then show the mouse
+/// for the controls it works. Set once by the input module.
+static MOUSE: AtomicBool = AtomicBool::new(false);
+
+/// See [`MOUSE`].
+pub fn set_mouse(on: bool) {
+    MOUSE.store(on, Ordering::Relaxed);
 }
 
-/// The key cap's label for the pad control `control` (`LB`, `A`, ...).
+/// The key cap's label for the pad control `control` (`LB`, `A`, ...), from the keys in use now
+/// ([`crate::keybinds`]), so a key changed in the menu shows in the next frame's prompts.
 pub(crate) fn cap(control: &str) -> Option<String> {
-    CAPS.get()?.iter().find(|c| c.0 == control).map(|c| c.1.clone())
+    crate::keybinds::prompt_cap(control, MOUSE.load(Ordering::Relaxed))
 }
 
 /// A title texture's first detiled level, `pitch` bytes a row: what the
