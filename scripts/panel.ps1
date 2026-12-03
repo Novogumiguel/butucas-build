@@ -19,6 +19,8 @@ function T([string]$a, [string]$b) { if ($pt) { $a } else { $b } }
 # --- the PC
 $cards = @(Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI*' } | ForEach-Object { $_.Name })
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -ErrorAction SilentlyContinue).HwSchMode -eq 2
+# A release package has no NGX linked: DLSS goes through Streamline for every console.
+$prebuilt = Test-Path (Join-Path $root 'target\release\PREBUILT')
 $sdk = @((Join-Path $root 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $home_ 'nvidia-sdk\Streamline\bin\x64')) |
     Where-Object { Test-Path (Join-Path $_ 'sl.dlss.dll') } | Select-Object -First 1
 function Local([string]$name) {
@@ -235,6 +237,9 @@ function Vars {
             # (without frame generation Streamline has to be shown the presents, or it says it saw none)
             if ($now.fg -ne '0') { $e.VICTORY_FRAMEGEN = '1'; $e.VICTORY_FRAMEGEN_X = $now.fg } else { $e.VICTORY_STREAMLINE_PRESENT = '1' }
         }
+    } elseif ($prebuilt -and $now.dlss -ne 'off') {
+        $e.VICTORY_DLSS = '1'; $e.VICTORY_DLSS_MODE = $now.dlss
+        if ($sdk) { $e.VICTORY_STREAMLINE_DIR = $sdk }
     } elseif ($now.dlss -ne 'off') {
         $e.VICTORY_DLSS = 'ngx'; $e.VICTORY_DLSS_MODE = $now.dlss
         if ($now.fg -ne '0') { $e.VICTORY_FRAME_GEN = '1'; $e.VICTORY_FRAME_GEN_FRAMES = "$([int]$now.fg - 1)"; $e.VICTORY_FRAME_GEN_UI = $now.fgui }
@@ -424,7 +429,7 @@ function Update {
     if ($now.console -eq 'series-x') { $w += (T 'O Series X é experimental nesta linha.' 'Series X is experimental on this line.') }
     if ($now.rt -ne '0') { $w += (T 'Ray tracing ainda não funciona direito.' 'Ray tracing does not work properly yet.') }
     if ($now.tudo) { $w += (T 'O conjunto não rodado está ligado: um defeito pode vir de qualquer item dele.' 'The not-yet-run set is on: a fault may come from any item in it.') }
-    if ($now.console -eq 'series-x' -and $now.dlss -ne 'off' -and -not $sdk) { $w += (T 'Os arquivos da NVIDIA (70 MB) serão baixados antes.' 'NVIDIA''s files (70 MB) will be fetched first.') }
+    if (($now.console -eq 'series-x' -or $prebuilt) -and $now.dlss -ne 'off' -and -not $sdk) { $w += (T 'Os arquivos da NVIDIA (70 MB) serão baixados antes.' 'NVIDIA''s files (70 MB) will be fetched first.') }
     $ui.Warn.Text = $w -join ' '
     $ui.Warn.Visibility = if ($w) { 'Visible' } else { 'Collapsed' }
 }
@@ -548,7 +553,7 @@ function Start-Game {
     $lines = @('@echo off', 'chcp 65001 >nul', 'title Butuca''s Build')
     if ($env:VICTORY_RUNNER) { $lines += 'set "VICTORY_RUNNER=' + $env:VICTORY_RUNNER + '"' }
     foreach ($kv in (Vars).GetEnumerator()) { $lines += 'set "' + $kv.Key + '=' + $kv.Value + '"' }
-    if ($now.console -eq 'series-x' -and $now.dlss -ne 'off' -and -not $sdk) {
+    if (($now.console -eq 'series-x' -or $prebuilt) -and $now.dlss -ne 'off' -and -not $sdk) {
         $lines += 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + "$root\scripts\get-nvidia-sdks.ps1" + '"'
         $lines += 'set "VICTORY_STREAMLINE_DIR=' + "$root\nvidia-sdk\Streamline\bin\x64" + '"'
     }

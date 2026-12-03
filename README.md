@@ -14,11 +14,14 @@ console shaders are recompiled to DXIL. Written in Rust.
 
 You need: Windows 11, an **NVIDIA RTX** card with a current driver, and **your own, lawfully obtained** copy of the title.
 
-1. Download this repository (green **Code** button, then **Download ZIP**, and unzip it) or `git clone` it.
-2. Double-click [`START-HERE.cmd`](START-HERE.cmd). It checks each requirement and says in plain words what is missing. It offers to
-   install Rust and the Visual Studio C++ tools with `winget` (it asks first), fetches NVIDIA's DLSS files from NVIDIA, asks for the
-   folder of your copy, builds the program (10 to 30 minutes the first time, seconds after) and opens the launcher.
+1. Download the latest zip from [Releases](https://github.com/lennix1337/butucas-build/releases/latest) and unzip it. The program is already built: no Rust, no build.
+2. Double-click [`START-HERE.cmd`](START-HERE.cmd). It checks each requirement and says in plain words what is missing, fetches
+   NVIDIA's run-time files from NVIDIA (asks first, about 70 MB), asks for the folder of your copy and opens the launcher panel ([`Launcher.cmd`](Launcher.cmd)).
+   Yes, it is the same panel: it is how you play from then on. The release uses DLSS through NVIDIA's Streamline files, which
+   it downloads from NVIDIA (the program itself holds no NVIDIA code).
 3. In the launcher, press **PLAY**. Run `START-HERE.cmd` again any time: it only does what is still missing.
+
+To build the exe yourself instead, see [Building the exe](#building-the-exe): `START-HERE.cmd` also does that in a source checkout.
 
 One step is yours alone: the **title folder** (`VICTORY_TITLE_DIR`), a folder of facts about your copy (`title.toml`,
 `bcpack-tables.bin`). It is made from your own copy, it is not in this repository and it is not handed out, and this repository has no
@@ -28,11 +31,14 @@ tool that makes it. Without it the title does not get into the world and the lau
 
 Você precisa de: Windows 11, uma placa **NVIDIA RTX** com driver atual e a **sua própria cópia, obtida legalmente**, do jogo.
 
-1. Baixe este repositório (botão verde **Code**, depois **Download ZIP**, e descompacte) ou use `git clone`.
-2. Dê dois cliques em [`COMECE-AQUI.cmd`](COMECE-AQUI.cmd). Ele confere cada requisito e diz com palavras simples o que falta.
-   Ele oferece instalar o Rust e as ferramentas C++ do Visual Studio pelo `winget` (pergunta antes), baixa os arquivos DLSS da NVIDIA,
-   pede a pasta da sua cópia, compila o programa (de 10 a 30 minutos na primeira vez, segundos depois) e abre o launcher.
+1. Baixe o zip mais recente em [Releases](https://github.com/lennix1337/butucas-build/releases/latest) e descompacte. O programa já vem compilado: sem Rust, sem compilar.
+2. Dê dois cliques em [`COMECE-AQUI.cmd`](COMECE-AQUI.cmd). Ele confere cada requisito e diz com palavras simples o que falta,
+   baixa os arquivos de execução da NVIDIA, pede a pasta da sua cópia e abre o painel do launcher ([`Launcher.cmd`](Launcher.cmd)).
+   Sim, é o mesmo painel: é por ele que você joga daí em diante. A versão de lançamento usa o DLSS pelos arquivos Streamline da NVIDIA,
+   que ele baixa da NVIDIA (o programa em si não tem código da NVIDIA).
 3. No launcher, aperte **JOGAR**. Rode o `COMECE-AQUI.cmd` de novo quando quiser: ele só faz o que ainda falta.
+
+Para compilar você mesmo, veja [Building the exe](#building-the-exe): num checkout do código-fonte, o `COMECE-AQUI.cmd` também faz isso.
 
 Um passo é só seu: a **pasta do título** (`VICTORY_TITLE_DIR`), uma pasta de fatos sobre a sua cópia (`title.toml`,
 `bcpack-tables.bin`). Ela é feita a partir da sua própria cópia, não está neste repositório, não é distribuída, e este repositório
@@ -102,7 +108,7 @@ your own copy and is not handed out.
 
 ## Building the exe
 
-Windows 11 x64, [Rust](https://rustup.rs) (the toolchain is pinned), Visual Studio Build Tools with "Desktop development with C++".
+Only for building from source (a checkout of this repository; `START-HERE.cmd` does these steps for you). Windows 11 x64, [Rust](https://rustup.rs) (the toolchain is pinned), Visual Studio Build Tools with "Desktop development with C++".
 
 ```powershell
 git clone https://github.com/lennix1337/butucas-build

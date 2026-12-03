@@ -6,7 +6,7 @@ interoperability, graphics and shader recompilation.
 
 **What is not here.** No game, and no part of one: no executable, code, shader, texture, model, sound, text, save or
 screenshot. No console firmware, keys or development kit files. No vendor SDK or DLL: NVIDIA's files come from NVIDIA, under
-its licences. The rule and how it is enforced: [docs/asset-policy.md](docs/asset-policy.md). There is no exception: what a title's files
+its licences. The released program is built without NVIDIA's SDK and holds no NVIDIA code; the player downloads NVIDIA's files from NVIDIA. The rule and how it is enforced: [docs/asset-policy.md](docs/asset-policy.md). There is no exception: what a title's files
 hold, tables included, stays in a folder of the user's.
 
 **What you need.** A copy you obtained lawfully, on hardware you own. This project does not offer, host, link to or help to

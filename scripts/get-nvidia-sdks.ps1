@@ -138,6 +138,12 @@ if (-not $missing) {
 }
 $still = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
 if ($still) { throw "Not there after all: $($still -join ', ')" }
+# Streamline's own advice before loading a DLL: each one must be signed by NVIDIA.
+$bad = @($dlls | Where-Object {
+    $s = Get-AuthenticodeSignature (Join-Path $bin $_)
+    $s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'NVIDIA'
+})
+if ($bad) { throw "Not signed by NVIDIA: $($bad -join ', ')" }
 Write-Host "  licences: $(Join-Path $sl 'license.txt') (Streamline) and the *.license.txt files in $bin (DLSS, Reflex)"
 Write-Host ''
 Write-Host 'Done. They are used from the next start.'

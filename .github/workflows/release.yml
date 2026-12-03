@@ -1,0 +1,91 @@
+name: Release
+
+# A tag v* builds the exe and publishes one zip a player can unpack and use, with no Rust and no build.
+# workflow_dispatch builds and packs the same zip as a run artifact, and publishes nothing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # The version and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      # No NVIDIA SDK is fetched or linked: DLSS runs through Streamline, which the player downloads from NVIDIA
+      # and the program loads at run time (VICTORY_DLSS=1).
+      # The plain release profile of Cargo.toml, as the tree builds it: no target-cpu, the program checks the CPU at start.
+      - name: Build
+        env:
+          VICTORY_DLSS_SDK: ''
+        run: |
+          test ! -e third_party/dlss
+          cargo build --release --locked -p victory
+      # A release must never carry NVIDIA's NGX code: the exe (and its pdb, which names what was linked) has none of its symbols.
+      - name: No NVIDIA SDK in the exe
+        run: |
+          for f in target/release/victory.exe target/release/victory.pdb; do
+            if grep -a -q 'NVSDK_NGX_D3D12_' "$f"; then echo "$f holds NVIDIA NGX symbols"; exit 1; fi
+          done
+      - name: Pack
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag="$GITHUB_REF_NAME"; else tag="dev-${GITHUB_SHA::7}"; fi
+          name="butucas-build-$tag-windows-x64"
+          rm -rf stage && mkdir -p "stage/$name/target/release"
+          # The tree of the tag, as it goes to the public repository (.gitattributes: export-ignore).
+          git archive HEAD | tar -x -C "stage/$name"
+          cp target/release/victory.exe target/release/victory.pdb "stage/$name/target/release/"
+          printf 'tag=%s\ncommit=%s\n' "$tag" "$GITHUB_SHA" > "stage/$name/target/release/PREBUILT"
+          mkdir -p dist
+          # Windows' own bsdtar (the Git one is GNU tar and cannot write zip).
+          "$SYSTEMROOT/System32/tar.exe" -a -c -f "dist/$name.zip" -C stage "$name"
+          (cd dist && sha256sum "$name.zip" > "$name.zip.sha256")
+          cat "dist/$name.zip.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-zip
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-zip
+          path: dist
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<'EOF'
+          Butuca's Build: an Xbox Series title's own code on Windows, on an NVIDIA RTX card, from files you supply. This zip has the program already built.
+
+          DLSS runs through NVIDIA's Streamline files, which `COMECE-AQUI.cmd` downloads from NVIDIA (the program holds no NVIDIA code).
+
+          **Start:** unzip, double-click `COMECE-AQUI.cmd` (or `START-HERE.cmd`). It checks Windows, the driver and NVIDIA's run-time files, asks for your folders and opens the launcher panel (`Launcher.cmd`), which is how you play from then on. You need an NVIDIA RTX card and your own, lawfully obtained copy of the title.
+
+          **Começar:** descompacte e dê dois cliques em `COMECE-AQUI.cmd`. Ele abre o launcher; é por ele que você joga depois.
+
+          No game, and no NVIDIA file, is in this zip. Read [LEGAL.md](https://github.com/${{ github.repository }}/blob/main/LEGAL.md). Not affiliated with any publisher, console or graphics card maker.
+
+          More: [README](https://github.com/${{ github.repository }}#readme). SHA-256 is in the `.sha256` file.
+          EOF
+          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-file notes.md

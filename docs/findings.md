@@ -3277,3 +3277,22 @@ Method: `victory replay` of rec1203/capture-2 and rec1202/capture-3 (quick-diag,
 | lm0-1203 | off | 18.02 / 25.77 | 16.76 / 18.08 | 17.69 / 25.46 |
 
 The card's gain of the replay holds live: -1.15 ms busy at p50, -1.08 at p95. The screen did not follow: the frame is held by our CPU side (CPU busy above card busy in both), and lm1's CPU side was 1.2 ms slower at p50, which the switch cannot cause (it changes only the card's code); lm1 ran first, so a colder start or the scene's spread between separate runs is the likely reading, not proven. The switch stays off: it is not exact (0 times inf or NaN gives NaN, not 0). An exact form that keeps the gain is being built (VICTORY_LEGACY_MUL_EXACT).
+
+
+### Range test for the steps' refusals, model only (claude/prep-lane, 3/12)
+
+The model gained two verdicts per group (host/prep.rs): `ranged` (the two refusals about steps that write title memory become a range test: the destinations of the title buffer copies of one group against the refresh spans of the other, both ways; a step of ours that may write anywhere, `Step::Run`, always refuses) and `ceiling` (those refusals gone; a wait, a present, refreshes to come and reads stay). Two new lines of the frame log: "prep model, range test" and "prep model, ceiling". Arithmetic from wd4-1203-1203-1020 (11.3 groups a frame, 4.8 admitted, 3.3 + 3.2 refused by steps, sections head 1.16, asking 2.66, stale 0.62, refreshes 3.86, steps 2.52, declares 0.10, send 2.12): the chain that cannot overlap is 1.16 + 0.62 + 2.52 + 0.10 + 2.12 = 6.5 ms, the parallel part 6.5 ms. With every group admitted: 2 workers about max(6.5, (6.5 + 6.5) / 2) = 6.5 ms, 7.7 with the parallel parts 35 % dearer ((6.5 + 8.8) / 2); 3 workers 6.5 / 6.5. Against 13.0 serial and 11.9 with today's 4.8 admitted: a ceiling of 5 to 6 ms of line, estimated from section means (not measured by group). What the range test passes is not known until a model run gives the two new lines.
+
+
+### Range test: the run, and the CPU the lanes would take (claude/prep-lane, 3/12)
+
+Run prepr2-1203-1205 (release log filter lifted; quick ab build, `VICTORY_PREP_MODEL=1 VICTORY_PREP_OTHER_QUEUE=1`): 11.3 groups a frame; the range test admits 8.1 (the steps' refusals fall to 0.0 and 0.4, 2.6 read what the one before writes); the line 12.5 -> 10.9 ms with 2 workers (12.9 with the parallel parts 35 % dearer, a loss), 8.5 with 3 (10.1). The ceiling line is the same.
+
+CPU the lanes take, from the sections of that run (asking 2.46 + refreshes 4.13 = 6.6 ms a frame move off the submit thread; they are not new work). New work: the 35 % of the model's contention, 2.3 ms; the hand-overs, 11.3 groups x 4 gates x 0.05 ms = 2.3 ms; a parked wake instead of a spin up to 1.3 to 2.0 ms (the number findings has for a plain mutex wake). Sum 4.6 to 6.6 ms of a frame of 18.7 ms, 0.25 to 0.35 logical CPU; at 0.6 to 1.0 ms of frame per CPU taken (fcburn2) that is 0.15 to 0.35 ms. Threads: two new lane threads (`victory-prep-lane-N`, 3 workers means the submit thread and two more). They cannot be the `shadow::wide` helpers: a lane waits on tickets for the group before, and a wide helper that waits would stop the fork-join its own lane calls; the lanes call `wide` as any submitting thread does. Net prediction for 3 workers: 2.4 ms of line (dearer number) less 0.15 to 0.35 ms: about 2 ms, above the 1 ms bar; 2 workers dearer is a loss and is not built.
+
+The model now also refuses a group whose refreshes touch what the group before's shaders write (hazard 2, answered by refusal in place of virtual declares) and counts it with the reads; the dispatcher needs that, so the number it can have is read from one more model run before it is built.
+
+
+### Verdict (prepr3-1203-1209, 3/12): lane not built
+
+With hazard 2 refused, the range test admits 4.5 of 11.3 groups a frame (prepr2 without it: 8.1). Line 11.7 -> 11.2 ms with 2 workers (13.1 dearer), 9.6 with 3 (11.3 dearer): 0.4 ms at best, against 0.15 to 0.35 ms of CPU a frame for the lanes; net about 0.1 ms. Parked in tried.md. The only way back to the 8.1 is virtual declares (the refresh of k+1 skipping the ranges k's shaders will write, at T-B); that code is the hazard that guards the submission lock and its gain is a model number (2.4 ms of line before CPU), so it waits for a reason to measure it.

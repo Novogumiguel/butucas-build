@@ -51,8 +51,15 @@ else {
     $stop += 'NVIDIA RTX'
 }
 
+# A release zip carries target\release\PREBUILT and the built exe: no Rust, no C++ tools, no DLSS SDK and no build.
+# A source checkout has neither file and takes the whole path below.
+$exe = Join-Path $root 'target\release\victory.exe'
+$prebuilt = (Test-Path (Join-Path $root 'target\release\PREBUILT')) -and (Test-Path $exe)
+if ($prebuilt) { Ok (T 'Programa ja compilado (pacote de lancamento).' 'Program already built (release package).') }
+
 # 3. Rust (the toolchain version is pinned by rust-toolchain.toml; cargo fetches it on the first build)
-if (Get-Command cargo -ErrorAction SilentlyContinue) { Ok 'Rust (cargo)' }
+if ($prebuilt) { }
+elseif (Get-Command cargo -ErrorAction SilentlyContinue) { Ok 'Rust (cargo)' }
 else {
     Miss (T 'Falta o Rust (https://rustup.rs).' 'Rust is missing (https://rustup.rs).')
     if (Ask (T 'Instalar o Rust agora com o winget?' 'Install Rust now with winget?')) { [void](Install-With-Winget 'Rustlang.Rustup') }
@@ -62,7 +69,8 @@ else {
 # 4. Visual Studio Build Tools with the C++ workload (the linker)
 $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
 function Has-Cpp { (Test-Path $vswhere) -and [bool](& $vswhere -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) }
-if (Has-Cpp) { Ok 'Visual Studio Build Tools (C++)' }
+if ($prebuilt) { }
+elseif (Has-Cpp) { Ok 'Visual Studio Build Tools (C++)' }
 else {
     Miss (T 'Faltam as Ferramentas de Build do Visual Studio com "Desenvolvimento para desktop com C++" (https://visualstudio.microsoft.com/downloads, em "Ferramentas para Visual Studio").' 'Visual Studio Build Tools with "Desktop development with C++" is missing (https://visualstudio.microsoft.com/downloads, under "Tools for Visual Studio").')
     if (Ask (T 'Instalar agora com o winget? (grande, pede permissao de administrador)' 'Install now with winget? (large, asks for administrator rights)')) {
@@ -75,7 +83,8 @@ else {
 $sdk = if ($env:VICTORY_DLSS_SDK) { $env:VICTORY_DLSS_SDK } else { Join-Path $root 'third_party\dlss' }
 $sdkLib = Join-Path $sdk 'lib\Windows_x86_64\x64\nvsdk_ngx_d.lib'
 function Find-Bash { @("$env:ProgramFiles\Git\bin\bash.exe", "$pf86\Git\bin\bash.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1 }
-if (Test-Path $sdkLib) { Ok (T 'DLSS SDK da NVIDIA' 'NVIDIA DLSS SDK') }
+if ($prebuilt) { }
+elseif (Test-Path $sdkLib) { Ok (T 'DLSS SDK da NVIDIA' 'NVIDIA DLSS SDK') }
 else {
     Miss (T 'Faltam os arquivos do DLSS da NVIDIA para compilar (pequenos, vem do GitHub da NVIDIA, sob a licenca dela). Sem eles o jogo cai uns 50 s depois de abrir.' 'NVIDIA''s DLSS files for the build are missing (small, from NVIDIA''s GitHub, under its licence). Without them the title dies some 50 s in.')
     $bash = Find-Bash
@@ -157,9 +166,9 @@ else {
     if (-not ($title -and (Test-Path (Join-Path $title 'bcpack-tables.bin')))) { $stop += (T 'pasta do titulo' 'title folder') }
 }
 
-# 8. Build the exe unless it is newer than every source file.
-$exe = Join-Path $root 'target\release\victory.exe'
+# 8. Build the exe unless it came built (release package) or is newer than every source file.
 function Build-Stale {
+    if ($prebuilt) { return $false }
     if (-not (Test-Path $exe)) { return $true }
     $t = (Get-Item $exe).LastWriteTime
     $src = @(Get-ChildItem -Path (Join-Path $root 'crates'), (Join-Path $root 'apps') -Recurse -File -Include *.rs, *.toml, build.rs)

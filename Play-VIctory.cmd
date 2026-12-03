@@ -367,9 +367,13 @@ rem The threads the submitting thread waits for (the pool of refreshes, the land
 if not defined VICTORY_HELPER_PRIORITY set "VICTORY_HELPER_PRIORITY=1"
 rem NVIDIA DLSS serves the title's FSR upscaler, 960x540 up to 1920x1080, straight through NGX (needs scripts/dlss/fetch.sh before the build; VICTORY_DLSS=0: the title's FSR).
 rem VICTORY_DLSS=1 is the Streamline path instead (sl.interposer.dll in VICTORY_STREAMLINE_DIR; without it DLSS stays off and the title's FSR runs, some 7 ms of the frame slower).
+rem A release package (target\release\PREBUILT) has no NGX linked: DLSS goes through Streamline, loaded from NVIDIA's files at run time.
+if not defined VICTORY_DLSS if exist "%~dp0target\release\PREBUILT" set "VICTORY_DLSS=1"
 if not defined VICTORY_DLSS set "VICTORY_DLSS=ngx"
 rem Streamline (frame generation, Reflex): the copy scripts/streamline/fetch.sh put in third_party.
 if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0third_party\streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0third_party\streamline\bin\x64"
+rem Where Get-NVIDIA-DLSS.cmd / setup put NVIDIA's Streamline files (a source checkout's third_party copy wins).
+if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\Streamline\bin\x64"
 rem The loading set of the Kemerd fork (its PLAY.cmd 'fast'), on: frames over 250 ms in the first 120 s 32 -> 11 and over 100 ms 72 -> 49,
 rem time spent in frames over 100 ms 25.5 -> 16.6 s, worst 3.3 s -> 3.0 / 5.0 s (runs s-base, s-fast, s-mine; one run each, a build beside each).
 rem Not isolated one by one. VICTORY_DSTORAGE_PRIORITY=-1 (readers below normal) showed no effect of its own and stays off.

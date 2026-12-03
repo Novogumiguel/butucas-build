@@ -39,7 +39,7 @@
 //! flights of the group before. Both are described in the design; until they
 //! are written a group must not begin before the one before it was sent.
 
-use super::{HostList, blocked_by, join_ranges};
+use super::{HostList, Step, blocked_by, join_ranges, touches};
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -317,6 +317,12 @@ pub(crate) struct Group {
     /// The verdict with the rule of [`other_queue`] on whatever the switch says
     /// (the same as `why` when it is on): what the model replays for the ceiling.
     pub(crate) other: u8,
+    /// The verdict of `other` with the range test of [`ranges_apart`] in the place of the
+    /// two refusals about steps that write title memory.
+    pub(crate) ranged: u8,
+    /// The most the range test could give: the steps' refusals gone altogether (a wait, a
+    /// present, refreshes to come and reads of what the one before writes stay).
+    pub(crate) ceiling: u8,
     pub(crate) sec: [u64; SECS],
 }
 
@@ -327,6 +333,22 @@ struct Before {
     stop: usize,
     written: Vec<(usize, usize)>,
     steps: bool,
+    /// What the group's steps write of title memory that is known: the destinations of
+    /// its title buffer copies, joined. `run`: a step of ours that may write anywhere.
+    copy_dst: Vec<(usize, usize)>,
+    run: bool,
+    /// The title memory its asking and refreshes read (the spans of its refreshes), joined.
+    spans: Vec<(usize, usize)>,
+}
+
+/// Whether the asking and the refreshes of a group could be prepared beside the steps of
+/// the group before by what each names of title memory: the steps of one write no range
+/// the other asks or refreshes, and neither has a step that may write anywhere. A model
+/// test only (what is known at judge time: the copies' destinations and the refresh
+/// spans of the closed lists); nothing prepares beside anything on it.
+fn ranges_apart(a: &Before, b: &Before) -> bool {
+    let clear = |dst: &[(usize, usize)], spans: &[(usize, usize)]| dst.iter().all(|&(f, t)| !touches(spans, f, t));
+    !a.run && !b.run && clear(&b.copy_dst, &a.spans) && clear(&a.copy_dst, &b.spans)
 }
 
 struct Stream {
@@ -357,34 +379,71 @@ pub(crate) const STOP_VALUE: usize = 2;
 pub(crate) const STOP_FENCE: usize = 3;
 pub(crate) const STOP_OTHER: usize = 8;
 
-fn judge(before: Option<&Before>, queue: usize, stop: usize, runs: &[&HostList]) -> (Why, Why, Before) {
+fn judge(before: Option<&Before>, queue: usize, stop: usize, runs: &[&HostList]) -> ([Why; 4], Before) {
     let steps = runs.iter().any(|l| l.copy_or_run());
     let mut written = Vec::new();
     join_ranges(&mut written, runs.iter().flat_map(|l| l.written_ranges()));
-    let now = Before { queue, stop, written, steps };
+    let (mut copy_dst, mut spans, mut run) = (Vec::new(), Vec::new(), false);
+    for l in runs {
+        let d = l.deferred();
+        for step in d.copies.iter() {
+            match step {
+                &Step::Copy(dst, _, len) => copy_dst.push((dst, dst.saturating_add(len))),
+                Step::Run(_) => run = true,
+                _ => {}
+            }
+        }
+        spans.extend(super::summary::refresh_spans(&d.copies).into_iter().map(|(_, from, to)| (from, to)));
+    }
+    join_ranges(&mut copy_dst, []);
+    join_ranges(&mut spans, []);
+    let now = Before { queue, stop, written, steps, copy_dst, run, spans };
     let Some(before) = before else {
-        return (Why::None, Why::None, now);
+        return ([Why::None; 4], now);
     };
     // The tests that hold on any queue, then the queue itself.
-    let rest = if before.stop == STOP_VALUE || before.stop == STOP_FENCE {
+    let gate = if before.stop == STOP_VALUE || before.stop == STOP_FENCE {
         Why::Wait
     } else if before.stop == STOP_OTHER {
         Why::Other
     } else if runs.iter().any(|l| l.has_coming()) {
         Why::Coming
-    } else if steps {
-        Why::Steps
-    } else if before.steps {
-        Why::PrevSteps
-    } else if blocked_by(&before.written, runs, false).is_some() {
-        Why::Reads
     } else {
         Why::None
     };
+    let reads = |why: Why| if why == Why::None && blocked_by(&before.written, runs, false).is_some() { Why::Reads } else { why };
+    let by_steps = if steps {
+        Why::Steps
+    } else if before.steps {
+        Why::PrevSteps
+    } else {
+        Why::None
+    };
+    let rest = if gate != Why::None {
+        gate
+    } else if by_steps != Why::None {
+        by_steps
+    } else {
+        reads(Why::None)
+    };
+    // Hazard 2 of the lane (findings, "Two-stage submit lane"): a refresh of the group
+    // copies title memory over host copies that the group before's shaders are about to
+    // write, which a lane would answer with virtual declares; the model refuses it instead
+    // (counted with the reads), so what it admits needs nothing not written yet.
+    let refresh_over = now.spans.iter().any(|&(from, to)| touches(&before.written, from, to));
+    let reads2 = |why: Why| if why == Why::None && refresh_over { Why::Reads } else { reads(why) };
+    let ranged = if gate != Why::None {
+        gate
+    } else if by_steps != Why::None && !ranges_apart(before, &now) {
+        by_steps
+    } else {
+        reads2(Why::None)
+    };
+    let ceiling = reads2(gate);
     // `rest` is the verdict with the rule of [`other_queue`]; the strict one refuses
     // a group on another queue at once.
     let strict = if before.queue != queue { Why::Queue } else { rest };
-    (if other_queue() { rest } else { strict }, rest, now)
+    ([if other_queue() { rest } else { strict }, rest, ranged, ceiling], now)
 }
 
 /// Times the sections of one group's `submit`, with the verdict of the
@@ -405,11 +464,11 @@ impl Timer {
         // (The verdict is not timed: it is the model's own cost.)
         let why = {
             let mut stream = STREAM.lock().unwrap_or_else(|e| e.into_inner());
-            let (why, other, now) = judge(stream.before.as_ref(), queue, stop, runs);
+            let (why, now) = judge(stream.before.as_ref(), queue, stop, runs);
             stream.before = Some(now);
-            (why, other)
+            why
         };
-        let group = Group { why: why.0 as u8, other: why.1 as u8, sec: [0; SECS] };
+        let group = Group { why: why[0] as u8, other: why[1] as u8, ranged: why[2] as u8, ceiling: why[3] as u8, sec: [0; SECS] };
         Some(Timer { group, last: Instant::now() })
     }
 
@@ -549,6 +608,31 @@ pub(crate) fn line(frames: f64) {
         ms(o3),
         ms(o3c),
     );
+    // The same again with the range test of the steps' refusals, and the ceiling without them.
+    let verdicts: [(&str, fn(&Group) -> u8); 2] = [("range test", |g| g.ranged), ("ceiling, steps' refusals all gone", |g| g.ceiling)];
+    for (name, pick) in verdicts {
+        let mut n = [0u64; WHYS];
+        for g in &groups {
+            n[pick(g) as usize] += 1;
+        }
+        let [m2, m3] = [2, 3].map(|k| makespan_by(&groups, k, 1.0, pick));
+        let [m2c, m3c] = [2, 3].map(|k| makespan_by(&groups, k, CONTENTION, pick));
+        tracing::info!(
+            "prep model, {}: {:.1} admitted a frame; not admitted: {}; model: {:.1} -> {:.1} ms with 2 workers ({:.1} dearer), {:.1} with 3 ({:.1})",
+            name,
+            n[0] as f64 / frames,
+            (1..WHYS)
+                .filter(|&i| n[i] > 0)
+                .map(|i| format!("{:.1} {}", n[i] as f64 / frames, WHY_NAMES[i]))
+                .collect::<Vec<_>>()
+                .join(", "),
+            ms(k1),
+            ms(m2),
+            ms(m2c),
+            ms(m3),
+            ms(m3c),
+        );
+    }
     tracing::info!(
         "prep model sections, ms a frame: {}",
         (0..SECS).map(|i| format!("{} {:.2}", SEC_NAMES[i], ms(total[i]))).collect::<Vec<_>>().join("; ")
@@ -593,7 +677,7 @@ mod tests {
     use std::sync::Arc;
 
     fn group(why: Why, head: u64, ask: u64, refresh: u64, send: u64) -> Group {
-        let mut g = Group { why: why as u8, other: why as u8, sec: [0; SECS] };
+        let mut g = Group { why: why as u8, other: why as u8, ranged: why as u8, ceiling: why as u8, sec: [0; SECS] };
         g.sec[SEC_HEAD] = head;
         g.sec[SEC_ASK] = ask;
         g.sec[SEC_REFRESH] = refresh;
