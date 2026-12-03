@@ -510,6 +510,8 @@ fn timer_wait(d: Duration) {
 /// The counters of both arms, one line, since the start (logged with the
 /// frame rate): frames ready before the tick, after it, and the lateness of the
 /// frame's arrival and of the call to Present against the tick (p50, p95).
+/// Only the release frame-rate line calls it; a diagnostics build has its own lines.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
 pub(crate) fn pace_report() {
     for (arm, name) in ["off", "on"].iter().enumerate() {
         let h: Vec<Vec<u64>> = (0..2).map(|k| HIST[arm][k].iter().map(|n| n.load(Ordering::Relaxed)).collect()).collect();

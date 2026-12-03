@@ -5406,6 +5406,8 @@ mod late_line;
 mod marks_plan;
 
 /// The stats lines of the stack's switches (R2, store marks, async compute), for the release frame-rate line.
+/// A diagnostics build writes them from `Meter` instead.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
 pub(crate) fn switch_lines(frames: f64) {
     crate::native_r2::log(frames);
     if let Some(line) = crate::marks::line(frames) {
