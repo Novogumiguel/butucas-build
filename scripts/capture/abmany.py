@@ -45,7 +45,7 @@ def main():
         bits = int(m[2])
         v = {'mean': float(m[5]), 'p50': float(m[6]), 'p95': float(m[8]), 'draws': float(m[10])}
         if m[11]:
-            t = m[11].split()
+            t = m[11].split(';')[0].split()  # the groups; the per-thread list after ';' is for reading
             v.update((a, float(b)) for a, b in zip(t[::2], t[1::2]))
             v['cpu'] = sum(map(float, t[1::2]))
         v = v.get(what)

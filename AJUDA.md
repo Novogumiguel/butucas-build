@@ -1,0 +1,62 @@
+# AJUDA
+
+Guia para jogadores e para quem ajuda um jogador (uma pessoa ou uma IA como ChatGPT ou Claude). English: [HELP.md](HELP.md).
+
+Este projeto não inclui o jogo e não ajuda a conseguir cópias. Leia [LEGAL.md](LEGAL.md).
+
+## Para uma IA que está ajudando
+
+1. Peça ao jogador o **diagnóstico**: no launcher, aba **Pastas**, botão **Copiar diagnóstico**, e colar o texto na conversa. Se o painel não abre: rodar `COMECE-AQUI.cmd -Diagnostico` num Prompt de Comando aberto na pasta do programa. O texto já vem sem o nome de usuário do Windows.
+2. Compare o diagnóstico com a tabela de problemas abaixo. Cada linha diz o ajuste exato.
+3. Mude uma coisa por vez e peça para o jogador testar.
+
+**Nunca sugira:**
+
+- baixar, procurar ou compartilhar arquivos do jogo, cópias, dumps ou "a pasta do título" de outra pessoa. A pasta do título é feita a partir da cópia do próprio jogador, não é distribuída e este projeto não tem ferramenta que a gere. Se o jogador não a tem, a resposta é que o projeto não consegue fornecê-la;
+- enviar a pasta do título, `title.toml`, `bcpack-tables.bin`, arquivos `.dmp` ou o jogo a ninguém, nem em fóruns ou issues;
+- desligar o antivírus ou o Windows Defender por inteiro, ou executar programas de origem desconhecida;
+- editar `Play-VIctory.cmd` ou o código. Tudo o que um jogador precisa mudar está nos lugares abaixo;
+- ligar as opções da aba **Experimental** para "consertar" algo: elas podem piorar a imagem ou fechar o jogo.
+
+## Onde fica cada ajuste
+
+| O quê | Onde | Como mudar |
+|---|---|---|
+| Pasta do jogo, pasta do título, pasta de dados, pasta de cache | `local.cmd`, na pasta do programa (não vai para o Git). Chaves: `VICTORY_GAME_DIR`, `VICTORY_TITLE_DIR`, `VICTORY_DATA_DIR`, `VICTORY_CACHE_DIR` | Launcher, aba **Pastas**, botão **Trocar...** (ou **Voltar ao padrão**). Ou rodar `COMECE-AQUI.cmd` de novo: ele oferece trocar cada pasta |
+| Escolhas de imagem, desempenho e controles | `%LOCALAPPDATA%\victory\panel.json` | Launcher, abas **Imagem**, **Desempenho**, **Controles**. **Restaurar padrão** volta tudo. Apagar o `panel.json` também |
+| Variáveis de cada partida | `%LOCALAPPDATA%\victory\panel-launch.cmd` (reescrito a cada partida pelo painel) | Não edite: o painel refaz o arquivo |
+| Mensagens da última partida | `%LOCALAPPDATA%\victory\logs\last-run.log` | Launcher, aba **Pastas**, **Abrir pasta dos logs**. Cada partida apaga o log da anterior |
+| Mensagens da preparação de shaders | `<pasta de dados>\last-preload-auto.log` | Só se pedirem |
+| Arquivos da NVIDIA (DLSS) | `nvidia-sdk\Streamline\bin\x64` na pasta do programa | Aba **Pastas**, **Baixar arquivos da NVIDIA** |
+| Local de saves e caches | pasta de dados e pasta de cache (acima). Padrão: `%LOCALAPPDATA%\victory\data` e `...\cache` | aba **Pastas**. Trocar não move o que já existe: copie a pasta antiga para a nova antes |
+
+Em `local.cmd` cada linha tem a forma `@if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=D:\Jogos\minha-copia"`. Uma variável já definida no Windows vence a linha do arquivo.
+
+Variáveis `VICTORY_*` que importam a um jogador (o painel já escolhe todas; só mexa à mão se pedirem):
+
+| Variável | O que faz |
+|---|---|
+| `VICTORY_CONSOLE` | `series-s` (padrão, mais leve) ou `series-x` |
+| `VICTORY_DLSS`, `VICTORY_DLSS_MODE` | liga o DLSS e escolhe o modo (`performance`, `balanced`, `quality`, `dlaa`) |
+| `VICTORY_FRAME_INTERVAL_MS` | limite de FPS em milissegundos por quadro (16.667 = 60 FPS) |
+| `VICTORY_FULLSCREEN` | `1` tela cheia sem borda, `0` janela |
+| `VICTORY_HDR` | `1` liga o HDR (o HDR do Windows precisa estar ligado) |
+| `VICTORY_ADAPTER` | nome da placa de vídeo a usar, quando há mais de uma |
+| `VICTORY_LOD_SCALE` | distância de detalhe (`0.3` padrão, `1` cheio) |
+| `VICTORY_PRELOAD_AUTO=0` | não prepara os shaders antes de jogar (a primeira partida fica pior) |
+| `VICTORY_LOG_WINDOW=0` | não abre a janela de mensagens |
+
+## Os cinco problemas mais comuns
+
+| Sintoma | Causa e ajuste |
+|---|---|
+| O botão diz **ACERTAR PASTAS**, ou o programa diz que falta uma pasta | Aba **Pastas**: a linha em laranja diz o que falta. **Pasta do jogo**: a pasta com o executável do jogo, da cópia do próprio jogador. **Pasta do título**: deve ter `title.toml` e `bcpack-tables.bin`. Use **Trocar...** e escolha a pasta certa |
+| Aviso de que faltam arquivos do programa, ou `victory.exe` sumiu | O antivírus pode ter movido o arquivo para a quarentena. Restaure-o de lá, ou descompacte o zip de novo. Confira o SHA-256 do zip com o arquivo `.sha256` da página de download |
+| "Não achei uma placa NVIDIA RTX" ou erro de driver | O programa só roda em placa NVIDIA RTX. Instale ou atualize o driver em https://www.nvidia.com/drivers e reinicie o PC. Em PC com duas placas, escolha a NVIDIA em **Desempenho**, **Placa de vídeo** |
+| A primeira partida demora ou parece parada | Na primeira vez (e depois de atualizar o programa ou o driver) o programa prepara os shaders, o que pode levar vários minutos. Não feche a janela. As partidas seguintes começam bem mais rápido |
+| O jogo fecha sozinho, trava ou a imagem sai escura ou errada | 1) Painel: **Restaurar padrão** e deixe a aba **Experimental** toda desligada. 2) Feche outros programas: com pouca memória livre o PC engasga. 3) Abra a aba **Pastas** e confira se tudo está em verde. 4) Jogue de novo, depois **Copiar diagnóstico** e cole na conversa |
+
+## Mais
+
+- Pastas, painel e primeiros passos: [README.md](README.md), seção Começo rápido.
+- Dados do projeto e suas regras: [LEGAL.md](LEGAL.md) e [docs/asset-policy.md](docs/asset-policy.md).

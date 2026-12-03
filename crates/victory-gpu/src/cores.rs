@@ -522,7 +522,7 @@ pub(crate) fn keep_off_chain() {
     }
 }
 
-/// `VICTORY_BURN=<n>` (diagnostics builds; off by default, joins `VICTORY_AB`
+/// `VICTORY_BURN=<n>` (builds with the `ab` feature, which diagnostics builds have; off by default, joins `VICTORY_AB`
 /// as `VICTORY_BURN`): a probe of what a logical CPU is worth to the frame.
 /// `n` threads of ours (2 when the variable is not set and `VICTORY_AB` names
 /// it; at most 15) spin while it is on, each taking a logical CPU when the
@@ -533,7 +533,7 @@ pub(crate) fn keep_off_chain() {
 /// which no run has measured: the price of the CPU any design adds. The CPU
 /// the threads got is in [`burn_line`]. Off, the threads sleep and look again
 /// every 10 ms.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "ab")]
 fn burning() -> bool {
     static ASKED: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
     match *ASKED.get_or_init(|| match crate::ab::bit("VICTORY_BURN") {
@@ -548,7 +548,7 @@ fn burning() -> bool {
 /// `VICTORY_BURN_MORE` (joins `VICTORY_AB` as such, with `VICTORY_BURN=4`): the
 /// burning threads from the third on follow this switch instead, so that one
 /// run has the frame with none, two and four of them spinning.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "ab")]
 fn burning_at(index: u32) -> bool {
     match (index >= 2).then(|| crate::ab::bit("VICTORY_BURN_MORE")).flatten() {
         Some(bit) => crate::ab::on(bit),
@@ -557,7 +557,7 @@ fn burning_at(index: u32) -> bool {
 }
 
 /// How many threads [`burning`] spins on.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "ab")]
 fn burn_threads() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -567,13 +567,13 @@ fn burn_threads() -> u32 {
 }
 
 /// 100 ns units of CPU the burning threads got since the last [`burn_line`].
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "ab")]
 static BURNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The title presented (diagnostics builds): the first time, the threads of
 /// [`burning`] are started if it is ever to be on. They run as long as the
 /// process does and touch nothing of ours or the title's.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "ab")]
 pub(crate) fn burn_frame() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -591,7 +591,7 @@ pub(crate) fn burn_frame() {
 }
 
 /// One thread of [`burning`].
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "ab")]
 fn burn(index: u32) {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
@@ -627,7 +627,7 @@ fn burn(index: u32) {
 
 /// The CPU the threads of [`burning`] got, per frame, for the frame line;
 /// nothing when there are none.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "ab")]
 pub(crate) fn burn_line(frames: f64) {
     let n = burn_threads();
     if n == 0 {

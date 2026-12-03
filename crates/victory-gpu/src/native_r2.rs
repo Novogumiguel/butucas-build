@@ -396,11 +396,12 @@ pub(crate) fn log(frames: f64) {
     let (lo, hi) = (LO.load(Relaxed), HI.load(Relaxed));
     let placed = if ACTIVE.load(Relaxed) {
         format!(
-            "; placed on the card at {:#x}+{:#x}: {} buffers or windows in it, {:.1} fills or copies a frame done on the card ({:.3} MB a frame; {:.1} lists of fills and {:.1} chunk moves a frame, one barrier call a list, none inside the lists that read), {} title calls over it answered as done, {:.1} MB of it zeroed on decommits and releases",
+            "; placed on the card at {:#x}+{:#x}: {} buffers or windows in it, {:.1} fills or copies a frame done on the card ({:.1} more answered by one made before in the list, VICTORY_CARD_FILL_ONCE; {:.3} MB a frame; {:.1} lists of fills and {:.1} chunk moves a frame, one barrier call a list, none inside the lists that read), {} title calls over it answered as done, {:.1} MB of it zeroed on decommits and releases",
             BASE.load(Relaxed),
             SIZE.load(Relaxed),
             PLACED.load(Relaxed),
             CARD_FILLS.swap(0, Relaxed) as f64 / frames,
+            CARD_SAME.swap(0, Relaxed) as f64 / frames,
             CARD_BYTES.swap(0, Relaxed) as f64 / 1e6 / frames,
             CARD_LISTS.swap(0, Relaxed) as f64 / frames,
             CARD_CHUNKS.swap(0, Relaxed) as f64 / frames,
@@ -550,6 +551,12 @@ static ANSWERED: AtomicU64 = AtomicU64::new(0);
 static WIPED: AtomicU64 = AtomicU64::new(0);
 static CARD_FILLS: AtomicU64 = AtomicU64::new(0);
 static CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+static CARD_SAME: AtomicU64 = AtomicU64::new(0);
+
+/// A fill left out because the list made it already (`VICTORY_CARD_FILL_ONCE`).
+pub(crate) fn card_fill_same() {
+    CARD_SAME.fetch_add(1, Relaxed);
+}
 static CARD_LISTS: AtomicU64 = AtomicU64::new(0);
 static CARD_CHUNKS: AtomicU64 = AtomicU64::new(0);
 

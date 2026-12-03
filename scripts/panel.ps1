@@ -1,8 +1,10 @@
 ﻿# The launcher's panel (Launcher.cmd): pick picture, performance, controls and tests, press play.
 # It only sets VICTORY_... variables and starts Play-VIctory.cmd, whose defaults stand for everything not shown here.
-# Tabs: Imagem, Desempenho, Controles, Experimental (not proven here, amber), Diagnóstico.
+# Tabs: Imagem, Desempenho, Controles, Experimental (not proven here, amber), Diagnóstico, Pastas (the folders, changeable any time; help;
+# the diagnostic text to copy). The folders live in local.cmd (scripts\folders.ps1, shared with setup.ps1).
 # A dot after a value marks the panel's default; a row whose choice differs from it says so.
 # Choices are kept in %LOCALAPPDATA%\victory\panel.json; each start's variables are written to panel-launch.cmd beside it.
+# The game's messages go to %LOCALAPPDATA%\victory\logs\last-run.log (the run before it is not kept).
 #   panel.ps1 -Print                     writes the variables of the saved choices, against the launcher's defaults, and stops
 #   panel.ps1 -Print -Preset padrao -Set 'dlss=quality,fg=2'   the same, from a preset and overrides (saved choices ignored, nothing saved)
 #   panel.ps1 -Shot out.png [-Scale 2] [-OpenTab 3]   draws the panel's own window to a PNG (at 100 % or 200 %) and stops
@@ -21,20 +23,21 @@ $cards = @(Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -ErrorAction SilentlyContinue).HwSchMode -eq 2
 # A release package has no NGX linked: DLSS goes through Streamline for every console.
 $prebuilt = Test-Path (Join-Path $root 'target\release\PREBUILT')
-$sdk = @((Join-Path $root 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $home_ 'nvidia-sdk\Streamline\bin\x64')) |
-    Where-Object { Test-Path (Join-Path $_ 'sl.dlss.dll') } | Select-Object -First 1
-function Local([string]$name) {
-    $v = [Environment]::GetEnvironmentVariable($name)
-    if (-not $v -and (Test-Path "$root\local.cmd")) {
-        $m = [regex]::Match([IO.File]::ReadAllText("$root\local.cmd"), '(?im)set\s+"' + $name + '=([^"]*)"')
-        if ($m.Success) { $v = $m.Groups[1].Value }
-    }
-    $v
+. (Join-Path $PSScriptRoot 'folders.ps1')
+function Local([string]$name) { Local-Get $name }
+function Find-Sdk {
+    @((Join-Path $root 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $home_ 'nvidia-sdk\Streamline\bin\x64')) |
+        Where-Object { Test-Path (Join-Path $_ 'sl.dlss.dll') } | Select-Object -First 1
+}
+$sdk = Find-Sdk
+# A release package keeps data and cache under the player's profile; the launcher's own default is a developer's D: drive.
+if ($prebuilt -and -not ($Print -or $Preset -or $Set -or $Shot)) {
+    foreach ($f in $script:Folders) { if ($f.kind -in 'data', 'cache' -and -not (Local-Get $f.key)) { Local-Set $f.key (Folder-Default $f) } }
 }
 
 # --- the choices: id, tab, label, then value | name | what is known of it. The first value is the default, unless 'first' names another.
 # A note starting with '!' is amber: not proven here. One starting with '$' says what the choice costs in frame rate.
-# Tabs: 0 Imagem, 1 Desempenho, 2 Controles, 3 Experimental, 4 Diagnóstico.
+# Tabs: 0 Imagem, 1 Desempenho, 2 Controles, 3 Experimental, 4 Diagnóstico, 5 Pastas (not made of options).
 $options = @(
     @{ id = 'console'; tab = 0; label = (T 'Console' 'Console'); values = @(
         @('series-s', 'Series S', (T 'O perfil medido: o mais leve, cena em 1080p.' 'The measured profile: the lightest, a 1080p picture.')),
@@ -122,9 +125,38 @@ $options = @(
     @{ id = 'log'; tab = 4; label = (T 'Janela de log' 'Log window'); values = @(
         @('1', (T 'Mostrar' 'Show'), (T 'Terminal com cores: FPS e avisos ao vivo.' 'A coloured terminal: frame rate and warnings.')), @('0', (T 'Minimizada' 'Minimised'), (T 'O terminal abre minimizado.' 'The terminal opens minimised.'))) }
 )
-$tabNames = (T 'Imagem' 'Picture'), (T 'Desempenho' 'Performance'), (T 'Controles' 'Controls'), (T 'Experimental' 'Experimental'), (T 'Diagnóstico' 'Diagnostics')
+$tabNames = (T 'Imagem' 'Picture'), (T 'Desempenho' 'Performance'), (T 'Controles' 'Controls'), (T 'Experimental' 'Experimental'), (T 'Diagnóstico' 'Diagnostics'), (T 'Pastas' 'Folders')
 $tabIntro = '', '', '', (T 'Sem prova nesta linha: podem piorar a imagem, perder desempenho ou fechar o jogo.' 'Not proven on this line: they may worsen the picture, cost frames or end the game.'),
-    (T 'Para achar defeitos e medir. Não mudam a imagem.' 'To find faults and measure. They do not change the picture.')
+    (T 'Para achar defeitos e medir. Não mudam a imagem.' 'To find faults and measure. They do not change the picture.'),
+    (T 'As pastas podem ser trocadas quando quiser. Trocar uma pasta não apaga nada.' 'You can change the folders any time. Changing a folder deletes nothing.')
+# One plain line for each choice: it shows when the pointer rests on the row.
+$tips = @{
+    console = (T 'Qual console o jogo imita. O Series S é o mais leve e o mais testado.' 'Which console the game imitates. Series S is the lightest and the most tested.')
+    res = (T 'Tamanho da imagem de saída. No Series S só existe 1080p.' 'Size of the output picture. Series S only has 1080p.')
+    dlss = (T 'Desenha em tamanho menor e amplia com a IA da NVIDIA, para ganhar FPS. Performance é o mais leve.' 'Draws smaller and enlarges with NVIDIA''s AI to gain FPS. Performance is the lightest.')
+    model = (T 'Versão da IA do DLSS. Deixe em Padrão se não tiver certeza.' 'Version of the DLSS AI. Leave it on Default if unsure.')
+    mip = (T 'Deixa as texturas mais nítidas quando o DLSS está ligado. Experimental.' 'Sharper textures when DLSS is on. Experimental.')
+    aniso = (T 'Melhora texturas vistas de lado, como o chão. Experimental.' 'Improves textures seen from the side, like the ground. Experimental.')
+    light = (T 'Quão clara é a luz que rebate dentro dos prédios.' 'How bright the bounced light is indoors.')
+    hdr = (T 'Cores e brilho de HDR. Só ligue se o HDR do Windows estiver ligado.' 'HDR colours and brightness. Only turn on if Windows HDR is on.')
+    screen = (T 'Tela cheia sem borda, ou uma janela comum.' 'Full screen with no border, or a plain window.')
+    aspect = (T 'Manter evita imagem esticada em monitor largo (aparecem barras pretas).' 'Keep avoids a stretched picture on a wide monitor (black bars show).')
+    cap = (T 'Máximo de quadros por segundo. 60 é o ritmo medido.' 'Most frames a second. 60 is the measured pace.')
+    fg = (T 'Cria quadros extras com IA. Precisa de RTX 40 ou mais nova; não melhora a resposta do controle.' 'Makes extra frames with AI. Needs an RTX 40 or newer; does not improve control response.')
+    fgui = (T 'Como a interface é desenhada com a geração de quadros ligada.' 'How the interface is drawn with frame generation on.')
+    lod = (T 'Até onde o jogo desenha coisas distantes. Mais curto dá mais FPS.' 'How far the game draws distant things. Shorter gives more FPS.')
+    card = (T 'Qual placa de vídeo roda o jogo. Automática serve para quase todos.' 'Which graphics card runs the game. Automatic suits almost everyone.')
+    prompts = (T 'Quais botões aparecem nos avisos da tela: Xbox, PlayStation ou teclado.' 'Which buttons show in on-screen prompts: Xbox, PlayStation or keyboard.')
+    mouse = (T 'Usar o mouse para mexer a câmera.' 'Use the mouse to move the camera.')
+    sens = (T 'Velocidade da câmera com o mouse.' 'Camera speed with the mouse.')
+    inverty = (T 'Inverte cima e baixo na câmera.' 'Swaps up and down on the camera.')
+    rt = (T 'Ray tracing do jogo. Ainda não funciona direito: deixe desligado.' 'The game''s ray tracing. It does not work properly yet: leave it off.')
+    reflex = (T 'Reduz o atraso entre o controle e a tela. Sem teste ainda.' 'Cuts the delay between the controller and the screen. Untested.')
+    tudo = (T 'Liga de uma vez tudo o que ainda não foi testado. Só para quem quer ajudar a testar.' 'Turns on everything not yet tested, together. Only for those who want to help test.')
+    fps = (T 'Mostra quantos quadros por segundo o jogo faz.' 'Shows how many frames a second the game makes.')
+    stats = (T 'Mostra números técnicos sobre a imagem. F3 abre e fecha dentro do jogo.' 'Shows technical numbers over the picture. F3 opens and closes it in the game.')
+    log = (T 'Mostrar abre uma janela com as mensagens do jogo. Minimizada deixa a janela na barra de tarefas. As mensagens são guardadas nos dois casos.' 'Show opens a window with the game''s messages. Minimised keeps the window in the taskbar. The messages are kept either way.')
+}
 function Def($o) { if ($o.first) { $o.first } else { $o.values[0][0] } }
 # A preset is the default of every picture and speed choice, then its own changes. The card, window, HDR and controls stay as they are.
 $presetIds = 'console', 'res', 'dlss', 'model', 'mip', 'aniso', 'light', 'cap', 'fg', 'fgui', 'lod', 'rt', 'reflex', 'tudo'
@@ -283,7 +315,7 @@ if ($Print) {
         </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style x:Key="Tab" TargetType="RadioButton">
-      <Setter Property="Foreground" Value="#8B929E"/><Setter Property="FontSize" Value="16"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,28,0"/>
+      <Setter Property="Foreground" Value="#8B929E"/><Setter Property="FontSize" Value="16"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,22,0"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
         <Border x:Name="b" Background="Transparent" BorderBrush="Transparent" BorderThickness="0,0,0,2" Padding="0,6"><ContentPresenter/></Border>
         <ControlTemplate.Triggers>
@@ -313,6 +345,16 @@ if ($Print) {
         <Border x:Name="b" Background="Transparent"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
         <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#26282E"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
     </Style>
+    <Style x:Key="Act" TargetType="Button">
+      <Setter Property="Foreground" Value="#F4F3EF"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,8,6"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Background="#15161A" BorderBrush="#3A3D45" BorderThickness="1" CornerRadius="3" Padding="14,7"><ContentPresenter/></Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#FF7745"/></Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#FFB067"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.32"/></Trigger>
+        </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+    </Style>
     <Style TargetType="ToolTip"><Setter Property="Background" Value="#1C1411"/><Setter Property="Foreground" Value="#F4F3EF"/><Setter Property="BorderBrush" Value="#FF5A1F"/></Style>
     <Style TargetType="ScrollBar"><Setter Property="Width" Value="6"/><Setter Property="Background" Value="Transparent"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar"><Track x:Name="PART_Track" IsDirectionReversed="True"><Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="#2C2F36" CornerRadius="3"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb></Track></ControlTemplate></Setter.Value></Setter></Style>
@@ -335,6 +377,7 @@ if ($Print) {
           <TextBlock x:Name="Diff" TextWrapping="Wrap" Foreground="#8B929E" FontSize="12.5" Margin="0,0,0,6"/>
           <TextBlock x:Name="Warn" TextWrapping="Wrap" Foreground="#FFB067" FontSize="13" Margin="0,0,0,12"/>
           <Button x:Name="Upd" Style="{StaticResource Card}" BorderBrush="#FF5A1F" Visibility="Collapsed" Margin="0,0,0,10"/>
+          <Button x:Name="Fix" Style="{StaticResource Card}" BorderBrush="#FFB067" Visibility="Collapsed" Margin="0,0,0,10"/>
           <Button x:Name="Go" Style="{StaticResource Play}" Height="66" IsDefault="True"/>
           <TextBlock x:Name="Status" TextWrapping="Wrap" Foreground="#8B929E" FontSize="12" Margin="0,12,0,0"/>
           <TextBlock x:Name="Keys" TextWrapping="Wrap" Foreground="#5E6470" FontSize="11" Margin="0,6,0,0"/>
@@ -354,7 +397,7 @@ if ($Print) {
 '@
 $win = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $xaml))
 $ui = @{}
-foreach ($n in 'PresetsTitle', 'Presets', 'Summary', 'Diff', 'Warn', 'Upd', 'Go', 'Status', 'Keys', 'Intro', 'Zoom', 'Min', 'Close', 'Tabs', 'Body', 'Scroll') { $ui[$n] = $win.FindName($n) }
+foreach ($n in 'PresetsTitle', 'Presets', 'Summary', 'Diff', 'Warn', 'Upd', 'Fix', 'Go', 'Status', 'Keys', 'Intro', 'Zoom', 'Min', 'Close', 'Tabs', 'Body', 'Scroll') { $ui[$n] = $win.FindName($n) }
 # Size: the 1120×760 base is drawn at a zoom. Ctrl + and Ctrl − change it, Ctrl 0 brings the screen's own back; it is kept with the choices.
 # A screen of 1440p or more at 100 % starts at 1.25 or 1.5: the window is a fixed size of device-independent pixels, so a 4K screen at 200 % needs nothing.
 $wa = [Windows.SystemParameters]::WorkArea
@@ -407,6 +450,12 @@ function Update {
         } else { $r.chg.Text = '' }
     }
     $script:busy = $false
+    if ($folderBox) {
+        $folderBox.Visibility = if ($script:tab -eq 5) { 'Visible' } else { 'Collapsed' }
+        $resetRow.Visibility = if ($script:tab -eq 5) { 'Collapsed' } else { 'Visible' }
+        $resetBtn.IsEnabled = $changed -gt 0
+        if ($script:tab -eq 5) { Refresh-Folders }
+    }
     $i = 0
     foreach ($t in $ui.Tabs.Children) {
         $n = @($options | Where-Object { $_.tab -eq $i -and $now[$_.id] -ne (Def $_) }).Count
@@ -454,9 +503,22 @@ foreach ($t in $tabNames) {
     $b.Add_Checked({ $script:tab = $this.Tag; $ui.Scroll.ScrollToTop(); Update })
     [void]$ui.Tabs.Children.Add($b); $i++
 }
+# Restore defaults: every choice back to the launcher's default (the folders are not touched). Shown on the choice tabs.
+$resetRow = New-Object Windows.Controls.StackPanel
+$resetRow.HorizontalAlignment = 'Right'; $resetRow.Margin = '0,0,0,10'
+$resetBtn = New-Object Windows.Controls.Button
+$resetBtn.Style = $win.Resources['Act']; $resetBtn.Content = T 'Restaurar padrão' 'Restore defaults'
+$resetBtn.ToolTip = T 'Volta todas as escolhas para o padrão do launcher. As pastas não mudam.' 'Puts every choice back to the launcher''s default. The folders do not change.'
+$resetBtn.Add_Click({
+    $r = [Windows.MessageBox]::Show((T 'Voltar todas as escolhas para o padrão? As pastas não mudam.' 'Put every choice back to the default? The folders do not change.'), "Butuca's Build", 'YesNo', 'Question')
+    if ($r -eq 'Yes') { foreach ($o in $options) { $now[$o.id] = Def $o }; Update }
+})
+[void]$resetRow.Children.Add($resetBtn)
+[void]$ui.Body.Children.Add($resetRow)
 foreach ($o in $options) {
     $box = New-Object Windows.Controls.StackPanel
     $box.Margin = '0,0,0,18'
+    if ($tips[$o.id]) { $box.ToolTip = $tips[$o.id] }
     $head = New-Object Windows.Controls.DockPanel
     $head.Margin = '0,0,0,8'
     $label = Text $o.label 15 '#F4F3EF'
@@ -481,10 +543,126 @@ foreach ($o in $options) {
     $rows[$o.id] = @{ box = $box; note = $note; chg = $chg; buttons = @($buttons) }
 }
 
+# --- the Pastas tab: each folder with what it is, where it points, whether it fits, and the buttons to change it.
+function New-Act([string]$text, [string]$tip) {
+    $b = New-Object Windows.Controls.Button
+    $b.Style = $win.Resources['Act']; $b.Content = $text
+    if ($tip) { $b.ToolTip = $tip }
+    $b
+}
+$script:notice = $null
+function Notice([string]$text) { $script:notice = @{ text = $text; until = (Get-Date).AddSeconds(25) }; State }
+function Refresh-Folders {
+    foreach ($f in $script:Folders) {
+        $r = $frows[$f.key]
+        $v = Folder-Value $f
+        $c = Folder-Check $f $v
+        $set = [bool](Local-Raw $f.key)
+        $r.path.Text = if ($v) { $v + $(if (-not $set -and $f.kind -ne 'game') { T '   (padrão)' '   (default)' } else { '' }) } else { T '(não definida)' '(not set)' }
+        $msg = $c.msg
+        if ([Environment]::GetEnvironmentVariable($f.key)) { $msg += ' ' + (T 'Atenção: esta pasta está fixada por uma variável do Windows; trocar aqui só vale depois de apagá-la.' 'Note: this folder is fixed by a Windows variable; a change here only counts once it is removed.') }
+        $r.status.Text = $msg
+        $r.status.Foreground = Brush $(if ($c.ok) { '#7FD18B' } else { '#FFB067' })
+        $r.open.IsEnabled = [bool]($v -and (Test-Path -LiteralPath $v -PathType Container))
+        if ($r.reset) { $r.reset.IsEnabled = $set }
+    }
+}
+function Change-Folder($f) {
+    $cur = Folder-Value $f
+    $p = Pick-Folder ($f.label + ': ' + $f.what) $cur
+    if (-not $p) { return }
+    $c = Folder-Check $f $p
+    if (-not $c.ok) { [void][Windows.MessageBox]::Show($c.msg, $f.label, 'OK', 'Warning'); return }
+    if (($f.kind -in 'data', 'cache') -and $cur -and $p -ne $cur -and (Test-Path -LiteralPath $cur -PathType Container)) {
+        $ask = T 'O que já está na pasta antiga (saves incluídos) não é movido para a nova. Se quiser manter, copie a pasta antiga para a nova antes. Trocar mesmo assim?' 'What is in the old folder (saves included) is not moved to the new one. To keep it, copy the old folder to the new one first. Change anyway?'
+        if ([Windows.MessageBox]::Show($ask, $f.label, 'YesNo', 'Warning') -ne 'Yes') { return }
+    }
+    Local-Set $f.key $p
+    Refresh-Folders; State
+}
+function Open-Path([string]$path) { if ($path) { Start-Process explorer.exe -ArgumentList ('"' + $path + '"') } }
+function Start-NvidiaDownload {
+    $s = "$root\scripts\get-nvidia-sdks.ps1"
+    [void](Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "& '$s'; Read-Host 'Enter'")
+    Notice (T 'Baixando os arquivos da NVIDIA numa janela. Quando ela terminar, volte aqui.' 'Downloading NVIDIA''s files in a window. When it ends, come back here.')
+}
+function Copy-Diagnostic {
+    $off = @($options | Where-Object { $now[$_.id] -ne (Def $_) } | ForEach-Object { "$($_.id)=$($now[$_.id])" })
+    $extra = @('panel choices off default: ' + $(if ($off) { $off -join ', ' } else { 'none' }), ('panel language: ' + $(if ($pt) { 'pt' } else { 'en' })))
+    [Windows.Clipboard]::SetText((Get-Diagnostic $extra))
+    Notice (T 'Diagnóstico copiado. Cole na conversa com quem está ajudando.' 'Diagnostic copied. Paste it in the chat with whoever is helping.')
+}
+
+$folderBox = New-Object Windows.Controls.StackPanel
+$folderBox.Visibility = 'Collapsed'
+$frows = @{}
+foreach ($f in $script:Folders) {
+    $box = New-Object Windows.Controls.StackPanel
+    $box.Margin = '0,0,0,22'
+    $what = Text $f.what 12.5 '#8B929E'; $what.Margin = '0,2,0,6'
+    $path = Text '' 13 '#C7CAD1'; $path.FontFamily = 'Consolas'; $path.Margin = '0,0,0,2'
+    $st = Text '' 12.5 '#7FD18B'; $st.Margin = '0,0,0,8'
+    $row = New-Object Windows.Controls.WrapPanel
+    $change = New-Act (T 'Trocar...' 'Change...') (T 'Escolher outra pasta' 'Pick another folder'); $change.Tag = $f
+    $open = New-Act (T 'Abrir pasta' 'Open folder') (T 'Abrir esta pasta no Explorer' 'Open this folder in Explorer'); $open.Tag = $f
+    $change.Add_Click({ try { Change-Folder $this.Tag } catch { Notice "$_" } })
+    $open.Add_Click({ try { Open-Path (Folder-Value $this.Tag) } catch { Notice "$_" } })
+    [void]$row.Children.Add($change); [void]$row.Children.Add($open)
+    $reset = $null
+    if ($f.kind -ne 'game') {
+        $reset = New-Act (T 'Voltar ao padrão' 'Back to default') (T 'Esquecer a escolha e usar o lugar padrão' 'Forget the choice and use the default place'); $reset.Tag = $f
+        $reset.Add_Click({ Local-Clear $this.Tag.key; Refresh-Folders; State })
+        [void]$row.Children.Add($reset)
+    }
+    foreach ($c in (Text $f.label 15 '#F4F3EF'), $what, $path, $st, $row) { [void]$box.Children.Add($c) }
+    [void]$folderBox.Children.Add($box)
+    $frows[$f.key] = @{ path = $path; status = $st; open = $open; reset = $reset }
+}
+$help = Text (T 'Ajuda' 'Help') 15 '#F4F3EF'; $help.Margin = '0,6,0,2'
+$helpText = Text (T 'Se algo der errado, aperte Copiar diagnóstico e cole o texto na conversa com quem está ajudando (uma pessoa ou uma IA). O texto não leva o seu nome de usuário. Nunca envie arquivos do jogo nem a pasta do título.' 'If something goes wrong, press Copy diagnostic and paste the text in the chat with whoever is helping (a person or an AI). The text leaves out your user name. Never send game files or the title folder.') 12.5 '#8B929E'
+$helpText.Margin = '0,2,0,8'
+$helpRow = New-Object Windows.Controls.WrapPanel
+$bDiag = New-Act (T 'Copiar diagnóstico' 'Copy diagnostic') (T 'Põe na área de transferência um texto curto com o que um ajudante precisa saber' 'Puts a short text on the clipboard with what a helper needs to know')
+$bDiag.Add_Click({ try { Copy-Diagnostic } catch { Notice "$_" } })
+$bHelp = New-Act (T 'Abrir AJUDA' 'Open HELP') (T 'O guia com os problemas mais comuns e onde fica cada ajuste (AJUDA.md)' 'The guide with the most common problems and where each setting lives (HELP.md)')
+$bHelp.Add_Click({ $h = Join-Path $root $(if ($pt) { 'AJUDA.md' } else { 'HELP.md' }); if (Test-Path $h) { Start-Process notepad.exe -ArgumentList ('"' + $h + '"') } else { Notice (T 'AJUDA.md não está nesta pasta.' 'HELP.md is not in this folder.') } })
+$bLogs = New-Act (T 'Abrir pasta dos logs' 'Open logs folder') (T 'Onde ficam as mensagens da última partida (last-run.log)' 'Where the last game''s messages are kept (last-run.log)')
+$bLogs.Add_Click({ $d = Split-Path $script:RunLog; [void](New-Item -ItemType Directory -Force $d); Open-Path $d })
+$bNv = New-Act (T 'Baixar arquivos da NVIDIA' 'Download NVIDIA files') (T 'Baixa da NVIDIA os arquivos do DLSS (uns 70 MB)' 'Downloads NVIDIA''s DLSS files (about 70 MB)')
+$bNv.Add_Click({ try { Start-NvidiaDownload } catch { Notice "$_" } })
+foreach ($c in $bDiag, $bHelp, $bLogs, $bNv) { [void]$helpRow.Children.Add($c) }
+foreach ($c in $help, $helpText, $helpRow) { [void]$folderBox.Children.Add($c) }
+[void]$ui.Body.Children.Add($folderBox)
+Refresh-Folders
+
 # --- the start
-$script:game = Local 'VICTORY_GAME_DIR'
 $runner = if ($env:VICTORY_RUNNER) { $env:VICTORY_RUNNER } else { "$root\target\release\victory.exe" }
-function GameThere { $script:game -and ((Test-Path "$script:game\game_scarlett_master.exe") -or (Test-Path "$script:game\gta6.exe")) }
+$script:failed = $null
+$script:rtx = [bool]($cards -match 'NVIDIA.*RTX')
+$script:osOk = [Environment]::OSVersion.Version.Build -ge 22000
+$script:oldDriver = $false
+try {
+    $g = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -like 'NVIDIA*' } | Select-Object -First 1
+    if ($g.DriverDate) { $script:oldDriver = ((Get-Date) - [datetime]$g.DriverDate).TotalDays -gt 400 }
+} catch { }
+# The first thing that stops the game or is worth saying, as @{ text; label; act; folders }, or $null. Only a missing exe or an unfit game or
+# title folder stops the PLAY button; the rest is said and a button offers the fix.
+function Get-Problem {
+    if (-not (Test-Path $runner)) {
+        return @{ text = $(if ($prebuilt) { T 'Faltam arquivos do programa (target\release\victory.exe). O antivírus pode tê-lo removido: descompacte o zip de novo.' 'Program files are missing (target\release\victory.exe). An antivirus may have removed it: unzip the package again.' } else { T 'Falta compilar: cargo build --release --locked -p victory' 'Not built: cargo build --release --locked -p victory' }) }
+    }
+    foreach ($f in $script:Folders) {
+        if ($f.kind -notin 'game', 'title') { continue }
+        $c = Folder-Check $f (Folder-Value $f)
+        if (-not $c.ok) { return @{ folders = $true; text = $f.label + ': ' + $c.msg; label = (T 'Abrir a aba Pastas' 'Open the Folders tab'); act = { $ui.Tabs.Children[5].IsChecked = $true } } }
+    }
+    if (-not $script:osOk) { return @{ text = T 'Este programa precisa do Windows 11. Atualize o Windows.' 'This needs Windows 11. Update Windows.' } }
+    if (-not $script:rtx) { return @{ text = T 'Não achei uma placa NVIDIA RTX. Este programa só roda em placa RTX; se você tem uma, instale o driver da NVIDIA.' 'No NVIDIA RTX card found. This only runs on an RTX card; if you have one, install NVIDIA''s driver.'; label = (T 'Abrir a página de drivers da NVIDIA' 'Open NVIDIA''s driver page'); act = { Start-Process 'https://www.nvidia.com/drivers' } } }
+    if (-not $sdk -and ($now.console -eq 'series-x' -or $prebuilt) -and $now.dlss -ne 'off') { return @{ text = T 'Faltam os arquivos da NVIDIA para o DLSS (uns 70 MB). Eles são baixados ao jogar; dá para baixar agora.' 'NVIDIA''s DLSS files are missing (about 70 MB). They are fetched when you play; you can fetch them now.'; label = (T 'Baixar arquivos da NVIDIA agora' 'Download NVIDIA files now'); act = { Start-NvidiaDownload } } }
+    if ($script:oldDriver) { return @{ text = T 'O driver da NVIDIA tem mais de um ano. Se der erro ou ficar lento, atualize.' 'The NVIDIA driver is over a year old. If you get errors or slowness, update it.'; label = (T 'Abrir a página de drivers da NVIDIA' 'Open NVIDIA''s driver page'); act = { Start-Process 'https://www.nvidia.com/drivers' } } }
+    $null
+}
+$script:fixAct = $null
 function Running { @(Get-Process victory -ErrorAction SilentlyContinue).Count -gt 0 }
 $script:started = $null
 
@@ -527,29 +705,30 @@ function State {
     $updating = $script:updating -and -not $script:updating.HasExited
     $run = Running
     if ($script:started -and $script:started.HasExited -and -not $run) {
+        $script:failed = if ($script:started.ExitCode) { $script:started.ExitCode } else { $null }
         $script:started = $null
         if ($win.WindowState -eq 'Minimized') { $win.WindowState = 'Normal'; [void]$win.Activate() }
     }
-    $there = GameThere
+    $script:sdk = Find-Sdk
     $built = Test-Path $runner
+    $pr = Get-Problem
+    $script:fixAct = if ($pr) { $pr.act }
     $ui.Upd.Visibility = if ($script:newer -and -not $run -and -not $script:started) { 'Visible' } else { 'Collapsed' }
+    $ui.Fix.Visibility = if ($pr -and $pr.label -and -not $run -and -not $script:started) { 'Visible' } else { 'Collapsed' }
+    if ($pr -and $pr.label) { $ui.Fix.Content = $pr.label }
     $ui.Go.IsEnabled = $built -and -not $run -and -not $script:started -and -not $updating
-    $ui.Go.Content = if ($run -or $script:started) { T 'JOGO ABERTO' 'RUNNING' } elseif (-not $there) { T 'ESCOLHER PASTA' 'CHOOSE FOLDER' } else { T 'JOGAR' 'PLAY' }
-    $ui.Status.Text = if (-not $built) { T 'Falta compilar: cargo build --release --locked -p victory' 'Not built: cargo build --release --locked -p victory' }
-        elseif (-not $there) { T 'Aponte a pasta da sua cópia do jogo.' 'Point at the folder of your own copy.' }
-        else { (T 'Versão de ' 'Built ') + (Get-Item $runner).LastWriteTime.ToString('g') }
+    $ui.Go.Content = if ($run -or $script:started) { T 'JOGO ABERTO' 'RUNNING' } elseif ($pr -and $pr.folders) { T 'ACERTAR PASTAS' 'FIX FOLDERS' } else { T 'JOGAR' 'PLAY' }
+    $amber = $true
+    $ui.Status.Text = if ($script:notice -and (Get-Date) -lt $script:notice.until) { $script:notice.text }
+        elseif ($pr) { $pr.text }
+        elseif ($script:failed) { T "O jogo fechou (código $($script:failed)). Se ele caiu, abra a aba Pastas e aperte Copiar diagnóstico." "The game closed (code $($script:failed)). If it crashed, open the Folders tab and press Copy diagnostic." }
+        else { $amber = $false; (T 'Versão de ' 'Built ') + (Get-Item $runner).LastWriteTime.ToString('g') }
+    $ui.Status.Foreground = Brush $(if ($amber) { '#FFB067' } else { '#8B929E' })
 }
 function Start-Game {
     Save
-    if (-not (GameThere)) {
-        $d = New-Object Windows.Forms.FolderBrowserDialog
-        if ($d.ShowDialog() -eq 'OK') {
-            $script:game = $d.SelectedPath
-            if (GameThere) { Add-Content "$root\local.cmd" ('@if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=' + $script:game + '"') } else { $script:game = $null }
-        }
-        State
-        return
-    }
+    $pr = Get-Problem
+    if ($pr -and $pr.folders) { $script:failed = $null; $ui.Tabs.Children[5].IsChecked = $true; State; return }
     $lines = @('@echo off', 'chcp 65001 >nul', 'title Butuca''s Build')
     if ($env:VICTORY_RUNNER) { $lines += 'set "VICTORY_RUNNER=' + $env:VICTORY_RUNNER + '"' }
     foreach ($kv in (Vars).GetEnumerator()) { $lines += 'set "' + $kv.Key + '=' + $kv.Value + '"' }
@@ -557,8 +736,13 @@ function Start-Game {
         $lines += 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + "$root\scripts\get-nvidia-sdks.ps1" + '"'
         $lines += 'set "VICTORY_STREAMLINE_DIR=' + "$root\nvidia-sdk\Streamline\bin\x64" + '"'
     }
+    # The game's messages go to a file the player can send; the log window, when asked for, follows that file.
+    [void](New-Item -ItemType Directory -Force (Split-Path $script:RunLog))
+    $lines += 'set "VICTORY_LOG_FILE=' + $script:RunLog + '"'
+    if ($now.log -ne '1') { $lines += 'set "VICTORY_LOG_WINDOW=0"' }
     $lines += 'call "' + "$root\Play-VIctory.cmd" + '"'
-    $lines += 'if errorlevel 1 pause'
+    $lines += 'exit /b %errorlevel%'
+    $script:failed = $null
     $launch = Join-Path $home_ 'panel-launch.cmd'
     [IO.File]::WriteAllText($launch, (($lines -join [Environment]::NewLine) + [Environment]::NewLine), (New-Object Text.UTF8Encoding $false))
     $style = if ($now.log -eq '1') { 'Normal' } else { 'Minimized' }
@@ -568,14 +752,15 @@ function Start-Game {
 }
 $ui.Go.Add_Click({ try { Start-Game } catch { $ui.Status.Text = "$_" } })
 $ui.Upd.Add_Click({ try { Start-Update } catch { $ui.Status.Text = "$_" } })
+$ui.Fix.Add_Click({ try { if ($script:fixAct) { & $script:fixAct }; State } catch { $ui.Status.Text = "$_" } })
 $ui.Min.Add_Click({ $win.WindowState = 'Minimized' })
 $ui.Close.Add_Click({ $win.Close() })
 $win.Add_Closing({ Save })
-$ui.Keys.Text = T 'Ctrl+1…5 troca de aba · Ctrl + e − mudam o tamanho · Enter joga · Esc fecha' 'Ctrl+1…5 switches tab · Ctrl + and − resize · Enter plays · Esc closes'
+$ui.Keys.Text = T 'Ctrl+1…6 troca de aba · Ctrl + e − mudam o tamanho · Enter joga · Esc fecha · Ajuda: aba Pastas' 'Ctrl+1…6 switches tab · Ctrl + and − resize · Enter plays · Esc closes · Help: Folders tab'
 $win.Add_PreviewKeyDown({ param($s, $e)
     if (-not ([Windows.Input.Keyboard]::Modifiers -band [Windows.Input.ModifierKeys]::Control)) { return }
     $k = "$($e.Key)"
-    if ($k -match '^(D|NumPad)([1-5])$') { $ui.Tabs.Children[[int]$Matches[2] - 1].IsChecked = $true; $e.Handled = $true; return }
+    if ($k -match '^(D|NumPad)([1-6])$') { $ui.Tabs.Children[[int]$Matches[2] - 1].IsChecked = $true; $e.Handled = $true; return }
     $z = if ($now._zoom) { $now._zoom } else { $autoZoom }
     if ($k -in 'OemPlus', 'Add') { $now._zoom = [math]::Min(2.5, $z + 0.25) } elseif ($k -in 'OemMinus', 'Subtract') { $now._zoom = [math]::Max(1, $z - 0.25) } elseif ($k -in 'D0', 'NumPad0') { $now.Remove('_zoom') } else { return }
     Fit; $e.Handled = $true

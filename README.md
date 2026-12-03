@@ -20,6 +20,7 @@ You need: Windows 11, an **NVIDIA RTX** card with a current driver, and **your o
    Yes, it is the same panel: it is how you play from then on. The release uses DLSS through NVIDIA's Streamline files, which
    it downloads from NVIDIA (the program itself holds no NVIDIA code).
 3. In the launcher, press **PLAY**. Run `START-HERE.cmd` again any time: it only does what is still missing.
+   To change a folder later, open the launcher's **Folders** tab (or run `START-HERE.cmd` again). Trouble? [HELP.md](HELP.md) lists the common fixes, and the **Copy diagnostic** button there makes the text a helper needs.
 
 To build the exe yourself instead, see [Building the exe](#building-the-exe): `START-HERE.cmd` also does that in a source checkout.
 
@@ -37,6 +38,7 @@ Você precisa de: Windows 11, uma placa **NVIDIA RTX** com driver atual e a **su
    Sim, é o mesmo painel: é por ele que você joga daí em diante. A versão de lançamento usa o DLSS pelos arquivos Streamline da NVIDIA,
    que ele baixa da NVIDIA (o programa em si não tem código da NVIDIA).
 3. No launcher, aperte **JOGAR**. Rode o `COMECE-AQUI.cmd` de novo quando quiser: ele só faz o que ainda falta.
+   Para trocar uma pasta depois, abra a aba **Pastas** do launcher (ou rode o `COMECE-AQUI.cmd` de novo). Com problemas? O [AJUDA.md](AJUDA.md) traz os ajustes mais comuns, e o botão **Copiar diagnóstico** do launcher gera o texto que quem ajuda precisa.
 
 Para compilar você mesmo, veja [Building the exe](#building-the-exe): num checkout do código-fonte, o `COMECE-AQUI.cmd` também faz isso.
 

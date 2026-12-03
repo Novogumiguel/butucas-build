@@ -2,7 +2,8 @@
 # folders of the player's own copy, builds the exe when it is out of date and opens the launcher. Safe to run again: each
 # step looks first and does nothing when it is done. COMECE-AQUI.cmd / START-HERE.cmd run it.
 #   setup.ps1 -Check    only reports what is missing; changes nothing and asks nothing.
-param([switch]$Check)
+#   setup.ps1 -Diagnostico   puts a short text on the clipboard (and prints it) for whoever is helping: see AJUDA.md.
+param([switch]$Check, [switch]$Diagnostico)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -18,6 +19,11 @@ function Ask([string]$q) {
     $a = Read-Host ($q + ' ' + (T '[S/n]' '[Y/n]'))
     return ($a -eq '' -or $a -match '^(s|y)')
 }
+function AskNo([string]$q) {
+    if ($Check) { return $false }
+    $a = Read-Host ($q + ' ' + (T '[s/N]' '[y/N]'))
+    return ($a -match '^(s|y)')
+}
 function Refresh-Path {
     $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + "$env:USERPROFILE\.cargo\bin"
 }
@@ -32,6 +38,13 @@ function Install-With-Winget([string]$id, [string]$extra = '') {
     return ($code -eq 0)
 }
 Refresh-Path
+. (Join-Path $PSScriptRoot 'folders.ps1')
+if ($Diagnostico) {
+    $d = Get-Diagnostic
+    Write-Host $d
+    try { Set-Clipboard -Value $d; Say '' ; Say (T 'Copiado. Cole numa conversa com quem esta ajudando.' 'Copied. Paste it in a chat with whoever is helping.') 'Green' } catch { }
+    exit 0
+}
 $stop = @()   # what still blocks playing, said again at the end
 
 Say ''
@@ -108,62 +121,59 @@ else {
     }
 }
 
-# 7. The player's folders go to local.cmd (not in Git): Play-VIctory.cmd and the panel read it.
-$localFile = Join-Path $root 'local.cmd'
-function Local-Get([string]$name) {
-    if (Test-Path $localFile) {
-        $m = [regex]::Match([IO.File]::ReadAllText($localFile), '(?im)set\s+"' + $name + '=([^"]*)"')
-        if ($m.Success) { return $m.Groups[1].Value }
-    }
-    return $null
-}
-function Local-Set([string]$name, [string]$value) {
-    $keep = @()
-    if (Test-Path $localFile) { $keep = @(Get-Content $localFile | Where-Object { $_ -notmatch ('set\s+"' + $name + '=') }) }
-    $keep += ('@if not defined ' + $name + ' set "' + $name + '=' + $value + '"')
-    [IO.File]::WriteAllLines($localFile, $keep, (New-Object Text.UTF8Encoding $false))
-}
-function Ask-Folder([string]$what) {
-    $p = (Read-Host $what).Trim().Trim('"')
-    if (-not $p) {
-        Add-Type -AssemblyName System.Windows.Forms
-        $d = New-Object Windows.Forms.FolderBrowserDialog
-        $d.Description = $what
-        if ($d.ShowDialog() -eq 'OK') { $p = $d.SelectedPath }
-    }
-    return $p
-}
-function Game-There([string]$d) { $d -and ((Test-Path "$d\game_scarlett_master.exe") -or (Test-Path "$d\gta6.exe")) }
-
+# 7. The player's folders go to local.cmd (not in Git): Play-VIctory.cmd and the panel read it. Checks and saving: folders.ps1.
 # Caches and saves go under the player's profile unless local.cmd already says otherwise (the launcher's own default is a D: drive).
-$data = Local-Get 'VICTORY_DATA_DIR'
-if (-not $data -and -not $Check) { $data = Join-Path $env:LOCALAPPDATA 'victory\data'; Local-Set 'VICTORY_DATA_DIR' $data }
+if (-not (Local-Get 'VICTORY_DATA_DIR') -and -not $Check) { Local-Set 'VICTORY_DATA_DIR' (Join-Path $env:LOCALAPPDATA 'victory\data') }
 if (-not (Local-Get 'VICTORY_CACHE_DIR') -and -not $Check) { Local-Set 'VICTORY_CACHE_DIR' (Join-Path $env:LOCALAPPDATA 'victory\cache') }
 
-$game = Local-Get 'VICTORY_GAME_DIR'
-if (Game-There $game) { Ok (T ('Sua copia do jogo: ' + $game) ('Your copy of the title: ' + $game)) }
+# Asks for one folder: a typed path, Enter or ? for a window. Saves it only when it passes its check.
+function Ask-Folder([hashtable]$f, [string]$prompt) {
+    $p = (Read-Host $prompt).Trim().Trim('"')
+    if (-not $p -or $p -eq '?') { $p = Pick-Folder $f.label (Folder-Value $f) }
+    if (-not $p) { return $false }
+    $c = Folder-Check $f $p
+    if ($c.ok) { Local-Set $f.key $p; Ok ((T 'Guardada em local.cmd: ' 'Saved in local.cmd: ') + $p); return $true }
+    Say $c.msg 'Red'
+    return $false
+}
+$gameF = $script:Folders | Where-Object { $_.kind -eq 'game' }
+$titleF = $script:Folders | Where-Object { $_.kind -eq 'title' }
+
+$c = Folder-Check $gameF (Folder-Value $gameF)
+if ($c.ok) { Ok ($gameF.label + ': ' + (Folder-Value $gameF)) }
 else {
-    Miss (T 'Falta a pasta da SUA copia do jogo, obtida legalmente (a pasta com o executavel dele). Este projeto nao fornece nem ajuda a achar copias.' 'The folder of YOUR own, lawfully obtained copy is missing (the one with its executable). This project does not provide or help find copies.')
-    if (-not $Check) {
-        $game = Ask-Folder (T 'Cole o caminho da pasta da sua copia (ou Enter para escolher numa janela)' 'Paste the path of your copy''s folder (or Enter to pick it in a window)')
-        if (Game-There $game) { Local-Set 'VICTORY_GAME_DIR' $game; Ok (T 'Pasta guardada em local.cmd.' 'Folder saved in local.cmd.') }
-        else { Say (T 'Nao achei o executavel do jogo nessa pasta.' 'The title''s executable is not in that folder.') 'Red' }
-    }
-    if (-not (Game-There (Local-Get 'VICTORY_GAME_DIR'))) { $stop += (T 'pasta do jogo' 'game folder') }
+    Miss (T 'Falta a pasta do jogo: a pasta da SUA copia, obtida legalmente (a que tem o executavel dele). Este projeto nao fornece nem ajuda a achar copias.' 'The game folder is missing: the folder of YOUR own, lawfully obtained copy (the one with its executable). This project does not provide or help find copies.')
+    if (-not $Check) { [void](Ask-Folder $gameF (T 'Cole o caminho da pasta do jogo (ou Enter para escolher numa janela)' 'Paste the path of the game folder (or Enter to pick it in a window)')) }
+    if (-not (Folder-Check $gameF (Folder-Value $gameF)).ok) { $stop += (T 'pasta do jogo' 'game folder') }
 }
 
-# The title folder (VICTORY_TITLE_DIR): facts about the player's own copy. It is made from that copy, is not in this tree
-# and is not handed out, and the tree has no tool that makes it. Without it the title does not get into the world.
-$title = Local-Get 'VICTORY_TITLE_DIR'
-if (-not $title -and $data) { $title = Join-Path $data 'title' }
-if ($title -and (Test-Path (Join-Path $title 'bcpack-tables.bin'))) { Ok (T ('Pasta do titulo: ' + $title) ('Title folder: ' + $title)) }
+# The title folder: facts about the player's own copy. It is made from that copy, is not in this tree and is not handed
+# out, and the tree has no tool that makes it. Without it the title does not get into the world.
+$c = Folder-Check $titleF (Folder-Value $titleF)
+if ($c.ok) { Ok ($titleF.label + ': ' + (Folder-Value $titleF)) }
 else {
-    Miss (T 'Falta a pasta do titulo (VICTORY_TITLE_DIR): a pasta com title.toml e bcpack-tables.bin, feita a partir da sua propria copia. Ela nao fica neste repositorio, nao e distribuida, e este repositorio nao tem ferramenta que a gere. Sem ela o jogo nao entra no mundo e o launcher para.' 'The title folder (VICTORY_TITLE_DIR) is missing: the folder with title.toml and bcpack-tables.bin, made from your own copy. It is not in this repository, is not handed out, and this repository has no tool that makes it. Without it the title does not get into the world and the launcher stops.')
-    if (-not $Check) {
-        $p = Ask-Folder (T 'Se voce ja tem essa pasta, cole o caminho (ou Enter para escolher numa janela; feche a janela para pular)' 'If you already have that folder, paste its path (or Enter to pick it in a window; close the window to skip)')
-        if ($p -and (Test-Path (Join-Path $p 'bcpack-tables.bin'))) { Local-Set 'VICTORY_TITLE_DIR' $p; $title = $p; Ok (T 'Pasta guardada em local.cmd.' 'Folder saved in local.cmd.') }
+    Miss (T 'Falta a pasta do titulo: uma pasta com dois arquivos, title.toml e bcpack-tables.bin, feita a partir da sua propria copia. Este projeto nao fornece essa pasta, nao ajuda a conseguir e nao tem ferramenta que a gere. Sem ela o jogo nao entra no mundo.' 'The title folder is missing: a folder with two files, title.toml and bcpack-tables.bin, made from your own copy. This project does not provide that folder, does not help get it and has no tool that makes it. Without it the title does not get into the world.')
+    if (-not $Check) { [void](Ask-Folder $titleF (T 'Se voce ja tem essa pasta, cole o caminho (Enter para escolher numa janela; feche a janela para pular)' 'If you already have that folder, paste its path (Enter to pick it in a window; close the window to skip)')) }
+    if (-not (Folder-Check $titleF (Folder-Value $titleF)).ok) { $stop += (T 'pasta do titulo' 'title folder') }
+}
+
+# A run with everything set can still change a folder: one question, No by default.
+if (-not $Check -and $stop.Count -eq 0 -and (AskNo (T 'Quer trocar alguma pasta (jogo, titulo, dados ou cache)?' 'Do you want to change a folder (game, title, data or cache)?'))) {
+    foreach ($f in $script:Folders) {
+        Say ('')
+        Say ($f.label + ': ' + (Folder-Value $f))
+        $a = (Read-Host (T 'Enter mantem; cole um caminho para trocar; ? abre uma janela; - volta ao padrao' 'Enter keeps; paste a path to change; ? opens a window; - goes back to the default')).Trim().Trim('"')
+        if (-not $a) { continue }
+        if ($a -eq '-') {
+            if ($f.kind -eq 'game') { Say (T 'A pasta do jogo nao tem padrao.' 'The game folder has no default.') 'Yellow' } else { Local-Clear $f.key; Ok (T 'Voltou ao padrao.' 'Back to the default.') }
+            continue
+        }
+        if ($f.kind -in 'data', 'cache') { Say (T 'Atencao: o que ja esta na pasta antiga nao e movido. Copie-a para a nova se quiser manter os saves.' 'Note: what is in the old folder is not moved. Copy it to the new one if you want to keep your saves.') 'Yellow' }
+        $p = if ($a -eq '?') { Pick-Folder $f.label (Folder-Value $f) } else { $a }
+        if (-not $p) { continue }
+        $c = Folder-Check $f $p
+        if ($c.ok) { Local-Set $f.key $p; Ok ((T 'Guardada em local.cmd: ' 'Saved in local.cmd: ') + $p) } else { Say $c.msg 'Red' }
     }
-    if (-not ($title -and (Test-Path (Join-Path $title 'bcpack-tables.bin')))) { $stop += (T 'pasta do titulo' 'title folder') }
 }
 
 # 8. Build the exe unless it came built (release package) or is newer than every source file.

@@ -492,6 +492,9 @@ pub(crate) fn queued() -> u64 {
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {
+    // the burning threads' CPU, in the builds whose split line (which says it in diagnostics builds) is not printed
+    #[cfg(all(feature = "ab", not(feature = "diagnostics")))]
+    crate::cores::burn_line(frames);
     if behind::on() {
         crate::list::thin::line(frames);
         behind::line(frames);
@@ -1265,7 +1268,7 @@ fn frame_ends() {
     // After them too: the probes that join `VICTORY_AB` (`cores::burning`,
     // `host::burn`).
     crate::host::burn::frame();
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "ab")]
     crate::cores::burn_frame();
 }
 

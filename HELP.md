@@ -1,0 +1,28 @@
+# HELP
+
+A short guide for players and for whoever helps one (a person or an AI assistant). Português: [AJUDA.md](AJUDA.md), which has the full tables.
+
+This project does not include the game and does not help get copies. Read [LEGAL.md](LEGAL.md).
+
+## For an AI assistant
+
+1. Ask the player for the **diagnostic**: launcher, **Folders** tab, **Copy diagnostic** button, then paste the text. If the panel does not open, run `START-HERE.cmd -Diagnostico` in a Command Prompt opened in the program folder. The text leaves out the Windows user name.
+2. Match it with the problems below, change one thing at a time.
+
+**Never suggest:** downloading, finding or sharing game files, copies, dumps or someone else's title folder (the title folder is made from the player's own copy, is not distributed, and this project has no tool that makes it); sending the title folder, `title.toml`, `bcpack-tables.bin` or `.dmp` files to anyone; turning the antivirus off altogether; editing `Play-VIctory.cmd` or the code; turning on the **Experimental** tab to fix something.
+
+## Where each setting lives
+
+- **Folders** (game, title, data, cache): `local.cmd` in the program folder, keys `VICTORY_GAME_DIR`, `VICTORY_TITLE_DIR`, `VICTORY_DATA_DIR`, `VICTORY_CACHE_DIR`. Change them in the launcher, **Folders** tab, **Change...** (**Back to default** forgets the choice), or run `START-HERE.cmd` again: it offers to change each folder. Changing data or cache does not move what is already there.
+- **Picture, performance and controls**: `%LOCALAPPDATA%\victory\panel.json`, set in the launcher tabs. **Restore defaults** puts every choice back.
+- **Log of the last game**: `%LOCALAPPDATA%\victory\logs\last-run.log` (Folders tab, **Open logs folder**). Each game replaces the previous one.
+- **NVIDIA files (DLSS)**: `nvidia-sdk\Streamline\bin\x64`; Folders tab, **Download NVIDIA files**.
+- Each `local.cmd` line looks like `@if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=D:\Games\my-copy"`. A variable already set in Windows wins over the file.
+
+## The five most common problems
+
+1. **Button says FIX FOLDERS, or a folder is missing.** Folders tab: the orange line says what is missing. Game folder: the one with the game's executable, from the player's own copy. Title folder: must hold `title.toml` and `bcpack-tables.bin`. Use **Change...**.
+2. **Program files missing, `victory.exe` gone.** An antivirus may have quarantined it: restore it, or unzip the package again and check the zip's SHA-256 against the `.sha256` file.
+3. **"No NVIDIA RTX card found" or a driver error.** Only NVIDIA RTX cards work. Install or update the driver at https://www.nvidia.com/drivers and restart. With two cards, pick the NVIDIA one under Performance, Graphics card.
+4. **First start is slow or looks stuck.** The first start (and the first after a program or driver update) prepares shaders and can take several minutes. Do not close it.
+5. **Game closes, freezes, or the picture is dark or wrong.** **Restore defaults**, keep **Experimental** off, close other programs (low free memory makes the PC stall), check the Folders tab is all green, play again, then **Copy diagnostic** and paste it in the chat.

@@ -83,7 +83,7 @@ struct Phase {
     frames: Vec<f32>,
     draws: u64,
     /// The threads' cycles when the first frame counted ended.
-    cpu: Option<([u64; GROUPS.len()], u64, std::time::Instant)>,
+    cpu: Option<([u64; GROUPS.len()], u64, std::time::Instant, Vec<(String, u64)>)>,
 }
 
 /// The process's threads by name, for the CPU each phase took of them.
@@ -97,13 +97,13 @@ unsafe extern "system" {
 /// The cycles of the process's threads so far, by group ([`GROUPS`]), and the
 /// processor's own clock. `look`: also find threads started since (some
 /// milliseconds: once a phase).
-fn cycles(look: bool) -> ([u64; GROUPS.len()], u64) {
+fn cycles(look: bool) -> ([u64; GROUPS.len()], u64, Vec<(String, u64)>) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_INFORMATION};
-    static KNOWN: Mutex<Option<std::collections::HashMap<u32, (usize, usize)>>> = Mutex::new(None);
+    static KNOWN: Mutex<Option<std::collections::HashMap<u32, (usize, usize, String)>>> = Mutex::new(None);
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let known = known.get_or_insert_default();
     let mut sum = [0; GROUPS.len()];
@@ -135,19 +135,24 @@ fn cycles(look: bool) -> ([u64; GROUPS.len()], u64) {
                             Some(_) => 3,
                             None => 4,
                         };
-                        new.insert((thread as usize, group));
+                        // The name a thread is counted under in the per-thread list: its
+                        // name without the number at its end, or its id when it has none.
+                        let key = if text.is_empty() { format!("t{}", entry.th32ThreadID) } else { text.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-').to_string() };
+                        new.insert((thread as usize, group, key));
                     }
                 }
                 more = Thread32Next(snapshot, &mut entry) != 0;
             }
             CloseHandle(snapshot);
         }
-        for &(thread, group) in known.values() {
+        let mut by_name = std::collections::BTreeMap::<String, u64>::new();
+        for (thread, group, key) in known.values() {
             let mut n = 0;
-            QueryThreadCycleTime(thread as *mut _, &mut n);
-            sum[group] += n;
+            QueryThreadCycleTime(*thread as *mut _, &mut n);
+            sum[*group] += n;
+            *by_name.entry(key.clone()).or_default() += n;
         }
-        (sum, std::arch::x86_64::_rdtsc())
+        (sum, std::arch::x86_64::_rdtsc(), by_name.into_iter().collect())
     }
 }
 
@@ -193,8 +198,8 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         p.frames.push((now - p.last).as_secs_f32() * 1000.0);
         p.draws += drawn.saturating_sub(p.drawn);
         if p.cpu.is_none() && p.number > 0 {
-            let (sum, clock) = cycles(false);
-            p.cpu = Some((sum, clock, now));
+            let (sum, clock, named) = cycles(false);
+            p.cpu = Some((sum, clock, now, named));
         }
     }
     (p.last, p.drawn) = (now, drawn);
@@ -209,13 +214,25 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         return;
     }
     let (was, will) = (bits_of(asked, p.number), bits_of(asked, number));
-    let cpu = p.cpu.take().map_or(String::new(), |(from, clock, at)| {
-        let (to, tsc) = cycles(false);
+    let cpu = p.cpu.take().map_or(String::new(), |(from, clock, at, named_from)| {
+        let (to, tsc, named) = cycles(false);
         let a_ms = tsc.saturating_sub(clock) as f64 / (at.elapsed().as_secs_f64() * 1000.0).max(1.0);
         let frames = p.frames.len().saturating_sub(1).max(1) as f64;
-        GROUPS.iter().zip(to.iter().zip(from)).fold(", cpu ms a frame".to_string(), |text, (name, (to, from))| {
+        let text = GROUPS.iter().zip(to.iter().zip(from)).fold(", cpu ms a frame".to_string(), |text, (name, (to, from))| {
             format!("{text} {name} {:.2}", to.saturating_sub(from) as f64 / a_ms / frames)
-        })
+        });
+        // The same by thread name (numbers at its end left off; a thread with no name by its
+        // id), the ones with 0.3 ms a frame and more, the most first: what a group is made of.
+        let mut by: Vec<(&str, f64)> = named
+            .iter()
+            .map(|(key, to)| {
+                let from = named_from.iter().find(|(k, _)| k == key).map_or(0, |(_, c)| *c);
+                (key.as_str(), to.saturating_sub(from) as f64 / a_ms / frames)
+            })
+            .filter(|(_, ms)| *ms >= 0.3)
+            .collect();
+        by.sort_by(|a, b| b.1.total_cmp(&a.1));
+        by.iter().fold(format!("{text}; by thread name"), |text, (key, ms)| format!("{text} {key} {ms:.2}"))
     });
     cycles(true);
     let (mean, median, most, p95, p99) = summary(&mut p.frames);

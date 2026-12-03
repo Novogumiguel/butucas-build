@@ -3296,3 +3296,92 @@ The model now also refuses a group whose refreshes touch what the group before's
 ### Verdict (prepr3-1203-1209, 3/12): lane not built
 
 With hazard 2 refused, the range test admits 4.5 of 11.3 groups a frame (prepr2 without it: 8.1). Line 11.7 -> 11.2 ms with 2 workers (13.1 dearer), 9.6 with 3 (11.3 dearer): 0.4 ms at best, against 0.15 to 0.35 ms of CPU a frame for the lanes; net about 0.1 ms. Parked in tried.md. The only way back to the 8.1 is virtual declares (the refresh of k+1 skipping the ranges k's shaders will write, at T-B); that code is the hazard that guards the submission lock and its gain is a model number (2.4 ms of line before CPU), so it waits for a reason to measure it.
+
+## The slow 5 percent of lm0 (3/12, claude/next-ms; analysis of lm0-1203-1203-1151 and its flight dump, no run)
+
+PresentMon, 4,609 frames after the first 300 (all "Composed: Flip"): MsBetweenPresents p5 11.1, p25 15.7, p50 18.09, p75 21.0, p90 24.0, p95 25.90, p99 30.6. Display changes come in steps of 6.25 ms (the panel runs 160 Hz): 12.5 in 19 percent of the frames, 18.75 in 67, 25 in 11, 31.25 in 1.7. Means of n frames: 2 frames p95 23.05, 4 frames 21.83, 8 frames 21.61. So of the 25.9, about 2 ms is the scene (slow stretches, which hold for 8 frames and more) and 2.9 is the long and short pairs (lag-one -0.46; a frame over 24 ms comes after a 15.5 and before a 16.7 on average).
+
+Budget, the slowest 5 percent against the median 10 percent (frames 45 to 55 percent):
+
+| ms | slow 5 % | median | difference |
+|---|---|---|---|
+| between presents | 28.92 | 18.09 | +10.83 |
+| GPU busy | 17.81 | 16.88 | +0.93 |
+| GPU wait (card idle) | 6.70 | 0.90 | +5.8 |
+| CPU busy (PresentMon) | 28.49 | 17.76 | +10.7 |
+| in the Present call | 0.29 | 0.32 | 0 |
+
+The slow frame is 10 ms of starving card, not of slow card work. In the 142 frames of the dump, the slowest fifth (23.6 ms) against the middle (18.3): each list thread 21.7 to 22.0 ms in "translating a list's calls" against 16.4 to 16.8 (52 spans a frame, 0.30 ms mean, 2.2 ms of gaps); the line's joined submissions 15.4 against 13.1; the relay's copies landing 7.4 against 6.2; heap-sync records 4.5 against 3.3; our submissions on the card 4.6 against 3.7; the title's Present waiting for the one before it to be sent 1.79 against 0.47; the send thread's ExecuteCommandLists 9.43 against 9.68 (same); the title's own spans under the dump's threshold (XMemMapPhysicalPages 0.60 against 0.65) the same. Everything the layer does is stretched together by 1.3, the list threads most (+5.5 ms, they are the pole of the log's flight lines: 21 to 27 ms of 22 to 27). That is CPU wait for a core (14 of 16 logical CPUs busy; the list threads hold about 15 ms of CPU of 25 wall in slow frames, free-cores notes), not a section that grew. The per-second logs agree: across 122 world seconds the frame mean has r 0.40 with translated calls, 0.44 with views made, 0.46 with fills and with refreshes, 0.78 with the ms title threads wait on the guards' shared lock (a symptom of load), and no single section above 0.67.
+
+Not seen before: the send thread spends 9.1 to 9.7 ms a frame inside `ExecuteCommandLists` (9.8 calls, mean 0.93 ms, up to 6.1), half of the frame, the same in slow and median frames. It is driver time on one thread and does not explain the slow frames; it is the reason the send thread is 12.7 ms of 18 busy.
+
+Verdict: nothing predicts 1 ms of screen p95 that is not already in tried.md; see the lines added there (3/12, claude/next-ms). The card is idle in the slow frames because the CPU chain (list threads, then the line) ends late, and what stretches it is the machine's 14 busy logical CPUs. Only less CPU in total moves it, at 0.6 to 1.0 ms a logical CPU, and no site of the layer offers one. What can settle the slope at a release frame's level, which fcburn2 measured only at 45 ms: `VICTORY_BURN` needs a diagnostics build; one in-run A/B with it on a release-like quick build would say whether a CPU is 0.2 or 1.0 ms here.
+
+
+## The price of a logical CPU on a release-like build (burnq-1203-1325, 3/12)
+
+Quick build with the `ab` feature (`VICTORY_BURN` now built there, its CPU in the line thread's stats), `VICTORY_AB=1.2r,VICTORY_BURN,VICTORY_BURN_MORE`, `VICTORY_BURN=4`, 150 s, 72 pairs, level 21.2 ms (p95 26.3). Each switch adds two spinning threads at our helpers' priority; they got 33.7 and 34.3 ms of CPU a frame (about 1.6 logical CPUs each pair).
+
+| per switch | p50 | mean | p95 |
+|---|---|---|---|
+| VICTORY_BURN | +1.45 ± 0.12 | +1.50 | +1.86 ± 0.23 |
+| VICTORY_BURN_MORE | +1.43 ± 0.12 | +1.52 | +1.62 ± 0.23 |
+
+So a logical CPU taken costs 0.9 ms of median frame and 1.0 to 1.2 ms of p95 here (fcburn2's 0.6 to 1.0 on a 45 ms diagnostics frame holds), about 0.045 to 0.055 ms of p95 per ms of CPU a frame. The list threads' own CPU did not move (94.3 ms a frame), the submit line went down 0.37 ms: the cost is waiting for a core, not more work. Consequence: any cut of CPU of the process (ours or the title's) of 20 ms a frame is worth about 1 ms of p95, wherever it is, and any spin or poll we add costs the same.
+
+
+## The CPU census of our threads, and why no switch is built (3/12, claude/cpu-cut; analysis of burnq-1203-1325, usb0-1203-0744 and the code, no run)
+
+Scope: our threads (submit line, relay and landing, send, helpers, wide pool, line, flight) and every spin or poll of ours. The title's threads and the list threads are other branches' work.
+
+CPU a frame by group, the 40 base phases of burnq (no burn on, the A/B line's own groups): list 94.1, submit 13.7, wide 8.7, ours 26.6, rest (the title's threads) 102.6; total 245.6 ms, 12.1 logical CPUs at 20.3 ms. (The 278.7 of the burn phases has the burn threads in it.) Ours is 49.0 ms: 20 percent of the process.
+
+What the 49.0 ms is made of (usb0 profile, inclusive shares of the running samples of each class; the shares overlap, they are not a partition):
+- submit line (13.7): the line's own work, not waiting. GetWriteWatch 14.6 percent (2.0 ms, the kernel's askings, tried to death in tried.md), `shadow::wide` 20 percent (the fork-join, its helpers are the "wide" 8.7), the wakes of those helpers (`NtAlertThreadByThreadIdEx`) 4.6 percent (0.6 ms), refresh and copies the rest.
+- wide (8.7): the helpers' memory copies and compares of the refreshes and merges; not profiled in usb0 (its thread class is not in the files). The wake and park share of it is not known: the new per-thread-name line says.
+- ours (26.6): land pool helpers 31 percent (8.3 ms: `piece_at` 17 percent inclusive, merges of what the card wrote back, 7.5 MB a frame in 343 pieces, memory bound), the send thread 22.5 percent (6.0 ms: the driver's `ExecuteCommandLists`, 9.8 calls, 0.93 ms mean), the relay 21.7 percent (5.8 ms, overlaps the pool), XMA decoding of the audio thread 5.6 percent (1.5 ms, fixed a second, not a frame: 0.08 of a CPU), texture read-back landing 4.8 percent (1.3 ms).
+
+Spins and polls of ours, ms of CPU a frame, from the stats lines of burnq and the code:
+- `VICTORY_LINE_SPIN` (on in the launcher): 2.45 ms of the line thread looking again every 20 us at a memory value (stats line, "spent looking again without sleeping"). It is the latency cut of 3/12 (alt-frames); taking it out gives 2.45 x 0.05 = 0.12 ms of p95 and loses what it was built for.
+- Present hold spin (`VICTORY_PRESENT_SPIN_US` 600, `PRESENT_DEADLINE`): at most 0.6 ms a frame (one present a frame), 0.03 ms of p95.
+- `wait_taken` (the send thread's tails, 50 us spin before the condvar): 3.4 waits a frame, at most 0.17 ms.
+- `VICTORY_WIDE_SPIN` default 0 (no spin), `WIDE_LAZY_WAKE` off (its 40 us look not run), `MAPPING_SPIN`, `stale_beside` (30 us) off or rare: under 0.1 ms.
+- The land pool, the relay and the send thread park on `WaitOnAddress`/events (profile: 69 percent of the class's samples are `ZwWaitForAlertByThreadId` in `Pool::help`, 1.9 percent a wait in `relay_worker`): no polling loop.
+Sum of what spins and is ours: about 3.2 ms, 0.16 ms of p95 at 0.05 a ms. Under the 0.3 ms bar.
+
+Work (not waiting) of ours that could go, none of it free of the picture or the order: the send thread's driver time is one thread's wall (the card's queue) and the per-call fixed cost of `ExecuteCommandLists` is not known (mean 0.93 ms a call is the list's content, not the call; merging sends is `JOIN_*`, tried); XMA 1.5 ms is the audio, real time; `piece_at` and the copies are bytes (rule 3: a byte moves once); GetWriteWatch is the kernel and serial. To reach 0.3 ms of p95 ours needs 6 ms of CPU out of 49 (12 percent); no site is above 2.5 ms except the ones that are work.
+
+Built: the A/B phase line now ends with "by thread name" (every thread with 0.3 ms a frame or more, numbers at the end of the name left off, a thread with no name by its id, most first). It names what is inside list, submit, wide, ours and the title's "rest" in the same run, so the next cut is chosen with a number for each thread. No switch of CPU is built: none predicts 0.3 ms.
+
+The run: `VICTORY_AB=1.2r,VICTORY_LINE_SPIN,VICTORY_PRESENT_DEADLINE` (the two spins of ours that exist; the line says what each costs in CPU and in frame).
+
+
+## The list threads' CPU re-ranked at 0.05 ms of p95 per ms (3/12, claude/cpu-lists; census of uswide-1203-1334 and usb0-1203-0744, no run)
+
+Base: the list threads' sampled stacks of the default exe (uswide: running 9,238 of 14,324 samples, percentages of the running ones; 94 to 104 ms of CPU a frame, 225 lists, 4,057 indirect executions and 3,972 draws a frame, burnq counters). At 0.05 ms of p95 per ms, 6 ms of CPU is the 0.3 ms bar.
+- State::tables 65 % inclusive, 12 % self (cold reads of the title's descriptor records, about 180 ns a slot over some 70,000 slot reads); ListViews::build 13 to 16 % (buffer_srv 7.5 to 9.3, driver frames inside); readable 12.5 to 13.6; card_fill_at 8.3 (uswide, NATIVE_R2=2 wide: one CopyBufferRegion on a list of copies for every constant buffer a table names, 10,000 a frame); mutex frames 6.6 self (first touches of lines other cores wrote, not waits); shadow::lookup 6.6 to 7.2; mirror_inner 3.7; close_bookkeeping 4.0; indirect_arguments 3.5; root_srv_table 4.2.
+- New and built: VICTORY_CARD_FILL_ONCE=1 (off, live with VICTORY_AB). card_fill_at made the copy for each table that names a constant buffer, with no memory of the ones the list made already (the fill_scratch path has one). The copies run in front of the list after the title submitted, so asks of the same (address, length) while the list's epoch stands read the same bytes: one copy answers them. Prediction: 8.3 % of 94 ms is 7.8 ms; the share that repeats is not counted yet (the native r2 line gives it as "answered by one made before"); at a third, 2.6 ms of CPU and as many small copies off the card (about 0.13 ms of p95 and some card time); at two thirds, 5 ms. It goes into the stack because it costs one lookup a fill.
+- Existing, compiled, never run with the CPU as the wall, so the verdicts of tried.md (measured when the card was the wall, slope 0.02 to 0.03) are open again: VIEWS_PERSIST (74 % of the views made were made before, tf2; buffer_srv 7.5 to 9.3 % of the samples, so 5 to 6 ms of CPU after the stamp checks, 0.28 ms of p95; FOUND_KEEP is on in the launcher now, so the stamp does not move at each copy as it did in ag1 where it lost +0.17); TABLES_FAST stays out (its texture stamp moves every two frames, cpuf2); FOUND_BIG (24,000 walks of the buffer map a frame of 58,000 asks; 2 ms, 0.1 ms); TWIN_COPY (at most 1.6 ms); TABLE_PREFETCH (first touches of the slot lines, 1 to 2 ms); LIGHT_LOCKS (under 1 ms: the lock is a first touch, not a compare-exchange).
+- Rejected on paper: raw twins skipped for pipelines that read none (13,100 twins a frame at 140 ns is 1.8 ms, and 0.5 after VIEWS_PERSIST); TABLE_KEY_WANTED (+0.19 in ag1, reads 23 % fewer slots, 1.5 ms); one hosted_as look for the three of a texture (1.5 ms); a lighter looked_at (1.5 ms, the dedupe is there); ROOT_SRV_FAST (the views are made once a list, the Arc count is what it saves). None passes 6 ms alone; the only mass left in these threads is the cold memory of the tables, which only fewer tables (the title's draws) remove.
+- Run: TGTDIR=/e/cargo-build/vt-cpulists CAPTURE_LOG=warn,victory_gpu=info AT=70 bash /d/VIctory-data/abrun.sh cl3 150 "CARD_FILL_ONCE VIEWS_PERSIST FOUND_BIG TWIN_COPY TABLE_PREFETCH LIGHT_LOCKS" VICTORY_FULLSCREEN=1 VICTORY_KEEP_ASPECT=1 VICTORY_SCREEN_SWAP=1
+
+
+## The list threads' switches at the new price of a CPU, in-run A/B cl3-1203 (3/12, claude/cpu-lists)
+
+Quick ab build eae2ad65, `VICTORY_AB=1.2r` over six switches, 150 s, 73 pairs, level 18.8 ms (p95 23.9). ms, ± one standard error:
+
+| switch | p50 | p95 | process CPU a frame | list CPU a frame |
+|---|---|---|---|---|
+| CARD_FILL_ONCE | -0.27 ± 0.10 | -0.26 ± 0.10 | -2.33 | -2.48 |
+| VIEWS_PERSIST | -0.04 | -0.14 | +0.89 | +0.17 |
+| TWIN_COPY | +0.02 | -0.13 | -0.38 | -0.88 |
+| TABLE_PREFETCH | -0.04 | -0.12 | -0.67 | -0.57 |
+| LIGHT_LOCKS | -0.03 | -0.03 | -0.33 | -0.47 |
+| FOUND_BIG | +0.22 | +0.24 | +0.92 | +0.96 |
+
+`CARD_FILL_ONCE` is the one clear gain, larger than its CPU alone predicts (2.3 ms of CPU at 0.05 is 0.12 ms; the rest is fewer copies on the card's copy list and 0.2 ms less on the submit line). Picture, one video run with the switch alternating (cfo1-1203-1345, 90 s): 0 pops in 1,353 frames off and 1,402 on, ferns absent 0, pot plants 24 frames in 10 stretches (the level of the runs before), no warning. On in the launcher. The others are within two errors of zero and stay as they were; `FOUND_BIG` is worse again.
+
+
+## VICTORY_LEGACY_MUL_PLAIN breaks the picture live (mp1/mp0-1203, 3/12)
+
+Two video runs of the PGO exe of main 9e095e56, 90 s each, street save: with the switch (mp1-1203-1353) 2 bad frames in 2,665 distinct (0.75 per 1,000), at 34.4 s and 79.1 s, each a frame where the palms, the trees and the bushes behind the character are gone (pop-0.png and pop-1.png of the run); without it (mp0-1203-1356) 0 in 2,843. Both replay captures were byte-identical with the switch, so the fault is in frames the captures do not hold (a zero times an infinity or a NaN that the console's multiply turns into zero, read by culling or visibility). Rejected: the guard stays. The card's -1.1 ms needs an exact form, and the card-shaders work found none that keeps the gain.

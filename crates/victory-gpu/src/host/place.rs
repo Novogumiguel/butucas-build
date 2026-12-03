@@ -264,6 +264,20 @@ pub(super) struct CardFill {
     copies: Option<StatePrelude>,
     /// The list of copies is closed (the list closed): no fill is made from then on.
     shut: bool,
+    /// `VICTORY_CARD_FILL_ONCE`: what this list filled already, by (address, length), and the list's epoch it
+    /// stands at. The copies run in front of the list, after the title submitted, so every ask of the same bytes
+    /// in one epoch reads the same bytes: one copy answers them all.
+    seen: std::collections::HashMap<(u64, u64), (ID3D12Resource, u64)>,
+    seen_epoch: u64,
+}
+
+/// `VICTORY_CARD_FILL_ONCE=1` (off by default, read live with `VICTORY_AB`): a list fills the same card bytes
+/// once while it writes no title memory (the epoch stands), not at every draw that names them. Where the bytes
+/// are: the heap's card memory, one copy to the list's chunk, as before; only the repeats of a copy go. Who reads:
+/// the shaders of the draws, through views of the one chunk place. Counted: fills left out per frame, in the
+/// native r2 line.
+fn card_fill_once() -> bool {
+    crate::toggled_off!("VICTORY_CARD_FILL_ONCE")
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -285,6 +299,7 @@ impl CardFill {
             }
         }
         self.shut = false;
+        self.seen.clear();
         let mut spare = CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (buffer, _, state, cap) in self.chunks.drain(..) {
             let (pool, most) = if cap == CARD_CHUNK_FIRST { (0, SPARE_FIRST) } else { (1, SPARE_LARGE) };
@@ -431,8 +446,28 @@ impl HostList {
         if !crate::native_r2::owns(address, len) {
             return None;
         }
+        let once = card_fill_once();
+        let epoch = self.epoch();
+        if once {
+            let mut card = self.card_fill.lock().unwrap_or_else(|e| e.into_inner());
+            if card.seen_epoch != epoch {
+                card.seen_epoch = epoch;
+                card.seen.clear();
+            } else if let Some((buffer, gpu)) = card.seen.get(&(address, len)) {
+                crate::native_r2::card_fill_same();
+                return Some((buffer.clone(), *gpu));
+            }
+        }
         let shadow = crate::shadow::find(address, len)?;
-        self.card_fill(&shadow, address, len)
+        let made = self.card_fill(&shadow, address, len)?;
+        if once {
+            let mut card = self.card_fill.lock().unwrap_or_else(|e| e.into_inner());
+            // (The epoch may have moved under a title call on another thread: then the answer is not kept.)
+            if card.seen_epoch == epoch && card.seen.len() < 4096 {
+                card.seen.insert((address, len), made.clone());
+            }
+        }
+        Some(made)
     }
 
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of

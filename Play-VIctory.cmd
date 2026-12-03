@@ -178,6 +178,8 @@ if not defined VICTORY_NATIVE_R2 set "VICTORY_NATIVE_R2=2"
 rem The line looks again every 20 us for the first 1.5 ms of a wait nothing announces (a memory value the title's CPU
 rem writes): screen p50 17.94 -> 17.52, p95 24.82 -> 23.89 (nn8 against ls1-1203).
 if not defined VICTORY_LINE_SPIN set "VICTORY_LINE_SPIN=1"
+rem One copy per list for repeated asks of the same card bytes (cl3-1203: p50 -0.27, p95 -0.26 ms, list CPU -2.5 ms a frame, 73 pairs; picture cfo1-1203-1345: 0 pops in either arm, ferns absent 0).
+if not defined VICTORY_CARD_FILL_ONCE set "VICTORY_CARD_FILL_ONCE=1"
 rem Two card arenas over R2 and R3/R4 but the pools and blocks the title's CPU reads: asked bytes -70%, submit chain
 rem -1 ms, screen p50/p95 -0.5/-0.8 in two pairs (wd2/bw0, wd3/bw1-1203); no hitch after the load fix (wd4).
 if not defined VICTORY_NATIVE_R2_LAYOUT set "VICTORY_NATIVE_R2_LAYOUT=wide"
