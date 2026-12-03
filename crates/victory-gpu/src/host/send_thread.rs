@@ -542,6 +542,7 @@ static PRESENT_WAIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// caller presents itself).
 pub(super) fn queue_present(swap_chain: IDXGISwapChain3) -> bool {
     let held = crate::queue::hold_present();
+    let deadline = crate::frame::present_deadline();
     PRESENT_QUEUED.fetch_add(1, Ordering::AcqRel);
     let queued = hand_call(move |_| {
         // Said even if Present panics: a waiter must not wait for good.
@@ -559,6 +560,8 @@ pub(super) fn queue_present(swap_chain: IDXGISwapChain3) -> bool {
         let _ran = Ran(held);
         let _showing = crate::timeline::span("the host's Present (the send thread)");
         let _call = crate::freeze::call("Present (the send thread)", 0);
+        // `VICTORY_PRESENT_DEADLINE`: held to the frame's tick here, on this thread.
+        crate::frame::hold_present(deadline, Some(&card_done));
         // SAFETY: our swap chain, held by this clone; only this thread calls Present
         // while the submitting thread waits for it in `wait_presented` before it
         // touches the buffers, and its copy is on the queue before this call.
@@ -571,6 +574,49 @@ pub(super) fn queue_present(swap_chain: IDXGISwapChain3) -> bool {
         }
     }
     queued
+}
+
+/// `VICTORY_PRESENT_DEADLINE`: waits, for at most `limit`, until the card has run
+/// what this thread queued before now (a fence of ours signalled on the host's
+/// queue, which orders it after every list executed so far), so the Present that
+/// follows flips at once and the flip lands at the tick. `true` if the card is
+/// done. On the send thread only (the fence and its event are this thread's);
+/// the title's threads are not held.
+fn card_done(limit: std::time::Duration) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    thread_local! {
+        static GATE: std::cell::RefCell<Option<(windows::Win32::Graphics::Direct3D12::ID3D12Fence, HANDLE, u64)>> = const { std::cell::RefCell::new(None) };
+    }
+    let Some(host) = super::host() else { return true };
+    GATE.with(|gate| {
+        let mut gate = gate.borrow_mut();
+        if gate.is_none() {
+            // SAFETY: plain creation calls on the host's device.
+            let made = unsafe {
+                host.device
+                    .CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE)
+                    .ok()
+                    .zip(CreateEventW(None, false, false, None).ok())
+            };
+            *gate = made.map(|(f, e)| (f, e, 0));
+        }
+        let Some((fence, event, value)) = gate.as_mut() else { return true };
+        *value += 1;
+        // SAFETY: our fence and event, used by this thread only; the queue is the host's.
+        unsafe {
+            if host.queue.Signal(&*fence, *value).is_err() {
+                return true;
+            }
+            if fence.GetCompletedValue() >= *value {
+                return true;
+            }
+            if limit >= std::time::Duration::from_millis(1) && fence.SetEventOnCompletion(*value, *event).is_ok() {
+                WaitForSingleObject(*event, limit.as_millis() as u32);
+            }
+            fence.GetCompletedValue() >= *value
+        }
+    })
 }
 
 /// Returns once every present queued has run (at once without any, and on the

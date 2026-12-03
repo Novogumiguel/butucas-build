@@ -1498,6 +1498,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let _phase = crate::freeze::enter("write watch: asking (journal, kernel, guards)");
     let r = writes_in(start, end, guarded);
     #[cfg(feature = "diagnostics")]
+    crate::origin::watched(
+        start,
+        end.saturating_sub(start),
+        whole.elapsed().as_nanos() as u64,
+        r.as_ref().map_or(0, |(n, pages)| pages.iter().filter(|p| p.1 == *n).count() as u64 * PAGE as u64),
+    );
+    #[cfg(feature = "diagnostics")]
     wr(0, whole);
     r
 }
@@ -1976,6 +1983,78 @@ pub(crate) fn nothing_put(block: usize) -> bool {
     count.load(Relaxed) < crate::titlewrite::MOST && count.fetch_add(1, Relaxed) < crate::titlewrite::MOST
 }
 
+/// Blocks of the chunk area that are guarded in the books alone (`VICTORY_NATIVE_RING=2`): no call made them
+/// read-only, so none is made to open them.
+static RING_SOFT: Bits = Bits::new();
+
+/// Whether stage 2 is live now: armed and not given up, and (with `VICTORY_RING_LIVE` named in `VICTORY_AB`,
+/// `VICTORY_RING_LIVE=1`) in a phase where it is on. Without that variable it is live for the whole run.
+pub(crate) fn ring_on() -> bool {
+    victory_core::ring::active() && ring_live()
+}
+
+fn ring_live() -> bool {
+    static NAMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*NAMED.get_or_init(|| std::env::var_os("VICTORY_RING_LIVE").is_some()) || crate::toggled_off!("VICTORY_RING_LIVE")
+}
+
+/// The title thread closes a list (stage 2): notes what it wrote, or, when an A/B phase turned the ring off, gives
+/// the blocks guarded in the books alone back to the guards once.
+pub(crate) fn ring_close() {
+    static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !victory_core::ring::active() {
+        return;
+    }
+    if ring_live() {
+        WAS.store(true, std::sync::atomic::Ordering::Relaxed);
+        ring_noted(&victory_core::ring::closed());
+    } else if WAS.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        ring_off();
+    }
+}
+
+/// `VICTORY_NATIVE_RING=2`: the title thread closed a list; `ranges` are what it wrote since its last close
+/// (the oracle's word). The blocks are opened as by a fault, and noted written: the copy of the list's
+/// submission takes them. Called on the title's thread, before the list is handed on.
+pub(crate) fn ring_noted(ranges: &[(usize, usize)]) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| victory_core::ring::set_check(crate::shadow::Shadow::ring_judge));
+    let mut last = usize::MAX;
+    for &(from, to) in ranges {
+        // `VICTORY_NATIVE_R2`: the part inside the card's heap has no host copy to take and no guard to open.
+        let parts = if crate::native_r2::owns_range(from, to.saturating_sub(from)) {
+            crate::native_r2::outside(from, to.saturating_sub(from)).map(|(at, len)| (at, at + len))
+        } else {
+            [(from, to), (0, 0)]
+        };
+        for (from, to) in parts {
+            for block in from / BLOCK..to.div_ceil(BLOCK) {
+                if block != last {
+                    open_faulted_work(block * BLOCK);
+                    last = block;
+                }
+            }
+        }
+    }
+}
+
+/// The ring is given up: the blocks guarded in the books alone are opened (and so copied at the next asking), and
+/// guarded for real from the next guarding on.
+pub(crate) fn ring_off() {
+    let g = guards();
+    let Some((lo, hi)) = victory_core::ring::area() else { return };
+    for block in lo / BLOCK..hi.div_ceil(BLOCK) {
+        if RING_SOFT.any(block, block + 1) {
+            RING_SOFT.clear(block);
+            PROTECTED.clear(block);
+            g.protected.remove(block);
+            g.clean.remove(block);
+            unpublish(block);
+            g.opened(block);
+        }
+    }
+}
+
 /// The title is about to write block by block around `at`: as by a fault.
 pub(crate) fn opened_for_writing(at: usize) {
     open_faulted(at);
@@ -1990,6 +2069,18 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// and of its page's other views are waited for, in order: the block's state
 /// is changed by nobody else meanwhile, and other faults go on beside this.
 fn open_faulted(at: usize) -> (usize, std::time::Duration) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let began = std::time::Instant::now();
+        let r = open_faulted_work(at);
+        crate::origin::fault(at, began.elapsed().as_nanos() as u64);
+        r
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    open_faulted_work(at)
+}
+
+fn open_faulted_work(at: usize) -> (usize, std::time::Duration) {
     let block = at / BLOCK;
     let began = std::time::Instant::now();
     if !port_guard() {
@@ -3166,6 +3257,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         tally(5, 1);
         tally(13, 1);
         tally(8, started.elapsed().as_nanos() as u64);
+        crate::origin::guard(0, block * BLOCK, BLOCK, started.elapsed().as_nanos() as u64);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
@@ -3185,6 +3277,33 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // `VICTORY_NATIVE_RING=2`: whole blocks of the chunk area that are open now are guarded in the books alone,
+    // with no call (the oracle tells their writes at the closes of lists); the rest as always.
+    if ring_on()
+        && let Some((lo, hi)) = victory_core::ring::area()
+    {
+        let (a, b) = (lo.div_ceil(BLOCK).max(from), (hi / BLOCK).min(to));
+        if a < b {
+            let mut run_from = from;
+            for block in a..b {
+                if g.protected.contains(block) {
+                    continue;
+                }
+                if run_from < block {
+                    protect_here(g, run_from, block);
+                }
+                PROTECTED.set(block);
+                RING_SOFT.set(block);
+                g.protected.insert(block);
+                g.clean.insert(block);
+                run_from = block + 1;
+            }
+            if run_from < to {
+                protect_here(g, run_from, to);
+            }
+            return;
+        }
+    }
     let set = |from: usize, to: usize| {
         // Not over pieces left on the card (no-access): the protection a
         // call applies is the first page's, over every page.
@@ -3216,6 +3335,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             tally(5, (to - from) as u64);
             tally(13, 1);
             tally(8, started.elapsed().as_nanos() as u64);
+            crate::origin::guard(0, from * BLOCK, (to - from) * BLOCK, started.elapsed().as_nanos() as u64);
         }
         done
     };
@@ -3340,6 +3460,14 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         g.clean.remove(block);
         unpublish(block);
     }
+    // Blocks guarded in the books alone have no call to undo (`VICTORY_NATIVE_RING=2`).
+    let soft: Vec<usize> = blocks.iter().copied().filter(|&b| RING_SOFT.any(b, b + 1)).collect();
+    for &block in &soft {
+        RING_SOFT.clear(block);
+        PROTECTED.clear(block);
+    }
+    let blocks: Vec<usize> = if soft.is_empty() { blocks.to_vec() } else { blocks.iter().copied().filter(|b| !soft.contains(b)).collect() };
+    let blocks = &blocks[..];
     // One block, with a call of its own.
     let one = |block: usize| {
         let mut old = 0;
@@ -3348,6 +3476,8 @@ fn unguard(g: &Guards, blocks: &[usize]) {
             tally(13, 1);
             tally(14, 1);
         }
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
         // SAFETY: a block we made read-only.
         unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
@@ -3358,6 +3488,8 @@ fn unguard(g: &Guards, blocks: &[usize]) {
                 VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::origin::guard(1, block * BLOCK, BLOCK, began.elapsed().as_nanos() as u64);
         PROTECTED.clear(block);
     };
     if open_runs() && blocks.len() > 1 {
@@ -3419,8 +3551,12 @@ fn open_run(from: usize, to: usize) -> bool {
         tally(13, 1);
         tally(14, (to - from) as u64);
     }
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
     // SAFETY: blocks we made read-only; only their protection changes.
     let done = unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READWRITE, &mut old) } != 0;
+    #[cfg(feature = "diagnostics")]
+    crate::origin::guard(1, from * BLOCK, (to - from) * BLOCK, began.elapsed().as_nanos() as u64);
     if done && !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
         // SAFETY: as above; the protection the first block had.
         unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
@@ -4377,6 +4513,12 @@ pub(crate) fn install() {
             let began = std::time::Instant::now();
             // (Let go again before the next look: the runtime wants the
             // guards to end a change.)
+            #[cfg(feature = "diagnostics")]
+            {
+                // SAFETY: the context the system passes.
+                let rsp = unsafe { (*context).Rsp } as usize;
+                crate::origin::fault_site(at, r.ExceptionAddress as usize, rsp);
+            }
             let (opened, _waited) = open_faulted(at);
             #[cfg(feature = "diagnostics")]
             let waited = _waited;

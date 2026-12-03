@@ -1171,7 +1171,14 @@ impl Batch {
     fn update(shadow: &Shadow, from: usize, to: usize) {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
+        #[cfg(feature = "diagnostics")]
+        crate::origin::updating(true);
         let copied = shadow.update(from, to - from);
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::origin::updating(false);
+            crate::origin::updated(from, copied, started.elapsed().as_nanos() as u64);
+        }
         // (What the next flush's order is told from: [`hot_first`].)
         shadow.note_heat(copied);
         let us = started.elapsed().as_micros() as u64;

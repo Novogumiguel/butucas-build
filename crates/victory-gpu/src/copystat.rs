@@ -167,6 +167,12 @@ pub(crate) fn add(c: C, n: u64) {
     COUNT[bank()].0[c as usize].fetch_add(n, Relaxed);
 }
 
+/// A move of title memory `[src, src + len)` that began at `moved` ended: its time, and the origin's count of it.
+pub(crate) fn moved(src: usize, len: usize, moved: std::time::Instant) {
+    add(C::MoveUs, moved.elapsed().as_micros() as u64);
+    crate::origin::refreshed(src, len, moved.elapsed().as_nanos() as u64);
+}
+
 /// The counter, all sets together, as it is now (it goes back to 0 with
 /// [`log`]).
 pub(crate) fn peek(c: C) -> u64 {
@@ -1111,6 +1117,36 @@ fn log_memory() {
         mb(crate::shadow::window_cover()),
         lists[3],
     );
+    // The blocks the windows and copies are cut from: what the block sizes
+    // (VICTORY_COPY_BLOCK_MB, VICTORY_BAR_BLOCK_MB) change is the blocks
+    // less what is held and rests, the holes; compare it with a run of the
+    // 64 MiB blocks.
+    let blocks = crate::pool::copy_blocks();
+    let holes = |b: &[u64; 6]| b[0].saturating_sub(b[1] + b[2]);
+    tracing::info!(
+        "memory, blocks of windows and copies: PC memory {} blocks of {} MiB {} MB hold {} MB, {} MB rest, {} blocks empty, \
+         holes {} MB with the empty blocks kept (VICTORY_COPY_BLOCK_MB); card memory the CPU maps {} blocks of {} MiB {} MB hold {} MB, {} MB rest, {} blocks empty, \
+         holes {} MB with the empty blocks kept (VICTORY_BAR_BLOCK_MB); holes in all {} MB; windows alive of which no page was ever copied: {} {:.0} MB, \
+         pages never copied in the others {:.0} MB",
+        blocks[0][3],
+        blocks[0][5],
+        blocks[0][0],
+        blocks[0][1],
+        blocks[0][2],
+        blocks[0][4],
+        holes(&blocks[0]),
+        blocks[1][3],
+        blocks[1][5],
+        blocks[1][0],
+        blocks[1][1],
+        blocks[1][2],
+        blocks[1][4],
+        holes(&blocks[1]),
+        holes(&blocks[0]) + holes(&blocks[1]),
+        window[8],
+        mb(window[9]),
+        mb(window[10]),
+    );
 }
 
 /// Microseconds since the first call.
@@ -1595,6 +1631,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
     log_memory();
     crate::census::log(frames);
+    crate::origin::log(frames);
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));

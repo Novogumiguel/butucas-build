@@ -16,6 +16,7 @@ Off unless `VICTORY_RECORD` is set. Build with
 | `VICTORY_RECORD_AT=<seconds>` or `f<frame>` | when: seconds after the device was made, or a number of presents. Unset: only the trigger file |
 | file `<folder>\go` | when it appears, the capture starts (always watched) |
 | `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
+| `VICTORY_RECORD_STREAM=1` | off by default. No whole copy of each CPU buffer: a hash per 4 KiB page (8 bytes) tells what changed, and write-combined buffers are read through one reused 256 MB read-back buffer. Same files, same format. Needs a `diagnostics` build and `VICTORY_NO_WATCHDOG=1`: the capture stands the title still longer than the 30 s watchdog allows. Measured once (run rec1202c, 2/12): 72 submissions, 25.7 s standing (card contents 14.5 s, CPU changes 10.9 s), 576 staging trips, 1,150 MB of changes, memory held |
 | `VICTORY_RECORD_ALWAYS=1` | record lists from the start: needed only if notes say lists were not recorded (a title that submits old lists again) |
 
 At the time given, lists are recorded for a few frames, until a frame's lists
@@ -26,6 +27,14 @@ the card is drained and its memory copied out; before each later one the card
 is drained again and what the CPU changed is written. The title stands still
 meanwhile. `frame recorder: the frame is captured` in the log and `frame.bin`
 in the folder mean it is done; `failed.txt` that it failed.
+
+While the recorder is on, the up queue (`VICTORY_UP_QUEUE`, on by default) is
+forced off, and the log says so once at info. Its copy lists are on a queue
+the capture lacks, so a replay found our buffer as it stood at the frame's
+start, and the scatter pass wrote where stale pairs said (capture of 2/12:
+72,453 of 122,606 pairs outside the buffer they write): the card was lost.
+With the queue off the recorded frame has those copies on the drawing queue.
+A capture taken with the queue on cannot be replayed whole: take it again.
 
 **Read `notes.txt`**: everything that could not be recorded is listed there
 (and in every replay's report). Only the line with the totals, waits of the
@@ -62,6 +71,12 @@ Before allocating snapshot staging or newly seen CPU buffer baselines, the
 recorder checks available physical memory and commit. Write-combined buffers
 need both a baseline and readback storage; packing and committed alignment are
 included in the estimate. At least 2 GiB must remain for the running title.
+With `VICTORY_RECORD_STREAM=1` the check counts only the hash tables and
+the one staging buffer (read from the code; the one measured run did not run
+out of memory). The log line `frame recorder: stream:`, also written when
+the capture fails, gives the tables, bytes compared, bytes read through
+staging, the trips, the time in the CPU changes, the longest submission and
+the time since the first one.
 Insufficient memory ends the capture with `failed.txt` and lets the title
 continue. This is an admission check, not a reservation against allocations
 from other threads. A directory without `frame.bin` is incomplete even when

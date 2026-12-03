@@ -35,6 +35,83 @@ pub fn skip_pipelines(cmds: Vec<Cmd>, psos: &HashSet<u32>) -> (Vec<Cmd>, u32) {
     (out, dropped)
 }
 
+/// Drops the one-group dispatches of `psos` (what a joined pass could not make
+/// cheaper by walking a table: a dispatch is a floor of its own); how many.
+pub fn skip_small_dispatches(cmds: Vec<Cmd>, psos: &HashSet<u32>) -> (Vec<Cmd>, u32) {
+    let mut bound = NONE;
+    let mut dropped = 0;
+    let out = cmds
+        .into_iter()
+        .filter(|c| {
+            if let Cmd::Pipeline { pso } = c {
+                bound = *pso;
+            }
+            let drop = matches!(c, Cmd::Dispatch { groups: [1, 1, 1] }) && psos.contains(&bound);
+            dropped += u32::from(drop);
+            !drop
+        })
+        .collect();
+    (out, dropped)
+}
+
+/// Narrows the compare passes of `psos` (the shader that takes a table of runs) to
+/// the pieces `flags` (the compare's results of an earlier run, one dword a piece,
+/// odd where the piece differed) say changed: each run is cut to its first and last
+/// flagged piece, one with none goes, a pass with no run left goes. What the
+/// pieces left out would have found is nothing, so it is the least a perfect
+/// predictor of writes could save (an oracle, for the replay only); how many
+/// pieces that took out.
+pub fn narrow_compares(cmds: Vec<Cmd>, psos: &HashSet<u32>, flags: &[u32]) -> (Vec<Cmd>, u32) {
+    let mut bound = NONE;
+    let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
+    let mut at: Option<usize> = None;
+    let mut cut = 0;
+    for c in cmds {
+        match &c {
+            Cmd::Pipeline { pso } => {
+                bound = *pso;
+                at = None;
+            }
+            Cmd::Constants { graphics: false, param: 0, offset: 0, values } if psos.contains(&bound) && values.len() >= 4 => {
+                at = Some(out.len());
+            }
+            Cmd::Dispatch { .. } if psos.contains(&bound) => {
+                if let Some(i) = at.take()
+                    && let Cmd::Constants { values, .. } = &out[i]
+                    && values[2] != 0
+                    && values.len() == 4 + 4 * values[3] as usize
+                {
+                    let mut kept: Vec<u32> = values[..4].to_vec();
+                    let mut groups = 0;
+                    let mut runs = 0;
+                    let before: u32 = values[4..].chunks_exact(4).map(|r| r[1]).sum();
+                    for r in values[4..].chunks_exact(4) {
+                        let flagged = |p: u32| flags.get((r[2] / 4 + p) as usize).is_some_and(|f| f & 1 != 0);
+                        let (Some(lo), Some(hi)) = ((0..r[1]).find(|&p| flagged(p)), (0..r[1]).rev().find(|&p| flagged(p))) else {
+                            continue;
+                        };
+                        kept.extend_from_slice(&[r[0] + lo, hi - lo + 1, r[2] + lo * 4, r[3]]);
+                        groups += hi - lo + 1;
+                        runs += 1;
+                    }
+                    cut += before - groups;
+                    if runs == 0 {
+                        out.remove(i);
+                        continue;
+                    }
+                    kept[3] = runs;
+                    out[i] = Cmd::Constants { graphics: false, param: 0, offset: 0, values: kept };
+                    out.push(Cmd::Dispatch { groups: [groups, 1, 1] });
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    (out, cut)
+}
+
 /// Drops unordered-access barriers; how many.
 pub fn no_uav_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
     let mut dropped = 0;

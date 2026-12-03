@@ -1161,7 +1161,7 @@ extern "system" fn present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource, spaces },
+            Shown { frame, resource, spaces, deadline: crate::frame::flip_deadline() },
         );
         called.end();
         crate::quality::frame();
@@ -1198,7 +1198,7 @@ extern "system" fn present(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, spaces },
+            Shown { frame, resource: resource as usize, spaces, deadline: crate::frame::flip_deadline() },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1275,6 +1275,8 @@ struct Shown {
     /// The title's colour space number for each plane (`hdr::UNKNOWN_SPACE`
     /// when absent or with `VICTORY_HDR` off).
     spaces: [u32; 2],
+    /// The tick the title's last flip wait stood for (`VICTORY_PRESENT_DEADLINE`).
+    deadline: Option<std::time::Instant>,
 }
 
 /// Shows `texture` (with optional `overlay` plane blended over it) in our window.
@@ -1288,7 +1290,9 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
+    crate::frame::set_present_deadline(what.deadline);
     let shown = host.present_planes_with(texture, state, overlay, what.spaces, what.frame);
+    crate::frame::set_present_deadline(None);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]

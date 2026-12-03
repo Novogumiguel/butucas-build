@@ -910,6 +910,10 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                 // What stays on the card (`crate::lazy`) is newer there than
                 // on the CPU's side: it never goes up.
                 let ranges = crate::lazy::cut(shadow, joined(std::mem::take(&mut *dirty)));
+                #[cfg(feature = "diagnostics")]
+                for &(from, to) in &ranges {
+                    crate::origin::sent(shadow.start as usize + from, to - from);
+                }
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -1154,6 +1158,9 @@ pub(crate) struct CardSpan {
     pub(crate) first: u32,
     pub(crate) pieces: u32,
     pub(crate) skew: u32,
+    /// The number of its first piece in the store marks' space, when the compare takes the
+    /// marks' word for each piece (`crate::marks`); [`crate::marks::NONE`] otherwise.
+    pub(crate) mark: u32,
 }
 
 /// [`CardSpan`] for offsets `[from, to)` (`from < to`) of a copy of title
@@ -1166,6 +1173,7 @@ fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
         first: pieces.start as u32,
         pieces: pieces.len() as u32,
         skew: (start % PIECE) as u32,
+        mark: u32::MAX,
     }
 }
 
@@ -1197,6 +1205,7 @@ mod card_tests {
             first,
             pieces,
             skew: 7,
+            mark: u32::MAX,
         };
         let runs = vec![run(40, 1), run(3, 2), run(4, 1), run(5, 3), run(40, 1), run(9, 1), run(41, 2), run(100, 1)];
         let mut wanted: Vec<u32> = runs.iter().flat_map(|r| r.first..r.first + r.pieces).collect();
@@ -3554,6 +3563,8 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    #[cfg(feature = "diagnostics")]
+    crate::origin::landed(at, merged.len());
     crate::watch::landing(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
@@ -4191,15 +4202,25 @@ pub(crate) fn windows() -> [u64; 3] {
 /// bytes (they stay until the title writes the slot again); the windows a
 /// list or a pass over the heap holds and their bytes; the windows asked
 /// for without a length (root views, which keep the 4 MiB grid) and their
-/// bytes; and the window grid in bytes ([`window`]).
+/// bytes; the window grid in bytes ([`window`]); the windows no page of
+/// which was ever copied, their bytes, and the bytes of the pages never
+/// copied of the other windows.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn window_use() -> [u64; 8] {
-    let mut out = [0u64; 8];
+pub(crate) fn window_use() -> [u64; 11] {
+    let mut out = [0u64; 11];
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
+        // Windows nothing was ever copied into (a view made, nothing read
+        // through it), and the pages never copied of the others.
+        if pages == 0 {
+            out[8] += 1;
+            out[9] += s.len;
+        } else {
+            out[10] += s.len.saturating_sub(pages * PAGE as u64);
+        }
         if crate::host::references(&s.buffer) > 1 {
             out[1] += 1;
             out[2] += s.len;
@@ -4728,6 +4749,8 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        #[cfg(feature = "diagnostics")]
+        victory_core::ring::referenced(list as *const HostList as usize, address as usize, (address + len) as usize);
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -4830,6 +4853,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::origin::declared(address as usize, len as usize);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -5363,6 +5388,8 @@ impl Shadow {
     /// Census (`crate::declare`): offsets `[lo, hi)` of this copy were
     /// fetched from the card as changed by a flight.
     pub(crate) fn census_fetched(&self, lo: usize, hi: usize) {
+        #[cfg(feature = "diagnostics")]
+        crate::origin::fetched(self.start as usize + lo, hi - lo);
         crate::declare::fetched(self.len, self.start as usize + lo, hi - lo);
     }
 
@@ -6267,6 +6294,87 @@ impl Shadow {
         }
     }
 
+    /// The judge of `VICTORY_NATIVE_RING=2`: whether the copy holds what title memory holds in `[from, to)`
+    /// (its run in the copy that holds it). A difference beyond runs of a node's size (24 bytes: the title's
+    /// own fence nodes sit among the allocations and are linked after the list is closed, which no shader
+    /// reads) is a change the oracle did not copy: the ring is given up, once, and said.
+    pub(crate) fn ring_judge(from: usize, to: usize) -> bool {
+        let Some(shadow) = find(from as u64, 1) else { return true };
+        let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+        // (`VICTORY_NATIVE_R2`: the card's heap has no host copy to judge.)
+        if shadow.place.is_some() || from < start || crate::native_r2::owns_range(from, to.saturating_sub(from)) {
+            return true;
+        }
+        let to = to.min(end);
+        let mut title = vec![0u8; PAGE];
+        let area = victory_core::ring::area().unwrap_or((0, 0));
+        // A word that became a pointer into the chunk area, from zero or from another such pointer, is a link the
+        // title patched into a record of its own command stream after the list was closed (the record's slots at
+        // +0x60 and +0x68, and the tail slot at +0x70 of the one before it: traced in the title's code, read by its
+        // CPU only). Not a byte the card reads, so not a miss.
+        let linked = |held: &[u8], title: &[u8], (lo, hi): (usize, usize)| {
+            let (Ok(h), Ok(t)) = (<[u8; 8]>::try_from(held), <[u8; 8]>::try_from(title)) else { return false };
+            let (h, t) = (usize::from_le_bytes(h), usize::from_le_bytes(t));
+            (lo..hi).contains(&t) && (h == 0 || (lo..hi).contains(&h))
+        };
+        let (mut at, mut big, mut small) = (from, 0usize, 0usize);
+        let mut first = 0;
+        while at < to {
+            let n = (PAGE - at % PAGE).min(to - at);
+            crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+            // SAFETY: inside the copy's mapping (`[start, end)`); only compared.
+            let held = unsafe { std::slice::from_raw_parts(shadow.data.add(at - start).cast_const(), n) };
+            if held != &title[..n] {
+                // Runs of differing 8-byte words.
+                let mut run = 0usize;
+                for (i, (a, b)) in held.chunks(8).zip(title[..n].chunks(8)).enumerate() {
+                    if a != b && !linked(a, b, area) {
+                        run += 1;
+                        if run == 1 && first == 0 {
+                            first = at + i * 8;
+                        }
+                    } else if run > 0 {
+                        if run > 3 { big += 1 } else { small += 1 }
+                        run = 0;
+                    }
+                }
+                if run > 0 {
+                    if run > 3 { big += 1 } else { small += 1 }
+                }
+            }
+            at += n;
+        }
+        // (`VICTORY_RING_JUDGE_TRIP=0`: the differences are counted and the first said, the ring stays.)
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if big + small > 0 && SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+            tracing::info!(
+                from = format_args!("{from:#x}"),
+                to = format_args!("{to:#x}"),
+                first = format_args!("{first:#x}"),
+                big,
+                small,
+                "ring judge: the copy differs from title memory"
+            );
+        }
+        if big > 0 {
+            victory_core::ring::note_hit();
+        }
+        if std::env::var_os("VICTORY_RING_JUDGE_TRIP").is_some_and(|v| v == "0") {
+            return big == 0;
+        }
+        if big > 0 && victory_core::ring::trip() {
+            victory_core::ring::note_hit();
+            tracing::warn!(
+                first = format_args!("{first:#x}"),
+                runs = big,
+                id = "E-GPU-RING-JUDGE-CHANGED",
+                "VICTORY_NATIVE_RING=2: the copy of a chunk differs from title memory beyond node-sized runs: the ring is given up"
+            );
+            crate::watch::ring_off();
+        }
+        big == 0
+    }
+
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer. The bytes, and whether runs
@@ -6294,6 +6402,11 @@ impl Shadow {
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
+        // (`VICTORY_NATIVE_RING` check: those inside the oracle's chunks.)
+        #[cfg(feature = "diagnostics")]
+        let oracle = victory_core::ring::area().filter(|&(lo, hi)| from < hi && to > lo);
+        #[cfg(feature = "diagnostics")]
+        let mut first_pages: Vec<usize> = Vec::new();
         let last = (to - 1) / PAGE;
         let mut skips = skip.iter().peekable();
         for page in from / PAGE..=last {
@@ -6315,6 +6428,10 @@ impl Shadow {
             let taken = (*at).max(ranged);
             if taken == 0 || write > taken {
                 let again = taken != 0;
+                #[cfg(feature = "diagnostics")]
+                if !again && oracle.is_some() {
+                    first_pages.push(page * PAGE);
+                }
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest. A page left out keeps the
                 // asking of its last real copy.
@@ -6343,6 +6460,12 @@ impl Shadow {
         }
         // Runs held before exist where pages taken before were stale.
         let left_out = leave_out && !again_at.is_empty();
+        #[cfg(feature = "diagnostics")]
+        if let Some((lo, hi)) = oracle {
+            let pages: Vec<usize> = again_at.iter().map(|&(p, _)| p * PAGE).filter(|&a| a >= lo && a < hi).collect();
+            let firsts: Vec<usize> = first_pages.iter().copied().filter(|&a| a >= lo && a < hi).collect();
+            victory_core::ring::check(from.max(lo), to.min(hi), &pages, &firsts);
+        }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         if refresh_split() {
             for &(a, b, known) in &runs {
@@ -7077,6 +7200,11 @@ impl Shadow {
             let merged =
                 unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::origin::fetched(self.start as usize + lo, hi - lo);
+                crate::origin::landed(self.start as usize + lo, merged as usize);
+            }
             if merged > 0 {
                 self.note_landing(lo, hi);
             }
@@ -7699,7 +7827,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let big = cards() && (size >= card_limits().0 || card_all());
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        // `VICTORY_NATIVE_R2`: title memory that is the card's own mapped heap.
+        if let Some(placed) = crate::native_r2::place_for(key.0, len, false).or_else(|| crate::port::place_for(key.0, len, false)) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -8420,7 +8549,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, mark: Option<u64>
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::native_r2::place_for(start, len, true)
+        .or_else(|| crate::port::place_for(start, len, true))
+        .or_else(|| crate::inplace::place_for(start, len, true))
+    {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());

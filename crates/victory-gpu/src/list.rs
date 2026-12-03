@@ -1086,6 +1086,8 @@ extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
     if !this.is_null() {
+        // Stage 2 of `VICTORY_NATIVE_RING`: what this thread allocated for the list is written now.
+        crate::watch::ring_close();
         if let Some(host) = held_host(this) {
             host.close();
         }

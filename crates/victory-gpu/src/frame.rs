@@ -30,6 +30,8 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// The event the title waits for before it presents (the flip).
+const FLIP: u32 = 2;
 
 /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
 /// title's (zero: no wait). Read once.
@@ -253,8 +255,16 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
+        // `VICTORY_PRESENT_DEADLINE`: the flip wait ends `lead` before its tick and
+        // the send thread holds the present to the tick (`hold_present`), so the
+        // chain after the wake (title thread, line, send thread) has slack to
+        // spend instead of landing after the tick.
+        let wait_now = if kind == FLIP && deadline_on() { wait.saturating_sub(lead()) } else { wait };
+        if !wait_now.is_zero() {
+            std::thread::sleep(wait_now);
+        }
+        if kind == FLIP {
+            *FLIP_AT.lock().unwrap_or_else(|e| e.into_inner()) = tick_at(tick);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
@@ -311,6 +321,227 @@ pub(crate) extern "system" fn wait(
         "frame wait"
     );
     hr
+}
+
+/// `VICTORY_PRESENT_DEADLINE=1` (off by default, live with `VICTORY_AB`): the
+/// DXGI Present of a frame is held to the tick its flip wait stood for, by a
+/// high-resolution waitable timer and a short spin, and the flip wait itself ends
+/// `VICTORY_PRESENT_LEAD_US` (default 2000) before the tick. With it off the title
+/// presents when the wait ends, after the tick plus the wake and the line's
+/// hand-offs, whose lateness is the tail of the screen's frame times (nulldraws
+/// run of 2/12: present 0.34 ms after the tick at the median, 2.0 ms at p95).
+/// Where the bytes are: none; this moves the time of a call, not data. Who
+/// reads it: the title's thread (flip wait) and the send thread (Present).
+/// The counters run in both arms.
+pub(crate) fn deadline_on() -> bool {
+    crate::toggled_off!("VICTORY_PRESENT_DEADLINE")
+}
+
+fn env_us(name: &str, default: u64) -> Duration {
+    Duration::from_micros(std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default))
+}
+
+/// How long before its tick the flip wait ends (`VICTORY_PRESENT_LEAD_US`).
+fn lead() -> Duration {
+    static LEAD: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LEAD.get_or_init(|| env_us("VICTORY_PRESENT_LEAD_US", 2000))
+}
+
+/// How long the hold spins at its end (`VICTORY_PRESENT_SPIN_US`): the
+/// high-resolution timer at time-critical priority wakes 0.5 ms late at the
+/// median for waits up to 2 ms, p99 0.58 ms, max 0.62 ms (probe outside the
+/// game, 12 busy threads), so the timer is set 0.6 ms short and the rest is a spin.
+fn spin() -> Duration {
+    static SPIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *SPIN.get_or_init(|| env_us("VICTORY_PRESENT_SPIN_US", 600))
+}
+
+/// The instant of a tick of our clock.
+fn tick_at(tick: u64) -> Option<Instant> {
+    let clock = clock();
+    let c = clock.as_ref()?;
+    if c.interval.is_zero() {
+        return None;
+    }
+    let ticks = tick.checked_sub(c.first)?;
+    Some(c.start + Duration::from_nanos((u128::from(ticks) * c.interval.as_nanos()).min(u128::from(u64::MAX)) as u64))
+}
+
+/// The tick the last flip wait ended on (what the next present stands for).
+static FLIP_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Taken by the title's thread at its present: the tick this frame's present
+/// belongs to.
+pub(crate) fn flip_deadline() -> Option<Instant> {
+    *FLIP_AT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+thread_local! {
+    /// The deadline of the present job this thread is running.
+    static PRESENT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set (and cleared) around a present job of the line.
+pub(crate) fn set_present_deadline(at: Option<Instant>) {
+    PRESENT_AT.set(at);
+}
+
+/// The present job's deadline.
+pub(crate) fn present_deadline() -> Option<Instant> {
+    PRESENT_AT.get()
+}
+
+/// Upper edges (microseconds, signed) of the lateness buckets.
+const EDGES: [i64; 23] = [
+    -4000, -3000, -2000, -1500, -1000, -700, -500, -300, -200, -100, 0, 100, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 8000, i64::MAX,
+];
+/// [arm: off, on][arrival, call][bucket], and the frames of each arm.
+static HIST: [[[AtomicU64; 23]; 2]; 2] = [const { [const { [const { AtomicU64::new(0) }; 23] }; 2] }; 2];
+
+/// Presents held with the card's work done by the time of the wait / not done
+/// (`VICTORY_PRESENT_DEADLINE`, on arm only).
+static CARD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn signed_us(a: Instant, b: Instant) -> i64 {
+    if a >= b { a.duration_since(b).as_micros() as i64 } else { -(b.duration_since(a).as_micros() as i64) }
+}
+
+fn bucket(us: i64) -> usize {
+    EDGES.iter().position(|&e| us <= e).unwrap_or(EDGES.len() - 1)
+}
+
+/// Called by whoever calls DXGI's Present, just before it: waits for the
+/// deadline with the switch on, and counts when the frame was ready against
+/// the tick (arrival) and when the call was made (call), in both arms.
+/// `card`, when given, waits (at most the time it is given) until the card has
+/// finished what was queued before the present, so that the flip, which the card
+/// makes when it has run the present, lands at the tick; it says whether the
+/// card was done. If it is not, the present goes at once (it queues behind the
+/// work anyway).
+pub(crate) fn hold_present(deadline: Option<Instant>, card: Option<&dyn Fn(Duration) -> bool>) {
+    let Some(at) = deadline else { return };
+    let on = deadline_on();
+    let arrived = signed_us(Instant::now(), at);
+    if on && arrived < 0 {
+        // The timer's wake is late under load unless the thread outranks the
+        // busy ones (probe outside the game, 12 busy threads on 16 logical:
+        // overshoot p95 14 to 20 ms at normal priority, p99 0.58 ms and max
+        // 0.62 ms at time-critical, for 1 to 16 ms waits), so the hold runs at
+        // time-critical and gives the priority back at its end.
+        let _boost = Boost::new();
+        let hold = at.saturating_duration_since(Instant::now());
+        if let Some(card) = card {
+            let done = card(hold.saturating_sub(spin()));
+            CARD[usize::from(done)].fetch_add(1, Ordering::Relaxed);
+        }
+        let hold = at.saturating_duration_since(Instant::now());
+        let early = hold.saturating_sub(spin());
+        if !early.is_zero() {
+            timer_wait(early);
+        }
+        while Instant::now() < at {
+            std::hint::spin_loop();
+        }
+    }
+    let called = signed_us(Instant::now(), at);
+    HIST[usize::from(on)][0][bucket(arrived)].fetch_add(1, Ordering::Relaxed);
+    HIST[usize::from(on)][1][bucket(called)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The calling thread at time-critical priority until dropped.
+struct Boost(i32);
+
+impl Boost {
+    #[cfg(windows)]
+    fn new() -> Self {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        // SAFETY: plain calls on the calling thread's pseudo handle.
+        unsafe {
+            let was = GetThreadPriority(GetCurrentThread());
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            Boost(was)
+        }
+    }
+    #[cfg(not(windows))]
+    fn new() -> Self {
+        Boost(0)
+    }
+}
+
+impl Drop for Boost {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        // SAFETY: plain call on the calling thread's pseudo handle, with the priority it had.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn timer_wait(d: Duration) {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+    thread_local! {
+        static TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    if TIMER.get() == 0 {
+        // SAFETY: plain call; a null name and null attributes make an unnamed timer of ours.
+        let h = unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) };
+        TIMER.set(h as usize);
+    }
+    let h = TIMER.get() as windows_sys::Win32::Foundation::HANDLE;
+    let due = -((d.as_nanos() / 100) as i64);
+    // SAFETY: `h` is this thread's timer (or null, which the call refuses); `due` lives through the call.
+    if !h.is_null() && unsafe { SetWaitableTimer(h, &due, 0, None, std::ptr::null(), 0) } != 0 {
+        // SAFETY: the same handle, waited by the thread that owns it.
+        unsafe { WaitForSingleObject(h, INFINITE) };
+    } else {
+        std::thread::sleep(d);
+    }
+}
+
+#[cfg(not(windows))]
+fn timer_wait(d: Duration) {
+    std::thread::sleep(d);
+}
+
+/// The counters of both arms, one line, since the start (logged with the
+/// frame rate): frames ready before the tick, after it, and the lateness of the
+/// frame's arrival and of the call to Present against the tick (p50, p95).
+pub(crate) fn pace_report() {
+    for (arm, name) in ["off", "on"].iter().enumerate() {
+        let h: Vec<Vec<u64>> = (0..2).map(|k| HIST[arm][k].iter().map(|n| n.load(Ordering::Relaxed)).collect()).collect();
+        let total: u64 = h[0].iter().sum();
+        if total == 0 {
+            continue;
+        }
+        let before: u64 = h[0].iter().zip(EDGES).filter(|&(_, e)| e <= 0).map(|(n, _)| *n).sum();
+        let pct = |v: &[u64], q: f64| {
+            let want = (total as f64 * q).ceil() as u64;
+            let mut seen = 0;
+            for (n, e) in v.iter().zip(EDGES) {
+                seen += n;
+                if seen >= want {
+                    return e;
+                }
+            }
+            i64::MAX
+        };
+        tracing::info!(
+            target: "victory_gpu::frames",
+            "present deadline {name}: {total} presents, ready before the tick {before} ({:.1} %), after {}; arrival against the tick (us, bucket upper edge) p50 {} p95 {}; call p50 {} p95 {}; card done when the hold began {} not done {}",
+            before as f64 * 100.0 / total as f64,
+            total - before,
+            pct(&h[0], 0.5),
+            pct(&h[0], 0.95),
+            pct(&h[1], 0.5),
+            pct(&h[1], 0.95),
+            if arm == 1 { CARD[1].load(Ordering::Relaxed) } else { 0 },
+            if arm == 1 { CARD[0].load(Ordering::Relaxed) } else { 0 }
+        );
+    }
 }
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame

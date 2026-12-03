@@ -21,6 +21,9 @@ use crate::shader::{MAX_FILE, Source, sources};
 struct Tally {
     containers: usize,
     duplicates: usize,
+    /// With `VICTORY_STORE_MARKS=1`, per kind of program (compute, other): programs marked,
+    /// programs with a store that has no mark, programs with no store to mark.
+    marks: [[usize; 3]; 2],
     programs: usize,
     translated: usize,
     instructions: usize,
@@ -98,6 +101,9 @@ impl Tally {
 
     fn merge(&mut self, other: Tally) {
         self.containers += other.containers;
+        for (a, b) in self.marks.iter_mut().flatten().zip(other.marks.iter().flatten()) {
+            *a += b;
+        }
         self.duplicates += other.duplicates;
         self.programs += other.programs;
         self.translated += other.translated;
@@ -414,6 +420,13 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    if emit::store_marks() {
+        for (kind, [marked, partial, none]) in ["compute", "vertex, pixel and mesh"].into_iter().zip(t.marks) {
+            println!(
+                "store marks  {kind} programs: {marked} marked, {partial} with a store that cannot be marked (translated as without), {none} with nothing to mark"
+            );
+        }
+    }
     let (gs_pipelines, gs_lines) = if pipelines {
         geometry_pairs(&lock(&kept_geometry))
     } else {
@@ -675,7 +688,24 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit_with_retries(container, &p, &program, &s, &i, &r) {
+                    let (made, complete) = emit::emit_with_marks(container, &p, &program, &s, &i, &r);
+                    // (A program with a store that has no mark is taken as without the marks.)
+                    let made = if emit::store_marks() {
+                        let marked = made.as_ref().is_ok_and(|m| {
+                            m.user_data.iter().any(|u| u.root == victory_shader::native::RootType::Other(emit::USER_MARK_SLOT))
+                        });
+                        if made.is_ok() {
+                            t.marks[usize::from(!compute)][if marked { 0 } else if complete { 2 } else { 1 }] += 1;
+                        }
+                        // (A marked program whose code is the plain one is a mark that is not there.)
+                        if marked && let (Ok(m), Ok(plain)) = (&made, emit::emit_with_retries(container, &p, &program, &s, &i, &r)) && m.dxil == plain.dxil {
+                            t.fail("store marks: a marked program's code is the plain code".to_owned(), label);
+                        }
+                        if made.is_ok() && !complete { emit::emit_with_retries(container, &p, &program, &s, &i, &r) } else { made }
+                    } else {
+                        made
+                    };
+                    match made {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;

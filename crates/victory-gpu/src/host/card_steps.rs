@@ -2157,8 +2157,15 @@ impl Host {
         let mut copied = Vec::new();
         for op in ops.iter() {
             if let To::Copy(to, dst) = &op.to {
+                #[cfg(feature = "diagnostics")]
+                crate::origin::copied_to(*dst, op.len);
                 to.gpu_writes(&own.list, *dst as u64, op.len as u64);
                 copied.push((to.clone(), *dst, *dst + op.len));
+                if crate::marks::check()
+                    && let Some(span) = to.card_span(*dst, *dst + op.len)
+                {
+                    crate::marks::ours(to, span);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]

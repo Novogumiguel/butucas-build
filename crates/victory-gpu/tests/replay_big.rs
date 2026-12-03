@@ -350,6 +350,7 @@ fn a_frame_of_a_titles_size() {
         at: At::Frame(4),
         frames: 1,
         always: false,
+        stream: std::env::var_os("VICTORY_RECORD_STREAM").is_some_and(|v| v == "1"),
     };
     let folder = record::start(settings, &device).unwrap();
     let began = Instant::now();

@@ -31,6 +31,7 @@ mod geometry;
 mod lanes;
 use lanes::lane_uniform;
 pub(super) use lanes::wave_local;
+pub(super) mod marks;
 mod mesh_first;
 mod rewrites;
 use rewrites::{med3_clamp_on, minmax_nonzero};
@@ -443,6 +444,8 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Group barriers emitted when each loop header's lowering began ([`Self::loop_live`]).
+    loop_barriers: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// A geometry program's rings (`geometry.rs`).
@@ -457,6 +460,25 @@ struct Lower<'a> {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// `VICTORY_LOOP_LANE_EXIT` (off by default, read once, part of the shader cache key): a compute loop closed by an
+/// unconditional jump, which only the hang guard ([`LOOP_LIMIT`]) ends when no lane takes one of its exits, also
+/// leaves, through the guard's own exit, once no lane of the host wave has its EXEC bit set at the back edge. Without it
+/// such a wave spins to the limit (4,096 passes) doing nothing: c4183d3c ran 0.46 ms of it in the replay (a console
+/// wave64 run as two host waves of 32 that do not meet: the half whose lanes are all done never sees the other half end).
+/// `1`: only where [`Lowerer::loop_live`] proves it exact: no group barrier in the loop; every way out is a lane's own
+/// branch whose condition, with what reaching its block says, implies the header's EXEC bit (a lane without it cannot
+/// leave, and its vector instructions are guarded by the same bit, so each pass left out did nothing visible, and the
+/// guard's exit is where the spin ended). `2`: the same without the proof about the ways out (the diagrams cannot relate
+/// an `s_cbranch_scc0` on a mask to the header's bit): the replay's pictures are the test.
+pub(crate) fn loop_lane_exit_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_LOOP_LANE_EXIT").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
 
 /// What reads a value.
 #[derive(Clone, Copy)]
@@ -1278,6 +1300,7 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        marks::begin(x.native);
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -1724,6 +1747,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            loop_barriers: HashMap::new(),
             abort: None,
             gs: geometry::State::default(),
         }
@@ -2393,6 +2417,9 @@ impl<'a> Lower<'a> {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             self.s.m.owner_now = b;
+            if self.counters.contains_key(&b) {
+                self.loop_barriers.insert(b, self.s.barriers);
+            }
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -12499,6 +12526,7 @@ impl<'a> Lower<'a> {
                 }
                 self.end_guarded(second, &[]);
             }
+            self.mark_written(src, byte, bits / 8);
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -12529,6 +12557,7 @@ impl<'a> Lower<'a> {
                 Some(v) if returns => self.i32_of(v)?,
                 _ => self.s.m.i32(0),
             };
+            let marked = self.mark_offset(index, off, used.map_or(0, |u| u.stride));
             let at = self.begin_guarded(guard);
             let i32t = self.s.t.i32;
             let r = if op == u32::MAX {
@@ -12551,6 +12580,7 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
             };
+            self.mark_written(src, marked, 4);
             let r = self.end_guarded(at, &[(r, old)])[0];
             if returns {
                 self.write(inst, Reg::V(reg), r, None);
@@ -12608,6 +12638,7 @@ impl<'a> Lower<'a> {
                 for x in vals {
                     args.push(self.as_float(x));
                 }
+                self.mark_missing();
                 (69, "bufferStore.f32")
             } else {
                 match index {
@@ -12638,9 +12669,13 @@ impl<'a> Lower<'a> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
+            let marked = self.mark_offset(index, off, used.map_or(0, |u| u.stride));
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
+            if !typed {
+                self.mark_written(src, marked, 4 * count);
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -13430,6 +13465,89 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// With [`loop_lane_exit_mode`]: the lane's EXEC bit along the back edge from IR block `b` to the loop header `t`, as
+    /// a value in the current block, when a wave with no lane having it can leave (see the switch). None when the
+    /// switch is off or any of these fails: a compute program; no meeting of host waves; the header has an EXEC phi;
+    /// no `s_barrier` in the loop; every way out of the loop is a lane's own branch whose condition, with what reaching
+    /// its block says, implies the header's EXEC bit (so a lane without it never leaves, and what it would do in the
+    /// passes left out is nothing: its vector instructions are guarded by the same bit).
+    fn loop_live(&mut self, t: usize, b: usize) -> Option<V> {
+        if loop_lane_exit_mode() == 0 {
+            return None;
+        }
+        match self.loop_live_why(t, b) {
+            Ok(live) => {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    super::wave_why!("LOOP-LANE-EXIT yes (loop at IR block {t})");
+                }
+                Some(live)
+            }
+            Err(why) => {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    super::wave_why!("LOOP-LANE-EXIT no (loop at IR block {t}): {why}");
+                }
+                None
+            }
+        }
+    }
+
+    fn loop_live_why(&mut self, t: usize, b: usize) -> Result<V, &'static str> {
+        if self.s.pixel || self.s.mesh.is_some() || self.s.threads.is_none() {
+            return Err("not a compute program");
+        }
+        let (p, st) = (self.x.p, self.x.st);
+        let at = p.blocks[t].preds.iter().position(|&q| q == b).ok_or("no back edge")?;
+        let phi = p.blocks[t].phis.iter().find(|ph| ph.reg == Reg::S(EXEC)).ok_or("no EXEC phi at the header")?;
+        let back = *st.phi_masks.get(&phi.value).and_then(|v| v.get(at)).ok_or("no lane bit along the back edge")?;
+        let header = *st.masks.get(&phi.value).ok_or("no lane bit of the header's EXEC")?;
+        // the natural loop: the blocks that reach the latch without passing the header
+        let n = p.blocks.len();
+        let mut inside = vec![false; n];
+        inside[t] = true;
+        let mut work = vec![b];
+        while let Some(q) = work.pop() {
+            if inside[q] {
+                continue;
+            }
+            inside[q] = true;
+            work.extend(p.blocks[q].preds.iter().copied());
+        }
+        // (a group barrier of the lowering inside the loop, of an exchange or a meeting of host waves, or
+        // one the program holds: a wave that left would be missing there)
+        if self.loop_barriers.get(&t) != Some(&self.s.barriers) {
+            return Err("a group barrier in the loop");
+        }
+        for q in (0..n).filter(|&q| inside[q]) {
+            if self.rpo[q] > self.rpo[b] {
+                return Err("a block of the loop is lowered after its latch");
+            }
+            if p.blocks[q].insts.iter().any(|i| i.name() == "s_barrier") {
+                return Err("a barrier in the loop");
+            }
+            let ways: Vec<(usize, bool)> = match st.exits[q] {
+                LaneExit::Jump(to) => vec![(to, true)],
+                LaneExit::Branch { taken, not_taken, .. } => vec![(taken, true), (not_taken, false)],
+                LaneExit::End => vec![],
+                LaneExit::Indirect => return Err("an indirect jump"),
+            };
+            for (to, is_taken) in ways {
+                if inside[to] {
+                    continue;
+                }
+                let LaneExit::Branch { when, .. } = st.exits[q] else {
+                    return Err("a jump out of the loop");
+                };
+                if st.wide.contains(&q) || st.wave_scc.contains(&q) {
+                    return Err("a wave-wide way out");
+                }
+                if loop_lane_exit_mode() == 1 && !st.edge_implies(q, when, is_taken, header) {
+                    return Err("a way out a lane without its EXEC bit could take");
+                }
+            }
+        }
+        self.boolean(back, self.cur).map_err(|_| "the lane bit is not a value here")
+    }
+
     fn exit(&mut self, b: usize) -> Result<(), Stop> {
         let offset = self.x.p.blocks[b]
             .insts
@@ -13437,7 +13555,13 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
+                let mut ok = self.count_iteration(t, pred::IULT);
+                if let Some(live) = self.loop_live(t, b) {
+                    let i1t = self.s.t.i1;
+                    let any = self.s.op(self.cur, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[live]);
+                    self.s.flags |= flags::WAVE_OPS;
+                    ok = self.s.m.bin(self.cur, Bin::And, ok, any);
+                }
                 let abort = self.abort_block();
                 Term::CondBr(ok, self.block[t].expect("reachable"), abort)
             }

@@ -65,6 +65,30 @@ pub(crate) unsafe fn disarm_watchdog(base: usize, hash: &blake3::Hash) -> usize 
         .count()
 }
 
+/// The title's wait for a fence calls `Sleep(0)` in its loop; the call becomes a call of the stub in
+/// `fence_park` (`VICTORY_FENCE_PARK`). Returns how many patches applied.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+pub(crate) unsafe fn fence_park(base: usize, hash: &blake3::Hash) -> usize {
+    if !crate::prepare::known_build(hash) {
+        return 0;
+    }
+    let Some(mut patch) = patch_at("fence wait: park on the value", "fence_park", vec![0; 5]) else { return 0 };
+    if patch.expect.len() != 5 || patch.expect[0] != 0xE8 {
+        return 0;
+    }
+    let at = base + patch.rva;
+    let Some(stub) = crate::fence_park::stub_near(at) else {
+        tracing::warn!(id = "E-LOADER-HOOKS-FENCE-PARK-NO-PAGE", "fence park: no page within reach of the title's code");
+        return 0;
+    };
+    let rel = (stub as i64 - (at as i64 + 5)) as i32;
+    patch.new = [&[0xE8][..], &rel.to_le_bytes()].concat();
+    // SAFETY: forwarded from this function's contract.
+    usize::from(unsafe { apply(base, &patch) })
+}
+
 /// Environment variable that pins the title's internal render scale
 /// (`0.2..=1.0` of the output size). Testing lever, off by default.
 pub(crate) const RENDER_SCALE_ENV: &str = "VICTORY_RENDER_SCALE";
@@ -178,6 +202,135 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
             }
             None => tracing::warn!(text, id = "E-LOADER-HOOKS-WANTS-NUMBER-0-2", "{RENDER_SCALE_ENV} wants a number in 0.2..=1.0"),
         }
+    }
+    applied
+}
+
+/// Environment variable that turns the allocator oracle on (`1`: the hooks and the check; `2`: also stage 2,
+/// the watch of the chunk area is told by the oracle instead of by guards, with a judge that gives it up).
+pub(crate) const NATIVE_RING_ENV: &str = "VICTORY_NATIVE_RING";
+
+/// A hook of the oracle: at `<key>.rva` the title holds `<key>.expect` (14 bytes or more, whole
+/// instructions without relative operands); they are replaced by a jump to a stub that saves what the
+/// title may hold in registers, calls `target` with the arguments `args` sets up, restores them, runs
+/// the displaced instructions and jumps back.
+struct Hook {
+    what: &'static str,
+    key: &'static str,
+    /// Machine code putting the arguments in rcx, rdx, r8 (the registers are saved as: rbx points at
+    /// the saved block, rax at +64, rcx at +56, rdx at +48; r14 and r15 are untouched).
+    args: &'static [u8],
+    target: usize,
+}
+
+/// The stub of a hook, to be placed at `at`; `displaced` are the bytes it replaces, `back` where it goes on.
+fn stub(h: &Hook, displaced: &[u8], back: usize, at: usize) -> Vec<u8> {
+    let mut c: Vec<u8> = Vec::new();
+    // push rax rcx rdx r8 r9 r10 r11, pushfq, push rbx; mov rbx, rsp; and rsp, -16; sub rsp, 0xA0
+    c.extend([0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, 0x9C, 0x53]);
+    c.extend([0x48, 0x89, 0xE3, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x81, 0xEC, 0xA0, 0, 0, 0]);
+    // movdqu [rsp + 0x20 + 16 * i], xmm_i for i in 0..6
+    for i in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x7F, 0x44 | (i << 3), 0x24, 0x20 + 16 * i]);
+    }
+    c.extend(h.args);
+    // call [rip + disp] to the pointer after the code (patched below)
+    c.extend([0xFF, 0x15, 0, 0, 0, 0]);
+    let call_end = c.len();
+    for i in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x6F, 0x44 | (i << 3), 0x24, 0x20 + 16 * i]);
+    }
+    // mov rsp, rbx; pop rbx; popfq; pop r11 r10 r9 r8 rdx rcx rax
+    c.extend([0x48, 0x89, 0xDC, 0x5B, 0x9D, 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58]);
+    c.extend(displaced);
+    // jmp [rip + 0]; dq back
+    c.extend([0xFF, 0x25, 0, 0, 0, 0]);
+    c.extend((back as u64).to_le_bytes());
+    // the pointer of the call
+    let slot = c.len();
+    c.extend((h.target as u64).to_le_bytes());
+    let disp = (slot - call_end) as i32;
+    c[call_end - 4..call_end].copy_from_slice(&disp.to_le_bytes());
+    let _ = at;
+    c
+}
+
+/// Installs the oracle's hooks (`VICTORY_NATIVE_RING`), when the build is the one the title's facts are of
+/// and the bytes at both places are the expected ones. Returns how many applied.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+pub(crate) unsafe fn native_ring(base: usize, hash: &blake3::Hash) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE as RWX, VirtualAlloc};
+    if !std::env::var_os(NATIVE_RING_ENV).is_some_and(|v| v != "0") || !crate::prepare::known_build(hash) {
+        return 0;
+    }
+    victory_core::ring::set_image(base);
+    let hooks = [
+        // r14 = allocator, r15 = the record it leaves, rax = the record it takes
+        Hook {
+            what: "ring: an allocator takes a chunk",
+            key: "ring.refill",
+            args: &[0x4C, 0x89, 0xF1, 0x4C, 0x89, 0xFA, 0x4C, 0x8B, 0x43, 0x40],
+            target: victory_core::ring::refill as *const () as usize,
+        },
+        // the same refill in the other allocator class: rbx = allocator (saved at +0), r14 = the record it leaves
+        Hook {
+            what: "ring: an allocator of the other class takes a chunk",
+            key: "ring.refill2",
+            args: &[0x48, 0x8B, 0x0B, 0x4C, 0x89, 0xF2, 0x4C, 0x8B, 0x43, 0x40],
+            target: victory_core::ring::refill as *const () as usize,
+        },
+        // the third class, which refills in its own function: r14 = allocator, r15 = the record it leaves, rax = the record it takes
+        Hook {
+            what: "ring: an allocator of the third class takes a chunk",
+            key: "ring.refill3",
+            args: &[0x4C, 0x89, 0xF1, 0x4C, 0x89, 0xFA, 0x49, 0x89, 0xC0],
+            target: victory_core::ring::refill as *const () as usize,
+        },
+        // rdx = the chunk's record, rcx = the allocator
+        Hook {
+            what: "ring: a chunk goes back to the pool",
+            key: "ring.recycle",
+            args: &[0x48, 0x8B, 0x4B, 0x30, 0x48, 0x8B, 0x53, 0x38],
+            target: victory_core::ring::recycle as *const () as usize,
+        },
+    ];
+    let mut applied = 0;
+    for h in &hooks {
+        let (Some(rva), Some(expect)) = (
+            title::number(&format!("{}.rva", h.key)).and_then(|n| usize::try_from(n).ok()),
+            title::bytes(&format!("{}.expect", h.key)),
+        ) else {
+            continue;
+        };
+        if expect.len() < 14 {
+            continue;
+        }
+        let at = base + rva;
+        // SAFETY: the offset is inside the mapped code of this exact build.
+        let now = unsafe { std::slice::from_raw_parts(at as *const u8, expect.len()) };
+        if now != expect.as_slice() {
+            tracing::warn!(what = h.what, id = "E-LOADER-HOOKS-HOOK-SKIPPED-BYTES-EXPECTED", "hook skipped: the bytes are not the expected ones");
+            continue;
+        }
+        let code = stub(h, &expect, at + expect.len(), 0);
+        // SAFETY: a new executable block for the stub.
+        let block = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, RWX) } as *mut u8;
+        if block.is_null() {
+            continue;
+        }
+        // SAFETY: the block is ours and large enough.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), block, code.len()) };
+        let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
+        jump.extend((block as u64).to_le_bytes());
+        jump.resize(expect.len(), 0x90);
+        let p = Patch { what: h.what, rva, expect, new: jump };
+        // SAFETY: forwarded from this function's contract.
+        applied += usize::from(unsafe { apply(base, &p) });
+    }
+    if applied == hooks.len() && std::env::var_os(NATIVE_RING_ENV).is_some_and(|v| v == "2") {
+        victory_core::ring::arm();
     }
     applied
 }

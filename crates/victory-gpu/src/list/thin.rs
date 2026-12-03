@@ -238,6 +238,8 @@ pub(crate) struct Recording {
     abandoned: AtomicBool,
     /// Its stream holds words that can be run once only.
     once: AtomicBool,
+    /// The title thread that closed the list (`VICTORY_NATIVE_RING` census).
+    closer: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Default)]
@@ -271,6 +273,7 @@ impl Recording {
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             once: AtomicBool::new(false),
+            closer: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -347,7 +350,9 @@ impl Recording {
                 LOOKED.with_borrow_mut(Looked::begin);
             }
             let spent = crate::timeline::span("translating a list's calls");
+            victory_core::ring::translating(self.closer.load(Relaxed));
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            victory_core::ring::translating(0);
             spent.end();
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -835,7 +840,13 @@ fn record(handle: u64) -> [u64; RECORD] {
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 
 extern "system" fn list_close(this: This) -> HRESULT {
-    front(this).close();
+    // Stage 2 of `VICTORY_NATIVE_RING`: what this thread allocated for the list is written now.
+    crate::watch::ring_close();
+    let front = front(this);
+    if let Some(recording) = &front.recording {
+        recording.closer.store(victory_core::ring::thread_id(), Relaxed);
+    }
+    front.close();
     S_OK
 }
 extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {

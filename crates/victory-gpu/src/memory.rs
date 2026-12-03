@@ -1317,6 +1317,11 @@ impl Memory {
             return false;
         }
         let start = page * PAGE;
+        // The card's own memory (`crate::native_r2`) is the card's already, in place: this walk takes copies of the
+        // title's memory by reading it on the CPU, which across the bus is 0.1 GB/s.
+        if crate::native_r2::owns(start, PAGE) {
+            return false;
+        }
         if crate::shadow::in_buffer(start, PAGE).is_some() {
             let Some(shadow) = crate::shadow::find(start, PAGE) else {
                 return self.refuse(WHY_NO_COPY);

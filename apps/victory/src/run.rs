@@ -178,6 +178,8 @@ pub fn run(
         cfg.cache_subdir("images")?
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // `VICTORY_NATIVE_R2`: the card's heap now, not in the title's first allocation.
+    victory_hle::modules::xmem::prepare_card_memory();
     let image = victory_loader::load(&prepared, &images)?;
     // Crash reports name the program as the title ships it, not as our copy.
     victory_loader::name_image(image.base(), &exe.file_name().unwrap_or_default().to_string_lossy());

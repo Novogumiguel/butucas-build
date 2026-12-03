@@ -489,6 +489,15 @@ pub struct Structured {
 }
 
 impl Structured {
+    /// Whether every lane that reaches block `n` and goes the way of its branch `when` (to the taken edge if `taken`,
+    /// else the other) has `live` set. Asked on a copy of the diagrams, which a lowering holds only by reference.
+    pub(crate) fn edge_implies(&self, n: usize, when: Bool, taken: bool, live: Bool) -> bool {
+        let mut b = self.bools.clone();
+        let w = if taken { when } else { b.not(when) };
+        let at = b.and(self.reach[n], w);
+        b.implies(at, live)
+    }
+
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),

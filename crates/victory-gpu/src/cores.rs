@@ -545,6 +545,17 @@ fn burning() -> bool {
     }
 }
 
+/// `VICTORY_BURN_MORE` (joins `VICTORY_AB` as such, with `VICTORY_BURN=4`): the
+/// burning threads from the third on follow this switch instead, so that one
+/// run has the frame with none, two and four of them spinning.
+#[cfg(feature = "diagnostics")]
+fn burning_at(index: u32) -> bool {
+    match (index >= 2).then(|| crate::ab::bit("VICTORY_BURN_MORE")).flatten() {
+        Some(bit) => crate::ab::on(bit),
+        None => burning(),
+    }
+}
+
 /// How many threads [`burning`] spins on.
 #[cfg(feature = "diagnostics")]
 fn burn_threads() -> u32 {
@@ -568,7 +579,7 @@ pub(crate) fn burn_frame() {
     STARTED.call_once(|| {
         let n = burn_threads();
         for i in 0..n {
-            let spawned = std::thread::Builder::new().name(format!("victory-burn-{i}")).spawn(burn);
+            let spawned = std::thread::Builder::new().name(format!("victory-burn-{i}")).spawn(move || burn(i));
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, id = "E-GPU-CORES-BURNING-THREAD-STARTED-VICTORY", "a burning thread was not started (VICTORY_BURN)");
             }
@@ -581,7 +592,7 @@ pub(crate) fn burn_frame() {
 
 /// One thread of [`burning`].
 #[cfg(feature = "diagnostics")]
-fn burn() {
+fn burn(index: u32) {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
     // SAFETY: our own thread.
@@ -597,7 +608,7 @@ fn burn() {
     let mut last = cpu();
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
     loop {
-        if !burning() {
+        if !burning_at(index) {
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }

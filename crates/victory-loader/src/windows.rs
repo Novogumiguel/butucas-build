@@ -89,6 +89,16 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
         tracing::info!(applied, "title watchdog hooks ({})", crate::hooks::NO_WATCHDOG_ENV);
     }
+    if crate::fence_park::asked() {
+        // SAFETY: just mapped, and no title code has run.
+        let applied = unsafe { crate::hooks::fence_park(loaded.base(), &prepared.original_hash) };
+        tracing::info!(applied, "title fence wait hook ({})", crate::fence_park::ENV);
+    }
+    // SAFETY: just mapped, and no title code has run.
+    let ring = unsafe { crate::hooks::native_ring(loaded.base(), &prepared.original_hash) };
+    if ring > 0 {
+        tracing::warn!(applied = ring, id = "E-LOADER-WINDOWS-NATIVE-RING", "title allocator hooks ({})", crate::hooks::NATIVE_RING_ENV);
+    }
     // SAFETY: just mapped, and no title code has run.
     let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
     if levers > 0 {

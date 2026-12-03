@@ -34,6 +34,9 @@ const CHUNK: usize = 1 << 20;
 const PATIENCE: u64 = 100;
 /// The title and its other threads keep allocating while a capture drains queues.
 const MEMORY_RESERVE: u64 = 2 << 30;
+/// Pages of the CPU's buffers are compared by a hash of this many bytes in
+/// the streaming mode, which keeps eight bytes of hash per page and no copy.
+const HASH_BYTES: u64 = 8;
 
 fn allocation_fits(bytes: u64, physical: u64, commit: u64) -> bool {
     bytes.checked_add(MEMORY_RESERVE).is_some_and(|needed| needed <= physical.min(commit))
@@ -76,6 +79,22 @@ fn cpu_buffer_bytes(sizes: &[(u64, bool)], blocks: &[(u64, u64)]) -> Option<u64>
             }
         };
         blocks[i].1 = blocks[i].1.checked_add(size)?.checked_add(255)? & !255;
+    }
+    Some(bytes)
+}
+
+/// The extra memory of the streaming mode (`Settings::stream`): the hash
+/// tables of `sizes`, and the one staging buffer when none is made yet and
+/// a write-combined buffer needs it. It does not grow with the bytes of the
+/// buffers, only with their count of pages (8 bytes a page).
+fn stream_bytes(sizes: &[(u64, bool)], have_staging: bool) -> Option<u64> {
+    let mut bytes = 0u64;
+    for &(size, _) in sizes {
+        bytes = bytes.checked_add(size.div_ceil(PAGE as u64).checked_mul(HASH_BYTES)?)?;
+    }
+    if !have_staging && sizes.iter().any(|s| s.1) {
+        let alignment = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        bytes = bytes.checked_add(STAGING.checked_add(alignment - 1)? & !(alignment - 1))?;
     }
     Some(bytes)
 }
@@ -158,6 +177,11 @@ pub(super) fn submit(
 /// The capture failed.
 fn stop(r: &Recorder, phase: &mut Phase, e: &(dyn std::error::Error + Send + Sync)) {
     tracing::error!(id = "E-GPU-REPLAY-SNAP-FRAME-RECORDER-CAPTURE-FAILED", "frame recorder: the capture failed: {e}");
+    if let Stage::Capturing(c) = &phase.stage
+        && c.stream
+    {
+        tracing::error!("frame recorder: {}", c.stream_line());
+    }
     let _ = std::fs::write(r.folder.join("failed.txt"), e.to_string());
     r.watching.store(false, Ordering::SeqCst);
     r.arm(false);
@@ -335,7 +359,13 @@ struct CpuBuffer {
     through: Option<(usize, u64)>,
     size: usize,
     /// What it held at the submission before (zeros before the first).
+    /// Empty in the streaming mode.
     kept: Vec<u8>,
+    /// Streaming mode: a hash of each page as of the submission before (0:
+    /// the page was zero, as before the first). Empty otherwise.
+    hashes: Vec<u64>,
+    /// Streaming mode: write-combined, so read through the staging buffer.
+    slow: bool,
 }
 
 // SAFETY: the mapping is of a buffer the struct holds.
@@ -359,6 +389,19 @@ struct Capture {
     /// Read-back buffers for the slow ones: the buffer, its mapping, size,
     /// and how much of it is taken.
     blocks: Vec<(ID3D12Resource, usize, u64, u64)>,
+    /// Streaming mode (`Settings::stream`): see [`stream_bytes`].
+    stream: bool,
+    /// The one read-back buffer (and its mapping) the slow buffers are read
+    /// through, a part at a time, in the streaming mode.
+    staging: Option<(ID3D12Resource, usize)>,
+    /// Streaming mode counters: bytes of hash tables, bytes read through the
+    /// staging buffer, bytes compared, trips through the staging buffer.
+    tables: u64,
+    staged: u64,
+    compared: u64,
+    trips: u32,
+    /// The longest one submission stood for `changed_stream`.
+    longest: std::time::Duration,
     deltas: File,
     delta_at: AtomicU64,
     lists: Vec<Arc<Vec<u8>>>,
@@ -397,6 +440,13 @@ impl Capture {
             known: HashSet::new(),
             viewed: HashSet::new(),
             blocks: Vec::new(),
+            stream: r.settings.stream,
+            staging: None,
+            tables: 0,
+            staged: 0,
+            compared: 0,
+            trips: 0,
+            longest: std::time::Duration::ZERO,
             deltas: File::create(r.folder.join("deltas.bin"))?,
             delta_at: AtomicU64::new(0),
             lists: Vec::new(),
@@ -683,8 +733,14 @@ impl Capture {
         let sizes: Vec<(u64, bool)> = fresh.iter().filter(|res| res.is_buffer())
             .map(|res| (res.desc.width, res.seen == Seen::Combined)).collect();
         let blocks: Vec<(u64, u64)> = self.blocks.iter().map(|b| (b.2, b.3)).collect();
-        let additional = cpu_buffer_bytes(&sizes, &blocks).ok_or("CPU snapshot size overflow")?;
-        memory_for(additional, "CPU buffer baselines and readbacks")?;
+        if self.stream {
+            let additional = stream_bytes(&sizes, self.staging.is_some())
+                .ok_or("CPU snapshot size overflow")?;
+            memory_for(additional, "CPU buffer page hashes and staging")?;
+        } else {
+            let additional = cpu_buffer_bytes(&sizes, &blocks).ok_or("CPU snapshot size overflow")?;
+            memory_for(additional, "CPU buffer baselines and readbacks")?;
+        }
         for res in fresh {
             self.known.insert(res.id);
             if !res.is_buffer() {
@@ -703,6 +759,19 @@ impl Capture {
                 // SAFETY: a live buffer in memory the CPU sees.
                 unsafe { object.Map(0, None, Some(&mut data))? };
                 (data.cast::<u8>().cast_const(), None)
+            } else if self.stream {
+                // Read through the staging buffer, a part at a time, when a
+                // submission reads it (`changed_stream`).
+                if self.staging.is_none() {
+                    let (b, data) = gpu::buffer(
+                        &self.worker.device,
+                        D3D12_HEAP_TYPE_READBACK,
+                        STAGING,
+                        D3D12_RESOURCE_FLAG_NONE,
+                    )?;
+                    self.staging = Some((b, data as usize));
+                }
+                (std::ptr::null(), None)
             } else {
                 let room = self.blocks.iter().position(|b| b.3 + size as u64 <= b.2);
                 let i = match room {
@@ -725,8 +794,16 @@ impl Capture {
                 ((b.1 + at as usize) as *const u8, Some((i, at)))
             };
             let mut kept = Vec::new();
-            kept.try_reserve_exact(size)?;
-            kept.resize(size, 0);
+            let mut hashes = Vec::new();
+            if self.stream {
+                let pages = size.div_ceil(PAGE);
+                hashes.try_reserve_exact(pages)?;
+                hashes.resize(pages, 0);
+                self.tables += pages as u64 * HASH_BYTES;
+            } else {
+                kept.try_reserve_exact(size)?;
+                kept.resize(size, 0);
+            }
             self.buffers.push(CpuBuffer {
                 id: res.id,
                 res: object,
@@ -734,6 +811,8 @@ impl Capture {
                 through,
                 size,
                 kept,
+                hashes,
+                slow: self.stream && res.seen == Seen::Combined,
             });
         }
         Ok(())
@@ -759,6 +838,12 @@ impl Capture {
                     .map(move |(from, to)| (i, from, to))
             })
             .collect();
+        if self.stream {
+            let began = Instant::now();
+            let out = self.changed_stream(&parts);
+            self.longest = self.longest.max(began.elapsed());
+            return out;
+        }
         if parts.iter().any(|p| self.buffers[p.0].through.is_some()) {
             let (buffers, blocks) = (&self.buffers, &self.blocks);
             self.worker.run(|list| {
@@ -846,6 +931,168 @@ impl Capture {
         let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
         out.sort_by_key(|d| (d.res, d.at));
         Ok(out)
+    }
+
+    /// The streaming mode's `changed`: the same deltas, found by a hash
+    /// per page instead of a copy of the buffer to compare with.
+    ///
+    /// Where the bytes are: a buffer the CPU reads cheaply is read where it
+    /// lies, a chunk at a time into a thread's own scratch (one read, so
+    /// what is hashed is what is written); a write-combined one is first
+    /// copied by the card into the one staging buffer, a batch of chunks
+    /// at a time, and read there. Each changed run goes to `deltas.bin`
+    /// once, as soon as it is found. Extra memory: the hash tables, the
+    /// staging buffer and a megabyte a thread.
+    ///
+    /// Runs on the submitting thread, while the drawing queue stands still;
+    /// the title's other threads do not, and a write-combined buffer is read
+    /// trip after trip, so a page the title writes between two trips is read
+    /// later than its neighbours (the rule that the title may write until it
+    /// submits holds as before: such a write is then sent again, by the next
+    /// submission, and is harmless to the replay).
+    fn changed_stream(&mut self, parts: &[(usize, usize, usize)]) -> Result<Vec<Delta>, Fault> {
+        let mut out = Vec::new();
+        let mut direct: Vec<Chunk> = Vec::new();
+        let mut slow: Vec<(usize, usize, usize)> = Vec::new();
+        for &(i, from, to) in parts {
+            for at in (from..to).step_by(CHUNK) {
+                let len = CHUNK.min(to - at);
+                let b = &self.buffers[i];
+                if b.slow {
+                    slow.push((i, at, len));
+                } else {
+                    direct.push(Chunk { buffer: i, at, len, src: b.live as usize + at });
+                }
+            }
+        }
+        self.scan(&direct, true, &mut out)?;
+        let mut first = 0;
+        while first < slow.len() {
+            let (stage, map) = self
+                .staging
+                .as_ref()
+                .map(|s| (s.0.clone(), s.1))
+                .ok_or("no staging buffer")?;
+            // As many chunks as the staging buffer holds (one at least).
+            let (mut used, mut next) = (0u64, first);
+            while next < slow.len() {
+                let need = (slow[next].2 as u64).next_multiple_of(256);
+                if used > 0 && used + need > STAGING {
+                    break;
+                }
+                used += need;
+                next += 1;
+            }
+            let mut at = 0u64;
+            let mut copies = Vec::with_capacity(next - first);
+            let mut chunks = Vec::with_capacity(next - first);
+            for &(i, off, len) in &slow[first..next] {
+                copies.push((i, off, len, at));
+                chunks.push(Chunk { buffer: i, at: off, len, src: map + at as usize });
+                at += (len as u64).next_multiple_of(256);
+            }
+            let buffers = &self.buffers;
+            self.worker.run(|list| {
+                for &(i, off, len, at) in &copies {
+                    // SAFETY: an open list and live buffers.
+                    unsafe {
+                        list.CopyBufferRegion(&stage, at, &*buffers[i].res, off as u64, len as u64)
+                    };
+                }
+            })?;
+            self.staged += used;
+            self.trips += 1;
+            self.scan(&chunks, false, &mut out)?;
+            first = next;
+        }
+        out.sort_by_key(|d| (d.res, d.at));
+        Ok(out)
+    }
+
+    /// Compares each chunk with the hashes kept of its pages, writes the
+    /// runs of pages that differ to `deltas.bin` and keeps their new hashes.
+    /// With `copy` the chunk is first copied out of the live memory.
+    fn scan(&mut self, chunks: &[Chunk], copy: bool, out: &mut Vec<Delta>) -> Result<(), Fault> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        self.compared += chunks.iter().map(|c| c.len as u64).sum::<u64>();
+        // Each chunk's pages are one thread's; chunks never share a page.
+        struct Table(*mut u64);
+        // SAFETY: parts of it are used by one thread each.
+        unsafe impl Sync for Table {}
+        let tables: Vec<Table> = self
+            .buffers
+            .iter_mut()
+            .map(|b| Table(b.hashes.as_mut_ptr()))
+            .collect();
+        let ids: Vec<u32> = self.buffers.iter().map(|b| b.id).collect();
+        let next = AtomicUsize::new(0);
+        let found: std::sync::Mutex<Vec<Delta>> = std::sync::Mutex::default();
+        let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get() / 2)
+            .clamp(1, 16)
+            .min(chunks.len());
+        let (file, end) = (&self.deltas, &self.delta_at);
+        // The hash of a zero page, once for all threads and chunks.
+        let zero = page_hash(&ZEROS);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let mut scratch = vec![0u8; if copy { CHUNK } else { 0 }];
+                    let mut mine = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(c) = chunks.get(k) else { break };
+                        debug_assert!(c.at % PAGE == 0 && c.len <= CHUNK);
+                        // SAFETY: a chunk of the buffer's memory (it may
+                        // change meanwhile: what is hashed is what was
+                        // read), or of the staging buffer, whose copy has
+                        // run and which no one writes until the next trip.
+                        let bytes: &[u8] = unsafe {
+                            if copy {
+                                std::ptr::copy_nonoverlapping(
+                                    c.src as *const u8,
+                                    scratch.as_mut_ptr(),
+                                    c.len,
+                                );
+                                &scratch[..c.len]
+                            } else {
+                                std::slice::from_raw_parts(c.src as *const u8, c.len)
+                            }
+                        };
+                        // SAFETY: the buffer's table has a hash for each
+                        // page of the chunk, and no other chunk has them.
+                        let table = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                tables[c.buffer].0.add(c.at / PAGE),
+                                c.len.div_ceil(PAGE),
+                            )
+                        };
+                        for (from, to) in changed_pages(bytes, table, zero) {
+                            let run = &bytes[from..to];
+                            let file_at = end.fetch_add(run.len() as u64, Ordering::Relaxed);
+                            if let Err(e) = write_at(file, run, file_at) {
+                                lock(&failed).get_or_insert(e);
+                            }
+                            mine.push(Delta {
+                                res: ids[c.buffer],
+                                at: (c.at + from) as u64,
+                                len: run.len() as u64,
+                                file: file_at,
+                            });
+                        }
+                    }
+                    lock(&found).extend(mine);
+                });
+            }
+        });
+        if let Some(e) = lock(&failed).take() {
+            return Err(e.into());
+        }
+        out.extend(found.into_inner().unwrap_or_else(|e| e.into_inner()));
+        Ok(())
     }
 
     fn submit(
@@ -969,6 +1216,23 @@ impl Capture {
         }
         self.frame += 1;
         Ok(())
+    }
+
+    /// The streaming mode's counters, for the log: also of a capture that failed.
+    fn stream_line(&self) -> String {
+        let took = self.took.get("what the CPU changed").copied().unwrap_or_default();
+        format!(
+            "stream: {} MB of page hashes, {} MB compared, {} MB read through the {} MB staging buffer in {} trips, {} MB written as changes; {:.1} s in 'what the CPU changed', the longest submission {:.1} s, {:.1} s since the first submission",
+            self.tables >> 20,
+            self.compared >> 20,
+            self.staged >> 20,
+            if self.staging.is_some() { STAGING >> 20 } else { 0 },
+            self.trips,
+            self.delta_at.load(Ordering::Relaxed) >> 20,
+            took.as_secs_f64(),
+            self.longest.as_secs_f64(),
+            self.began.elapsed().as_secs_f64(),
+        )
     }
 
     /// Writes `frame.bin`.
@@ -1098,6 +1362,10 @@ impl Capture {
         for n in &notes {
             tracing::info!("frame recorder: {n}");
         }
+        if self.stream {
+            // Not in the notes: they list what could not be recorded.
+            tracing::info!("frame recorder: {}", self.stream_line());
+        }
         let frame = wire::Frame {
             adapter,
             vendor,
@@ -1144,6 +1412,86 @@ impl Capture {
         tracing::info!(folder = %r.folder.display(), "frame recorder: the frame is captured");
         Ok(())
     }
+}
+
+/// The runs (byte ranges of `bytes`) of pages whose hash differs from the one
+/// in `table` (0: the page was zero), whose hashes are brought up to date.
+/// The streaming counterpart of [`changed_runs`]; `zero` is
+/// `page_hash(&ZEROS)`, and a shorter last page is hashed against zeros of
+/// its own length.
+fn changed_pages(bytes: &[u8], table: &mut [u64], zero: u64) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (p, page) in bytes.chunks(PAGE).enumerate() {
+        let now = page_hash(page);
+        let before = match table[p] {
+            0 if page.len() == PAGE => zero,
+            0 => page_hash(&ZEROS[..page.len()]),
+            kept => kept,
+        };
+        if now == before {
+            continue;
+        }
+        table[p] = now;
+        let (from, to) = (p * PAGE, p * PAGE + page.len());
+        match runs.last_mut() {
+            Some(last) if last.1 == from => last.1 = to,
+            _ => runs.push((from, to)),
+        }
+    }
+    runs
+}
+
+/// A chunk of a CPU buffer, and where its bytes are to be read now.
+struct Chunk {
+    buffer: usize,
+    at: usize,
+    len: usize,
+    /// An address: the live mapping, or the staging buffer's.
+    src: usize,
+}
+
+static ZEROS: [u8; PAGE] = [0; PAGE];
+
+/// A hash of up to a page, never 0 (0 stands for a page that was zero before
+/// the first look). Four lanes of multiply and rotate: a change of any one
+/// 8-byte word of a lane always changes the result; two changes cancel only
+/// by chance, 1 in 2^64. The length is mixed in, so the zero pages of the
+/// end of a buffer have a hash of their own.
+fn page_hash(bytes: &[u8]) -> u64 {
+    const K: [u64; 4] = [
+        0x9E37_79B9_7F4A_7C15,
+        0xC2B2_AE3D_27D4_EB4F,
+        0x1656_67B1_9E37_79F9,
+        0x85EB_CA77_C2B2_AE63,
+    ];
+    let seed = bytes.len() as u64 ^ 0x243F_6A88_85A3_08D3;
+    let mut h = [seed, seed.rotate_left(16), seed.rotate_left(32), seed.rotate_left(48)];
+    let mut blocks = bytes.chunks_exact(32);
+    for b in &mut blocks {
+        for j in 0..4 {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&b[j * 8..j * 8 + 8]);
+            h[j] = ((h[j] ^ u64::from_le_bytes(word)).wrapping_mul(K[j])).rotate_left(29);
+        }
+    }
+    let rest = blocks.remainder();
+    if !rest.is_empty() {
+        let mut tail = [0u8; 32];
+        tail[..rest.len()].copy_from_slice(rest);
+        for j in 0..4 {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&tail[j * 8..j * 8 + 8]);
+            h[j] = ((h[j] ^ u64::from_le_bytes(word)).wrapping_mul(K[j])).rotate_left(29);
+        }
+    }
+    let mut x = 0u64;
+    for j in 0..4 {
+        x = ((x ^ h[j]).wrapping_mul(K[(j + 1) % 4])).rotate_left(23);
+    }
+    x ^= x >> 32;
+    x = x.wrapping_mul(K[0]);
+    x ^= x >> 29;
+    if x == 0 { 1 } else { x }
 }
 
 /// A part of a resource in a read-back buffer, `at` bytes in.
@@ -1364,6 +1712,58 @@ mod tests {
         assert!(allocation_fits(1 << 30, 4 << 30, 4 << 30));
         assert!(!allocation_fits(u64::MAX, u64::MAX, u64::MAX));
     }
+
+    #[test]
+    fn page_hashes_tell_a_changed_byte_and_the_zero_page() {
+        let mut page = vec![0u8; PAGE];
+        let zero = page_hash(&page);
+        assert_eq!(zero, page_hash(&ZEROS));
+        assert_ne!(zero, 0);
+        assert_ne!(page_hash(&ZEROS[..100]), page_hash(&ZEROS[..101]));
+        for i in [0, 1, 31, 32, 4000, PAGE - 1] {
+            page[i] = 7;
+            assert_ne!(page_hash(&page), zero, "{i}");
+            page[i] = 0;
+        }
+        let a = page_hash(&page[..123]);
+        page[122] = 1;
+        assert_ne!(a, page_hash(&page[..123]));
+    }
+
+    /// The streaming compare finds the runs the copy compare finds, over
+    /// rounds of changes (bytes made here), with a short last page.
+    #[test]
+    fn hashes_find_the_runs_copies_find() {
+        let len = 5 * PAGE + 100;
+        let mut live = vec![0u8; len];
+        let mut kept = vec![0u8; len];
+        let mut table = vec![0u64; len.div_ceil(PAGE)];
+        let zero = page_hash(&ZEROS);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..200 {
+            for _ in 0..(round % 4) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let at = (seed >> 33) as usize % len;
+                // Some rounds put a byte back to zero, or write what was there.
+                live[at] = if round % 7 == 0 { 0 } else { (seed >> 20) as u8 };
+            }
+            // SAFETY: two arrays of one length.
+            let old = unsafe { changed_runs(live.as_ptr(), kept.as_mut_ptr(), len) };
+            assert_eq!(changed_pages(&live, &mut table, zero), old, "round {round}");
+            assert_eq!(live, kept);
+        }
+    }
+
+    #[test]
+    fn the_streaming_budget_counts_tables_and_one_staging_buffer() {
+        let m = 1 << 20;
+        let alignment = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        let staging = STAGING.next_multiple_of(alignment);
+        assert_eq!(stream_bytes(&[(8 << 30, false)], false), Some((8 << 30) / PAGE as u64 * 8));
+        assert_eq!(stream_bytes(&[(8 * m, true)], false), Some(8 * m / PAGE as u64 * 8 + staging));
+        assert_eq!(stream_bytes(&[(8 * m, true)], true), Some(8 * m / PAGE as u64 * 8));
+        assert_eq!(stream_bytes(&[(1, false)], false), Some(8));
+        assert_eq!(stream_bytes(&[(u64::MAX, false), (u64::MAX, false)], false), Some(2 * u64::MAX.div_ceil(PAGE as u64) * 8));    }
 
     #[test]
     fn changes_are_found_by_page() {

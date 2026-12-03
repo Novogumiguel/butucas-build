@@ -56,6 +56,32 @@ pub enum Buffers {
     Card,
     /// All in the PC's memory, the card's own buffers too.
     Pc,
+    /// All in CPU-visible card memory (a `GPU_UPLOAD` heap): the card reads it at the
+    /// speed of its own memory and the CPU may write it directly.
+    GpuUpload,
+}
+
+/// `VICTORY_REPLAY_NATIVE=<width>:<from>:<to>` (replay only, an experiment for the native
+/// memory design, read once): the title's CPU writes of the buffer of that width, in
+/// `[from, to)`, land in the card's copy at once, as they would in memory the CPU maps on
+/// the card; the layer's own copies from the PC side into that range are left out (counted
+/// in the report). The picture must stay the same: what the CPU wrote before a submission
+/// is there for that submission and not before.
+fn native_cfg() -> Option<(u64, u64, u64)> {
+    static CFG: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        let v = std::env::var("VICTORY_REPLAY_NATIVE").ok()?;
+        let mut it = v.split(':').map(|x| x.trim().parse::<u64>().ok());
+        Some((it.next()??, it.next()??, it.next()??))
+    })
+}
+
+/// `VICTORY_REPLAY_COPY_CENSUS=<b1>,<b2>,..` (replay only): the layer's copies from PC memory
+/// to the card, counted by destination (and, for a buffer of 100 MB or more, by region cut at
+/// the given byte offsets), as a note of the report.
+fn census_cuts() -> Option<Vec<u64>> {
+    let v = std::env::var("VICTORY_REPLAY_COPY_CENSUS").ok()?;
+    Some(v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +104,13 @@ pub struct Options {
     /// The clamps in batches (`edit::batch_clamps`); 2: carefully.
     pub batch_clamps: u32,
     pub skip_hash_passes: bool,
+    /// Only the one-group dispatches of the hash and compare passes left out:
+    /// the share of those passes a table of runs could save at most.
+    pub skip_small_compares: bool,
+    /// The compare's results of an earlier run (one dword a piece): the
+    /// compare passes are cut to the pieces it found changed. An oracle for
+    /// what a perfect predictor of shader writes could save; the replay only.
+    pub compare_oracle: Option<std::sync::Arc<Vec<u32>>>,
     pub one_submit: bool,
     /// Copies of what the CPU wrote leave alone what the card wrote in this
     /// run (`merge`).
@@ -127,6 +160,8 @@ impl Default for Options {
             skip_clamps: false,
             batch_clamps: 0,
             skip_hash_passes: false,
+            skip_small_compares: false,
+            compare_oracle: None,
             one_submit: false,
             merge: true,
             wait_all: false,
@@ -152,6 +187,10 @@ impl Options {
             || self.skip_clamps
             || self.batch_clamps > 0
             || self.skip_hash_passes
+            || native_cfg().is_some()
+            || census_cuts().is_some()
+            || self.skip_small_compares
+            || self.compare_oracle.is_some()
             || self.one_submit
             || self.wait_all
             || self.wait_lists
@@ -167,6 +206,8 @@ impl Options {
             skip_clamps: false,
             batch_clamps: 0,
             skip_hash_passes: false,
+            skip_small_compares: false,
+            compare_oracle: None,
             one_submit: false,
             wait_all: false,
             wait_lists: false,
@@ -493,6 +534,14 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
     Ok(out)
 }
 
+struct Dma {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    value: u64,
+    lists: Vec<(ID3D12CommandAllocator, ID3D12CommandList)>,
+    _pc: ID3D12Resource,
+}
+
 struct Object {
     res: ID3D12Resource,
     va: u64,
@@ -545,6 +594,11 @@ pub struct Player {
     /// Other buffers of ours that commands name.
     extra: HashMap<u32, ID3D12Resource>,
     commands: Vec<Vec<Cmd>>,
+    /// `VICTORY_REPLAY_R2_DMA=<width>:<r2 bytes>:<bytes a frame>` (an experiment): the start of that
+    /// buffer is also held in cached PC memory; before each submission a copy list on a copy
+    /// queue moves that submission's share of the frame's bytes from there to the card's copy,
+    /// and the drawing queue waits for it, as the live layer would.
+    dma: Option<Dma>,
     /// Resources in the states of the start (not those of the end).
     fresh: bool,
     /// States as the last run left them (`diverge`).
@@ -684,6 +738,7 @@ impl Player {
             card_writes: HashSet::new(),
             results: None,
             extra: HashMap::new(),
+            dma: None,
             commands,
             fresh: true,
             at: States::default(),
@@ -802,6 +857,76 @@ impl Player {
             .or_else(|| self.extra.get(&id))
     }
 
+    /// `VICTORY_REPLAY_R2_PC=<width>:<bytes>` (an experiment, replay only): the buffer of that
+    /// width is a reserved buffer whose first `bytes` lie in cached PC memory and the rest on
+    /// the card, to time the card reading that part over the bus with the views unchanged.
+    fn r2_pc(&self, width: u64, is_buffer: bool) -> Option<u64> {
+        let v = std::env::var("VICTORY_REPLAY_R2_PC").ok()?;
+        let (w, n) = v.split_once(':')?;
+        (is_buffer && w.trim().parse::<u64>().ok()? == width).then(|| n.trim().parse().ok()).flatten()
+    }
+
+    fn r2_reserved(&self, desc: &D3D12_RESOURCE_DESC, pc: u64, made: &mut Option<ID3D12Resource>, keep: &mut Vec<ID3D12Heap>) -> windows::core::Result<()> {
+        const TILE: u64 = 65536;
+        let pc = pc.div_ceil(TILE) * TILE;
+        let rest = desc.Width.div_ceil(TILE) * TILE - pc;
+        let heap = |ty: D3D12_HEAP_TYPE, page, pool, size: u64| -> windows::core::Result<ID3D12Heap> {
+            let d = D3D12_HEAP_DESC {
+                SizeInBytes: size,
+                Properties: D3D12_HEAP_PROPERTIES { Type: ty, CPUPageProperty: page, MemoryPoolPreference: pool, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut h: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            unsafe { self.device.CreateHeap(&d, &mut h) }?;
+            h.ok_or_else(windows::core::Error::empty)
+        };
+        let near = heap(D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0, pc)?;
+        let far = heap(D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, rest)?;
+        // SAFETY: plain creation and mapping; the queue is idle after the wait.
+        unsafe {
+            self.device.CreateReservedResource(desc, D3D12_RESOURCE_STATE_COMMON, None, made)?;
+            let res = made.as_ref().ok_or_else(windows::core::Error::empty)?;
+            let tiles = |n: u64| (n / TILE) as u32;
+            let starts = [
+                D3D12_TILED_RESOURCE_COORDINATE::default(),
+                D3D12_TILED_RESOURCE_COORDINATE { X: tiles(pc), ..Default::default() },
+            ];
+            let sizes = [
+                D3D12_TILE_REGION_SIZE { NumTiles: tiles(pc), UseBox: false.into(), ..Default::default() },
+                D3D12_TILE_REGION_SIZE { NumTiles: tiles(rest), UseBox: false.into(), ..Default::default() },
+            ];
+            let heaps = [near.clone(), far.clone()];
+            let flags = [D3D12_TILE_RANGE_FLAG_NONE; 2];
+            let offsets = [0u32; 2];
+            let counts = [tiles(pc), tiles(rest)];
+            let q = &self.worker.queue;
+            for i in 0..2 {
+                q.UpdateTileMappings(
+                    res,
+                    1,
+                    Some(&starts[i]),
+                    Some(&sizes[i]),
+                    &heaps[i],
+                    1,
+                    Some(&flags[i]),
+                    Some(&offsets[i]),
+                    Some(&counts[i]),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            q.Signal(&fence, 1)?;
+            while fence.GetCompletedValue() < 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        keep.push(near);
+        keep.push(far);
+        Ok(())
+    }
+
     fn va(&self, va: &Va) -> u64 {
         match va {
             Va::At { res, offset } => self.objects.get(res).map_or(0, |o| o.va + offset),
@@ -823,8 +948,13 @@ impl Player {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
             };
+            let gpu_upload = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            };
             match (gpu::seen(p), buffers) {
                 (Seen::ReadBack, _) => gpu::to_props(p),
+                (_, Buffers::GpuUpload) if buffer => gpu_upload,
                 (_, Buffers::Card) if buffer => card,
                 (Seen::No, Buffers::Pc) if buffer => pc(D3D12_CPU_PAGE_PROPERTY_WRITE_BACK),
                 (Seen::Combined, _) if p.kind > D3D12_HEAP_TYPE_CUSTOM.0 => card,
@@ -863,6 +993,7 @@ impl Player {
                 .with_context(|| format!("heap {}", h.id))?;
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
         }
+        let mut keep_heaps: Vec<ID3D12Heap> = Vec::new();
         let mut failed = 0;
         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         for (index, r) in self.frame.resources.iter().enumerate() {
@@ -894,6 +1025,9 @@ impl Player {
                         ),
                         None => Err(windows::core::Error::empty()),
                     },
+                    Place::Committed { .. } if self.r2_pc(r.desc.width, is_buffer).is_some() => {
+                        self.r2_reserved(&desc, self.r2_pc(r.desc.width, is_buffer).unwrap_or(0), &mut made, &mut keep_heaps)
+                    }
                     Place::Committed { props: p, flags } => {
                         let p = props(p, moved);
                         let state = if p.Type == D3D12_HEAP_TYPE_READBACK {
@@ -957,6 +1091,12 @@ impl Player {
         }
         if failed > 0 {
             self.note(format!("{failed} resources could not be made again"));
+        }
+        if !keep_heaps.is_empty() {
+            self.note("the start of one buffer lies in cached PC memory, the rest on the card (VICTORY_REPLAY_R2_PC)".to_string());
+            for (i, h) in keep_heaps.into_iter().enumerate() {
+                self._heaps.insert(u32::MAX - i as u32, h);
+            }
         }
         if buffers != Buffers::AsRecorded {
             self.notes.push(format!(
@@ -1161,11 +1301,23 @@ impl Player {
                         .CreateUnorderedAccessView(res, None::<&ID3D12Resource>, None, at)
                 }
                 (slot::SAMPLER, true) => {
-                    let d = s
+                    let mut d = s
                         .desc
                         .as_ptr()
                         .cast::<D3D12_SAMPLER_DESC>()
                         .read_unaligned();
+                    // The quality switches (`sampler::tuned`) work in a replay
+                    // as live: this is how their card cost is measured.
+                    let (filter, bias, aniso) = crate::sampler::tuned(
+                        d.Filter.0,
+                        [d.AddressU.0, d.AddressV.0],
+                        d.MaxLOD,
+                        d.MipLODBias,
+                        d.MaxAnisotropy,
+                    );
+                    d.Filter = D3D12_FILTER(filter);
+                    d.MipLODBias = bias;
+                    d.MaxAnisotropy = aniso;
                     self.device.CreateSampler(&d, at);
                 }
                 _ if sampler => {
@@ -1937,7 +2089,7 @@ impl Player {
             // With all buffers in the card's memory there is no room for
             // their copies as well.
             let pc = buffer
-                && (buffers == Buffers::Card || room.is_some_and(|room| room < size + (1 << 30)));
+                && (matches!(buffers, Buffers::Card | Buffers::GpuUpload) || room.is_some_and(|room| room < size + (1 << 30)));
             let props = if pc {
                 D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -2151,7 +2303,10 @@ impl Player {
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
-        let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
+        let (mut skipped, mut hashed, mut small, mut oracle, mut uavs, mut merged) = (0, 0, 0, 0, 0, 0);
+        let mut dropped = (0u32, 0u64);
+        let census = census_cuts();
+        let mut table: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         let mut place = 0;
         let mut out = Vec::new();
         for s in &self.frame.submits {
@@ -2203,6 +2358,14 @@ impl Player {
                     (cmds, n) = edit::skip_pipelines(cmds, &hash);
                     hashed += n;
                 }
+                if o.skip_small_compares {
+                    (cmds, n) = edit::skip_small_dispatches(cmds, &hash);
+                    small += n;
+                }
+                if let Some(flags) = &o.compare_oracle {
+                    (cmds, n) = edit::narrow_compares(cmds, &hash, flags);
+                    oracle += n;
+                }
                 if o.no_barriers {
                     (cmds, n) = edit::no_uav_barriers(cmds);
                     uavs += n;
@@ -2211,9 +2374,30 @@ impl Player {
                     (cmds, n) = edit::merge_barriers(cmds);
                     merged += n;
                 }
+                if let Some(cuts) = &census {
+                    self.copy_census(&cmds, cuts, &mut table);
+                }
+                if let Some((w, lo, hi)) = native_cfg() {
+                    cmds = self.native_drop(cmds, w, lo, hi, &mut dropped);
+                }
                 lists.push(cmds);
             }
             out.push(lists);
+        }
+        if let Some((w, lo, hi)) = native_cfg() {
+            report.notes.push(format!(
+                "VICTORY_REPLAY_NATIVE: {} copies from PC memory ({} bytes) into [{lo}, {hi}) of the buffer of {w} bytes left out; CPU writes go to the card's copy at once",
+                dropped.0, dropped.1
+            ));
+        }
+        if census.is_some() {
+            let mut rows: Vec<_> = table.into_iter().collect();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.1.1));
+            let all: (u32, u64) = rows.iter().fold((0, 0), |a, r| (a.0 + r.1.0, a.1 + r.1.1));
+            report.notes.push(format!("copies from PC memory to the card: {} commands, {} bytes", all.0, all.1));
+            for (k, (n, b)) in rows.into_iter().take(25) {
+                report.notes.push(format!("  {b:>12} bytes {n:>5} commands  {k}"));
+            }
         }
         if o.batch_clamps > 0 {
             report.notes.push(format!(
@@ -2234,6 +2418,16 @@ impl Player {
                 .notes
                 .push(format!("--skip-hash-passes left out {hashed} dispatches"));
         }
+        if o.skip_small_compares {
+            report
+                .notes
+                .push(format!("--skip-small-compares left out {small} dispatches"));
+        }
+        if o.compare_oracle.is_some() {
+            report
+                .notes
+                .push(format!("--compare-oracle took {oracle} pieces out of the compare passes"));
+        }
         if o.no_barriers {
             report.notes.push(format!(
                 "--no-barriers left out {uavs} unordered-access barriers"
@@ -2245,6 +2439,70 @@ impl Player {
             ));
         }
         out
+    }
+
+    fn width_of(&self, id: u32) -> Option<u64> {
+        self.objects.get(&id).map(|o| self.frame.resources[o.index].desc.width)
+    }
+
+    /// The layer's own copies from PC memory into `[lo, hi)` of the buffer of `w` bytes,
+    /// taken out (`VICTORY_REPLAY_NATIVE`).
+    fn native_drop(&self, cmds: Vec<Cmd>, w: u64, lo: u64, hi: u64, out: &mut (u32, u64)) -> Vec<Cmd> {
+        cmds.into_iter()
+            .filter(|c| {
+                if let Cmd::CopyBuffer { dst, dst_at, len, .. } = c
+                    && self.width_of(*dst) == Some(w)
+                    && (lo..hi).contains(dst_at)
+                    && self.copy_kind(c) == "copies of buffers, PC to card"
+                {
+                    out.0 += 1;
+                    out.1 += len;
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// For each PC-side buffer that the layer copies into a card buffer of `w` bytes: that
+    /// card buffer and the offset of the PC side from it (`VICTORY_REPLAY_NATIVE`).
+    fn native_pairs(&self, w: u64) -> HashMap<u32, (u32, i64)> {
+        let mut m: HashMap<u32, (u32, i64)> = HashMap::new();
+        let mut odd = 0;
+        for c in self.commands.iter().flatten() {
+            if let Cmd::CopyBuffer { dst, dst_at, src, src_at, .. } = c
+                && self.width_of(*dst) == Some(w)
+                && self.copy_kind(c) == "copies of buffers, PC to card"
+            {
+                let off = *src_at as i64 - *dst_at as i64;
+                if *m.entry(*src).or_insert((*dst, off)) != (*dst, off) {
+                    odd += 1;
+                }
+            }
+        }
+        if odd > 0 {
+            tracing::info!(odd, "VICTORY_REPLAY_NATIVE: copies whose PC side or offset differs from the first seen");
+        }
+        m
+    }
+
+    fn copy_census(&self, cmds: &[Cmd], cuts: &[u64], table: &mut BTreeMap<String, (u32, u64)>) {
+        for c in cmds {
+            if let Cmd::CopyBuffer { dst, dst_at, len, .. } = c
+                && self.copy_kind(c) == "copies of buffers, PC to card"
+            {
+                let w = self.width_of(*dst).unwrap_or(0);
+                let name = self.objects.get(dst).map(|o| self.frame.resources[o.index].name.clone()).unwrap_or_default();
+                let key = if w >= 100 << 20 {
+                    format!("{name} ({w} B) region {}", cuts.iter().filter(|&&x| *dst_at >= x).count())
+                } else {
+                    format!("{name} ({w} B)")
+                };
+                let e = table.entry(key).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += len;
+            }
+        }
     }
 
     /// What lists edited by [`edit::batch_clamps`] name: the pass, its
@@ -2361,6 +2619,10 @@ impl Player {
         )?;
         let mut next = 0u32;
         let mut steps = Vec::new();
+        let (mirror, nlo, nhi) = match native_cfg() {
+            Some((w, lo, hi)) => (self.native_pairs(w), lo, hi),
+            None => (HashMap::new(), 0, 0),
+        };
         for (i, lists) in submits.iter().enumerate() {
             let parts = self.delta_parts.get(i).filter(|p| !p.is_empty());
             let delta = match (parts, &self.deltas) {
@@ -2375,6 +2637,18 @@ impl Player {
                             let Some(ob) = self.objects.get(&d.res) else {
                                 continue;
                             };
+                            // The native memory experiment: the CPU's write lands in the card's copy
+                            // as well, at the same moment.
+                            if let Some(&(card, off)) = mirror.get(&d.res)
+                                && d.at >= nlo
+                                && d.at < nhi
+                                && let Some(cb) = self.objects.get(&card)
+                            {
+                                open.1.CopyBufferRegion(&cb.res, (d.at as i64 - off) as u64, from, *at, d.len);
+                                if seen.insert(card) {
+                                    after.push(gpu::transition(&cb.res, ALL, COPY_DEST, COMMON));
+                                }
+                            }
                             if self.merging && self.card_writes.contains(&d.res) {
                                 merges.push((d.res, d.at, *at, d.len));
                                 continue;
@@ -3214,6 +3488,92 @@ impl Player {
         })
     }
 
+    /// Makes the experiment's copy queue and lists for `n` submissions, if asked for.
+    fn dma_make(&mut self, n: usize) -> Result<()> {
+        if self.dma.is_some() {
+            return Ok(());
+        }
+        let Ok(v) = std::env::var("VICTORY_REPLAY_R2_DMA") else {
+            return Ok(());
+        };
+        let p: Vec<u64> = v.split(':').filter_map(|x| x.trim().parse().ok()).collect();
+        let [width, r2, frame] = p[..] else {
+            bail!("VICTORY_REPLAY_R2_DMA is <width>:<r2 bytes>:<bytes a frame>");
+        };
+        let Some(buf) = self
+            .frame
+            .resources
+            .iter()
+            .find(|r| r.desc.width == width && r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0)
+            .and_then(|r| self.objects.get(&r.id))
+            .map(|o| o.res.clone())
+        else {
+            bail!("no buffer of that width");
+        };
+        // SAFETY: plain creation; closed lists run once the previous run has finished.
+        unsafe {
+            let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })?;
+            let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: r2,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut pc: Option<ID3D12Resource> = None;
+            self.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut pc)?;
+            let pc = pc.ok_or_else(|| anyhow!("no PC buffer"))?;
+            let mk = |from: &ID3D12Resource, to: &ID3D12Resource, at: u64, len: u64| -> Result<(ID3D12CommandAllocator, ID3D12CommandList)> {
+                let a: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                let l: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &a, None::<&ID3D12PipelineState>)?;
+                l.CopyBufferRegion(to, at, from, at, len);
+                l.Close()?;
+                Ok((a, l.cast()?))
+            };
+            // The PC copy starts as the card's.
+            let init = mk(&buf, &pc, 0, r2)?;
+            queue.ExecuteCommandLists(&[Some(init.1.clone())]);
+            queue.Signal(&fence, 1)?;
+            while fence.GetCompletedValue() < 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let share = (frame / n as u64) & !255;
+            let mut lists = Vec::new();
+            for i in 0..n as u64 {
+                let at = ((i * share) % r2.saturating_sub(share).max(1)) & !255;
+                lists.push(mk(&pc, &buf, at, share)?);
+            }
+            // The copy queue alone, all lists in one go, three times.
+            let all: Vec<Option<ID3D12CommandList>> = lists.iter().map(|l| Some(l.1.clone())).collect();
+            let mut value = 1;
+            for _ in 0..3 {
+                let began = Instant::now();
+                queue.ExecuteCommandLists(&all);
+                value += 1;
+                queue.Signal(&fence, value)?;
+                while fence.GetCompletedValue() < value {
+                    std::hint::spin_loop();
+                }
+                tracing::warn!(id = "E-GPU-REPLAY-PLAY-EVENT", "copy queue alone: {} lists, {} bytes each, {:.3} ms", n, share, began.elapsed().as_secs_f64() * 1e3);
+            }
+            self.dma = Some(Dma { queue, fence, value, lists, _pc: pc });
+        }
+        Ok(())
+    }
+
     /// Sends the frame, waits for it, and reads the timestamps.
     fn send(&mut self, s: &Sends, o: &Options) -> Result<Vec<u64>> {
         let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
@@ -3242,9 +3602,18 @@ impl Player {
             }
             submissions = vec![all];
         }
+        self.dma_make(submissions.len())?;
         // SAFETY: closed lists whose last run has finished.
         unsafe {
-            for all in &submissions {
+            for (i, all) in submissions.iter().enumerate() {
+                if let Some(d) = &mut self.dma
+                    && let Some(l) = d.lists.get(i)
+                {
+                    d.queue.ExecuteCommandLists(&[Some(l.1.clone())]);
+                    d.value += 1;
+                    d.queue.Signal(&d.fence, d.value)?;
+                    self.worker.queue.Wait(&d.fence, d.value)?;
+                }
                 if !o.wait_lists {
                     self.worker.queue.ExecuteCommandLists(all);
                     if o.pace > 0.0 {

@@ -187,6 +187,12 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::fast_memory() {
             bytes.extend_from_slice(b"VICTORY_BVH_FAST_MEM=1");
         }
+        // `VICTORY_STORE_MARKS=1`: programs mark the pieces of copies they store to. Only while
+        // on, so that the translations cached without it keep their key.
+        if victory_shader::emit::store_marks() {
+            bytes.extend_from_slice(b"VICTORY_STORE_MARKS=1");
+            bytes.push(0);
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

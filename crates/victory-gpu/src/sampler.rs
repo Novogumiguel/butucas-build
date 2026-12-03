@@ -5,6 +5,87 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// The quality switches of the samplers, read once.
+///
+/// `VICTORY_UPSCALE_MIP_BIAS=<lod>|auto` (off by default): adds this LOD bias
+/// to the samplers of the scene's materials. The title draws at a fraction of
+/// the output and DLSS rebuilds the rest, so textures read with a bias of
+/// log2(render/output) keep the detail DLSS can then resolve. `auto` takes the
+/// bias from `VICTORY_DLSS_MODE` (quality -0.585, balanced -0.786, performance
+/// -1, ultra -1.585). A sampler that already has a bias is left alone.
+///
+/// `VICTORY_FORCE_ANISO=<2..16>` (off by default): the material samplers
+/// become anisotropic with at least this many samples.
+///
+/// A material sampler is told from the others by its description: a
+/// non-comparison filter with linear mips and a linear minification (or
+/// anisotropic), more than one mip, and wrap or mirror addressing (an
+/// anisotropic one in any addressing). Point, comparison (shadow) and
+/// clamped trilinear samplers (UI, post, pyramids, look-up tables) stay as the
+/// title made them. Both leave every sampler untouched when unset.
+struct Quality {
+    bias: f32,
+    aniso: u32,
+}
+
+fn quality() -> &'static Quality {
+    static Q: std::sync::OnceLock<Quality> = std::sync::OnceLock::new();
+    Q.get_or_init(|| {
+        let bias = match std::env::var("VICTORY_UPSCALE_MIP_BIAS").ok().as_deref() {
+            None | Some("") => 0.0,
+            Some("auto") => match std::env::var("VICTORY_DLSS_MODE").ok().as_deref() {
+                Some("performance") => -1.0,
+                Some("balanced") => -0.786,
+                Some("ultraperformance" | "ultra") => -1.585,
+                Some("dlaa") => 0.0,
+                _ => -0.585,
+            },
+            Some(v) => v.parse::<f32>().unwrap_or(0.0).clamp(-4.0, 0.0),
+        };
+        let aniso = std::env::var("VICTORY_FORCE_ANISO")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(0, |n| n.clamp(0, 16));
+        if bias != 0.0 || aniso > 1 {
+            tracing::info!(bias, aniso, "samplers: material samplers get a mip bias and a forced anisotropy");
+        }
+        Quality { bias, aniso }
+    })
+}
+
+/// The filter, LOD bias and anisotropy a sampler gets under the quality
+/// switches (see [`Quality`]); the arguments come back unchanged for a
+/// sampler that is not a material's or with the switches unset. Same for
+/// every route that makes a host sampler: the title's heap samplers, the
+/// stages' static samplers and the replay's.
+pub(crate) fn tuned(
+    filter: i32,
+    address: [i32; 2],
+    max_lod: f32,
+    bias: f32,
+    aniso: u32,
+) -> (i32, f32, u32) {
+    let q = quality();
+    if q.bias == 0.0 && q.aniso <= 1 {
+        return (filter, bias, aniso);
+    }
+    let anisotropic = filter & 0x55 == 0x55;
+    let linear_min = filter & 0x10 != 0;
+    let linear_mip = filter & 0x1 != 0;
+    let plain = (filter >> 7) & 3 == 0;
+    let wraps = address.iter().all(|a| matches!(a, 1 | 2));
+    let material = plain && max_lod > 0.0 && linear_mip && (anisotropic || (linear_min && wraps));
+    if !material {
+        return (filter, bias, aniso);
+    }
+    let bias = if bias == 0.0 { q.bias } else { bias };
+    if q.aniso > 1 {
+        (0x55, bias, aniso.max(q.aniso))
+    } else {
+        (filter, bias, aniso)
+    }
+}
+
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
@@ -54,22 +135,27 @@ impl Fields {
         } else {
             finite_lod(self.max_lod, min_lod).max(min_lod)
         };
+        let bias = if self.bias.is_nan() {
+            0.0
+        } else {
+            self.bias
+                .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+        };
+        let anisotropy = if aniso { self.anisotropy.clamp(1, 16) } else { 1 };
+        let (filter, bias, anisotropy) = tuned(
+            (reduction << 7 | filter) as i32,
+            [address_mode(self.address[0]).0, address_mode(self.address[1]).0],
+            max_lod,
+            bias,
+            anisotropy,
+        );
         D3D12_SAMPLER_DESC {
-            Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
+            Filter: D3D12_FILTER(filter),
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
-            MipLODBias: if self.bias.is_nan() {
-                0.0
-            } else {
-                self.bias
-                    .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
-            },
-            MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
-            } else {
-                1
-            },
+            MipLODBias: bias,
+            MaxAnisotropy: anisotropy,
             ComparisonFunc: if reduction == 1 {
                 D3D12_COMPARISON_FUNC(self.compare as i32)
             } else {

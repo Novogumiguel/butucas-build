@@ -139,7 +139,7 @@ pub use shader::{
     MEMORY_BASE_ARENA, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
     SLOT_ARENA, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_ADDRESSES,
     VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, index_tables, raw_views, set_index_tables, set_raw_views, set_view_heap_limit, view_heap_limit,
+    USER_MARK_ORIGIN, USER_MARK_SLOT, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, index_tables, raw_views, set_index_tables, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -918,6 +918,43 @@ pub struct UserData {
 /// instead every descriptor it loads came out "outside the heaps". Only
 /// refused programs are taken again, so what translated stays as it was.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    if !store_marks() {
+        return translate_forms(container);
+    }
+    // With marks, and where some store of the program has none, as without them.
+    match lower::marks::with(|| translate_forms(container)) {
+        (Ok(marked), true) => Ok(marked),
+        _ => translate_forms(container),
+    }
+}
+
+/// `VICTORY_STORE_MARKS=1`: programs that store to buffer views whose every store is one the
+/// translator can mark write a mark for each piece of 64 KiB of the host's copy they store to
+/// (`lower/marks.rs`), and have a [`USER_MARK_SLOT`] user-data dword. Off by default, read once.
+/// Part of the translation: the shader cache keys on it while it is on.
+pub fn store_marks() -> bool {
+    lower::marks::asked()
+}
+
+/// [`emit`] as [`translate`] makes it with `VICTORY_STORE_MARKS=1` (the offline tools' census of
+/// the marks): the result with the marks, and whether every store of the program has one (the
+/// program is then marked if it has a [`USER_MARK_SLOT`] user-data dword). Without the switch
+/// the plain result and `false`.
+pub fn emit_with_marks(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> (Result<HostShader, ShaderError>, bool) {
+    if !store_marks() {
+        return (emit_with_retries(c, native, p, st, io, res), false);
+    }
+    lower::marks::with(|| emit_with_retries(c, native, p, st, io, res))
+}
+
+fn translate_forms(container: &[u8]) -> Result<HostShader, ShaderError> {
     let first = match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))

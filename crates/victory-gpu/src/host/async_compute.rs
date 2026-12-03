@@ -133,6 +133,129 @@ pub(crate) fn lists_wanted() -> bool {
     EVER.load(Relaxed) && on()
 }
 
+/// `VICTORY_ASYNC_NO_ORDER=1`, a bound and not a fix (off by default, read
+/// once per switch, A/B-able with `VICTORY_AB=<s>,VICTORY_ASYNC_COMPUTE,VICTORY_ASYNC_NO_ORDER`):
+/// with `VICTORY_ASYNC_COMPUTE` on, the two queues wait for each other only
+/// for the title's own memory values (`Why::Value`) and for the handoff of a
+/// texture's state (the direct queue's signal before a compute part). Dropped:
+/// the layer's waits of both queues from `Deps::place` (copies, steps,
+/// textures, tiles, ours), the compute part's wait for the sends' list, the
+/// direct queue's waits for the compute queue before the sends, tile mappings
+/// and the relay's fetch, and the direct tail's wait for the compute lists of
+/// its own submission. Kept: the retire queue and its host fence order. The
+/// picture can be wrong (a send may overwrite bytes or hashes a compute list
+/// still reads); it measures what the layer's order costs the card
+/// (claude/async-live: the trace of the live switch shows the queues running
+/// 1 ms of 6.6 s together, the replay's two queues overlap by design).
+fn no_order() -> bool {
+    crate::asked_for!("VICTORY_ASYNC_NO_ORDER")
+}
+
+/// `VICTORY_ASYNC_RANGES=1` (off by default, read once, needs
+/// `VICTORY_ASYNC_COMPUTE`; A/B-able): the direct queue waits for the compute
+/// queue before the sends' list, and for a submission's copies in the card's
+/// memory, only when the pieces concerned meet the pieces (of the copies in
+/// the card's memory) that a compute submission still in the air declared,
+/// compared or fetches ([`Span`]); not for the last one with copies, as
+/// before. The title may not write what a list of its reads or writes until
+/// it is told the list ran (rule 2), so a send or a compare that meets no
+/// piece of an unfinished compute submission has no hazard of its own with it;
+/// one that meets a piece (the ring memory the title gave to a new frame,
+/// whose hashes the compare is still renewing) keeps its wait (rule 3). What
+/// stays: the waits for tile mappings, the fetch, steps, textures, ours and
+/// values. Not covered, as in the replay's two queues: the resource-state
+/// moves the sends' list makes on a copy's whole buffer while a compute list
+/// reads another piece of it.
+fn ranges() -> bool {
+    crate::asked_for!("VICTORY_ASYNC_RANGES")
+}
+
+/// Whether [`ranges`] is on and the switch it needs works.
+pub(super) fn ranges_on() -> bool {
+    ranges() && tracking()
+}
+
+/// Pieces `first..end` of one copy of title memory in the card's memory
+/// (`shadow` is its address, only compared).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Span {
+    pub(super) shadow: usize,
+    pub(super) first: u32,
+    pub(super) end: u32,
+}
+
+/// The spans sorted and merged, for [`meets`].
+pub(super) fn normalize(mut spans: Vec<Span>) -> Vec<Span> {
+    spans.sort_unstable();
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    for s in spans {
+        match out.last_mut() {
+            Some(last) if last.shadow == s.shadow && s.first <= last.end => last.end = last.end.max(s.end),
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
+/// Whether two normalized lists of spans share a piece.
+pub(super) fn meets(a: &[Span], b: &[Span]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a[i], b[j]);
+        if x.shadow != y.shadow {
+            if x.shadow < y.shadow {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        } else if x.end <= y.first {
+            i += 1;
+        } else if y.end <= x.first {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// The pieces the sends' list touches: `whole` copies entirely, the rest by
+/// their ranges (a copy with very many ranges as a whole).
+pub(super) fn spans_of_sends(
+    dirty: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
+    whole: &[std::sync::Arc<crate::shadow::Shadow>],
+) -> Vec<Span> {
+    let mut spans = Vec::new();
+    for (shadow, ranges) in dirty {
+        let id = std::sync::Arc::as_ptr(shadow) as usize;
+        if ranges.is_empty() {
+            continue;
+        }
+        if ranges.len() > 2048 || whole.iter().any(|s| std::sync::Arc::ptr_eq(s, shadow)) {
+            spans.push(Span { shadow: id, first: 0, end: u32::MAX });
+            continue;
+        }
+        for &(a, b) in ranges {
+            let run = shadow.card_run(a, b);
+            spans.push(Span { shadow: id, first: run.first, end: run.first.saturating_add(run.pieces.max(1)) });
+        }
+    }
+    normalize(spans)
+}
+
+/// The spans of a plan's ranges (shadow, first piece, pieces), normalized; none
+/// without [`ranges`].
+pub(super) fn plan_spans<'a>(ranges: impl Iterator<Item = (&'a std::sync::Arc<crate::shadow::Shadow>, u32, u32)>) -> Vec<Span> {
+    if !ranges_on() {
+        return Vec::new();
+    }
+    normalize(
+        ranges
+            .map(|(shadow, first, pieces)| Span { shadow: std::sync::Arc::as_ptr(shadow) as usize, first, end: first.saturating_add(pieces.max(1)) })
+            .collect(),
+    )
+}
+
 /// Whether submissions are followed for what they share between the queues:
 /// the switch is on, or compute lists were made and may still be in the air.
 pub(super) fn tracking() -> bool {
@@ -309,6 +432,9 @@ pub(super) struct Ask<'a> {
     /// The number of the submission whose bottom-of-pipe write met a wait it
     /// passed (0: none).
     pub(super) after: u64,
+    /// With [`ranges`]: the pieces of its copies in the card's memory that it
+    /// compares or fetches, normalized.
+    pub(super) spans: &'a [Span],
 }
 
 /// How many submissions are remembered for the waits for memory values.
@@ -339,6 +465,9 @@ pub(super) struct Deps {
     /// `(host fence value, lc value)` of the submissions with a compute part,
     /// in order: what a fetch behind flights up to a fence value waits for.
     computed: VecDeque<(u64, u64)>,
+    /// With [`ranges`]: the number, the `lc` value and the spans of the
+    /// submissions with a compute part and copies in the card's memory.
+    ranged: VecDeque<(u64, u64, Vec<Span>)>,
 }
 
 impl Deps {
@@ -383,7 +512,15 @@ impl Deps {
             behind(self.last[o], Why::Tiles);
         }
         if ask.card {
-            behind(self.card[o], Why::Card);
+            if ranges() && queue == Engine::Direct {
+                for (number, lc, spans) in &self.ranged {
+                    if meets(ask.spans, spans) {
+                        behind(Some(Parts { number: *number, d: None, c: *lc }), Why::Card);
+                    }
+                }
+            } else {
+                behind(self.card[o], Why::Card);
+            }
         }
         for t in ask.textures {
             behind(self.textures.get(t).copied(), Why::Texture);
@@ -449,6 +586,21 @@ impl Deps {
         }
         self.waited_lc = p.c;
         Some(p.c)
+    }
+
+    /// With [`ranges`]: the compute queue's last signal behind a submission
+    /// in the air whose spans meet `sends`, if the direct queue does not wait
+    /// behind it yet (values only rise, so it covers the earlier ones).
+    fn compute_ranged(&mut self, sends: &[Span], finished: u64) -> Option<u64> {
+        while self.ranged.front().is_some_and(|e| e.0 <= finished) {
+            self.ranged.pop_front();
+        }
+        let best = self.ranged.iter().filter(|e| meets(sends, &e.2)).map(|e| e.1).max()?;
+        if best <= self.waited_lc {
+            return None;
+        }
+        self.waited_lc = best;
+        Some(best)
     }
 
     /// The compute queue's last signal behind the submissions up to the host
@@ -536,6 +688,7 @@ pub(super) fn program(plan: &Plan, mut link: impl FnMut(Engine) -> u64) -> (Vec<
         }
         if let Some((from_queue, f, v)) = chain.take()
             && from_queue != e
+            && !(no_order() && from_queue == Engine::Compute)
         {
             ops.push(Op::Wait(e, f, v));
         }
@@ -599,6 +752,8 @@ pub(super) struct Sending<'a> {
     pub(super) finished: u64,
     /// The submission's calls and title calls, for the share of work.
     pub(super) calls: [u64; 2],
+    /// With [`ranges`]: the pieces its plan compares or fetches (normalized).
+    pub(super) spans: Vec<Span>,
 }
 
 /// The calls for a submission that has a compute part or has to wait for a
@@ -631,11 +786,18 @@ pub(super) fn flight(s: Sending<'_>) -> Option<Flown> {
         card: s.card,
         textures: s.probe.textures(),
         after: s.probe.after(),
+        spans: &s.spans,
     };
     let (waits, parts, ops) = {
         let mut guard = DEPS.lock().unwrap_or_else(|e| e.into_inner());
         let deps = guard.get_or_insert_with(Deps::default);
-        let waits = [Engine::Direct, Engine::Compute].map(|q| deps.place(&ask, q, s.finished));
+        let mut waits = [Engine::Direct, Engine::Compute].map(|q| deps.place(&ask, q, s.finished));
+        if no_order() {
+            // (A bound: only what the title's own memory-value waits ask for.)
+            for w in &mut waits {
+                w.retain(|w| w.why == Why::Value);
+            }
+        }
         let completed = host().map_or(u64::MAX, |h| {
             // SAFETY: a plain query of our own fence.
             unsafe { h.fence.GetCompletedValue() }
@@ -646,7 +808,9 @@ pub(super) fn flight(s: Sending<'_>) -> Option<Flown> {
         let waiting = waits.iter().any(|w| !w.is_empty());
         let mut extra: [Vec<(F, u64)>; 2] = [Vec::new(), Vec::new()];
         if has[Engine::Compute as usize] {
-            if let Some(v) = s.sent_ld {
+            if let Some(v) = s.sent_ld
+                && !no_order()
+            {
                 extra[Engine::Compute as usize].push((F::Ld, v));
             }
             if let Some((fence, value)) = s.heaps {
@@ -689,6 +853,12 @@ pub(super) fn flight(s: Sending<'_>) -> Option<Flown> {
             LAST_DIRECT_SIGNALLED.store(s.fence, Relaxed);
         }
         deps.record(&ask, parts, s.finished);
+        if parts.c > 0 && !s.spans.is_empty() {
+            deps.ranged.push_back((s.number, parts.c, s.spans.to_vec()));
+            if deps.ranged.len() > REMEMBERED {
+                deps.ranged.pop_front();
+            }
+        }
         (waits, parts, ops)
     };
     count(&ask, &waits, &parts, &s.calls, engines.iter().filter(|&&e| e == Engine::Compute).count());
@@ -700,13 +870,19 @@ pub(super) fn flight(s: Sending<'_>) -> Option<Flown> {
 /// list, run inline by `Host::card_before`): the compute queue's compare of
 /// an earlier submission reads and writes the hashes they renew, and its lists
 /// read the bytes. Nothing if no compute submission with copies is in the air.
-pub(super) fn before_sends(host: &Host) {
-    if !tracking() {
+pub(super) fn before_sends(host: &Host, dirty: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)], whole: &[std::sync::Arc<crate::shadow::Shadow>]) {
+    if !tracking() || no_order() {
         return;
     }
     let Some(st) = state() else { return };
     let finished = FINISHED.load(std::sync::atomic::Ordering::Acquire);
-    if let Some(v) = deps(|d| d.compute_card(finished)) {
+    let waited = if ranges() {
+        let sends = spans_of_sends(dirty, whole);
+        deps(|d| d.compute_ranged(&sends, finished))
+    } else {
+        deps(|d| d.compute_card(finished))
+    };
+    if let Some(v) = waited {
         // SAFETY: our queue and fences.
         let _ = unsafe { host.queue.Wait(&st.lc, v) };
         STATS[S_SENDS_WAIT].fetch_add(1, Relaxed);
@@ -732,6 +908,9 @@ pub(super) fn before_tiles(host: &Host) {
     // that may wait for one of them.
     send_thread::wait_idle();
     let finished = FINISHED.load(std::sync::atomic::Ordering::Acquire);
+    if no_order() {
+        return;
+    }
     if let Some(v) = deps(|d| d.compute_last(finished)) {
         // SAFETY: our queue and fences.
         let _ = unsafe { host.queue.Wait(&st.lc, v) };
@@ -746,7 +925,7 @@ pub(super) fn before_tiles(host: &Host) {
 /// flights are on their queues); the compute parts they wait for on the direct
 /// queue are ahead of the fetch, so the wait cannot be for something behind it.
 pub(super) fn before_fetch(host: &Host, target: u64) {
-    if !tracking() {
+    if !tracking() || no_order() {
         return;
     }
     let Some(st) = state() else { return };
@@ -914,7 +1093,7 @@ pub(crate) fn line(frames: f64) {
     }
     let share = if s[S_CALLS] > 0.0 { 100.0 * s[S_CALLS_C] / s[S_CALLS] } else { 0.0 };
     tracing::info!(
-        "async compute per frame (VICTORY_ASYNC_COMPUTE): submissions of the direct queue {:.1}, of the compute queue {:.1} \
+        target: "victory_gpu::frames", "async compute per frame (VICTORY_ASYNC_COMPUTE): submissions of the direct queue {:.1}, of the compute queue {:.1} \
          ({:.1} lists, {:.0}% of the title's calls in submissions with a compute part: {:.0} of {:.0}), on both {:.1}, retired {:.1}; \
          of the compute ones {:.1} with copies in the card's memory, {:.1} with steps on the card; waits of the direct queue {:.1}, \
          of the compute queue {:.1}, by copies {:.1}, steps {:.1}, textures {:.1}, values {:.1}, tiles {:.1}, ours {:.1}; \
@@ -978,7 +1157,7 @@ mod tests {
     }
 
     fn ask(number: u64, has: [bool; 2]) -> Ask<'static> {
-        Ask { number, has, ours: false, steps: false, tiles: false, card: false, textures: &[], after: 0 }
+        Ask { number, has, ours: false, steps: false, tiles: false, card: false, textures: &[], after: 0, spans: &[] }
     }
 
     /// A direct-only submission signals its own number on the host fence,
@@ -1180,6 +1359,26 @@ mod tests {
         d.record(&ask(2, [false, true]), Parts { number: 2, d: None, c: 1 }, 0);
         let c = Ask { after: 1, ..ask(3, [false, true]) };
         assert_eq!(d.place(&c, Engine::Compute, 0), vec![W { f: Fw::Host, value: 1, why: Why::Value }]);
+    }
+
+    /// A send waits for a compute submission in the air only where their
+    /// pieces meet, and for the last such one.
+    #[test]
+    fn ranges_wait_only_where_the_pieces_meet() {
+        let sp = |shadow, first, end| Span { shadow, first, end };
+        let a = normalize(vec![sp(1, 10, 12), sp(1, 0, 4), sp(1, 4, 6)]);
+        assert_eq!(a, vec![sp(1, 0, 6), sp(1, 10, 12)]);
+        assert!(meets(&a, &[sp(1, 5, 7)]));
+        assert!(!meets(&a, &[sp(1, 6, 10)]));
+        assert!(!meets(&a, &[sp(2, 0, 100)]));
+        let mut d = Deps::default();
+        d.ranged.push_back((1, 3, vec![sp(1, 0, 6)]));
+        d.ranged.push_back((2, 5, vec![sp(2, 0, 6)]));
+        assert_eq!(d.compute_ranged(&[sp(3, 0, 9)], 0), None);
+        assert_eq!(d.compute_ranged(&[sp(1, 2, 3)], 0), Some(3));
+        assert_eq!(d.compute_ranged(&[sp(1, 2, 3)], 0), None, "waited already");
+        assert_eq!(d.compute_ranged(&[sp(1, 2, 3), sp(2, 1, 2)], 0), Some(5));
+        assert_eq!(d.compute_ranged(&[sp(2, 1, 2)], 2), None, "landed");
     }
 
     #[test]

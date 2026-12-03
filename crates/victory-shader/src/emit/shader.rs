@@ -120,6 +120,19 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host computes for a program
+/// translated with `VICTORY_STORE_MARKS=1` (`lower/marks.rs`), for the buffer
+/// view at dword `dword` of the table of root parameter `slot` (a root view:
+/// dword 0): the number, in the host's one numbering of the 64 KiB pieces of
+/// copies, of the piece that holds the view's byte 0.
+/// [`USER_MARK_ORIGIN`] + 1: the byte of that piece the view's byte 0 is at.
+/// A store at byte `o` of the view marks piece `origin + ((skew + o) >> 16)`.
+pub const USER_MARK_ORIGIN: u32 = 0x107;
+/// `RootType::Other` code of a user-data dword the host computes: the slot of
+/// the view heap that holds the raw view of the marks' buffer. A program that
+/// has it marks every store it makes to a buffer view (and no program that
+/// lacks it does).
+pub const USER_MARK_SLOT: u32 = 0x109;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -300,6 +313,8 @@ pub(crate) struct Shader {
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
+    /// Group barriers emitted so far (`op` counts them: a loop that holds one cannot let a wave leave early).
+    pub barriers: u32,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
     /// A compute shader with this thread-group size.
@@ -361,6 +376,7 @@ impl Shader {
             index_table: None,
             root_uavs: Vec::new(),
             flags: 0,
+            barriers: 0,
             nonuniform_handles: 0,
             threads: None,
             wave_size: None,
@@ -394,6 +410,9 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        if name == "barrier" {
+            self.barriers += 1;
+        }
         #[cfg(test)]
         if name == "barrier" {
             super::TEST_BARRIERS.with(|n| n.set(n.get() + 1));

@@ -34,9 +34,16 @@ fn staging_block() -> u64 {
 
 /// [`staging_block`] for a setting in MiB.
 fn staging_block_for(mb: Option<u64>) -> u64 {
+    block_for(mb, 8 << 20)
+}
+
+/// The bytes of a block for a setting in MiB: a power of two from 1 to 64,
+/// else `default`. The one parser of the block switches
+/// (`VICTORY_STAGING_BLOCK_MB`, `VICTORY_COPY_BLOCK_MB`, `VICTORY_BAR_BLOCK_MB`).
+fn block_for(mb: Option<u64>, default: u64) -> u64 {
     match mb {
         Some(mb) if mb.is_power_of_two() && mb <= 64 => mb << 20,
-        _ => 8 << 20,
+        _ => default,
     }
 }
 
@@ -67,13 +74,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         }
     }
     if let Ok(mut pool) = MAPPED.try_lock() {
-        pool.reclaim(tick, buried, staging_limit, true);
+        pool.reclaim(tick, buried, staging_limit * scale_of(copy_block()), true);
     }
     if let Ok(mut pool) = CARD.try_lock() {
         pool.reclaim(tick, buried, SPARE, true);
     }
     if let Ok(mut pool) = BAR.try_lock() {
-        pool.reclaim(tick, buried, SPARE, true);
+        pool.reclaim(tick, buried, SPARE * scale_of(bar_block()), true);
     }
 }
 
@@ -135,11 +142,58 @@ fn staging_pool(lasting: bool) -> &'static Mutex<Pool<Upload>> {
 }
 
 /// Blocks of the copies of title memory ([`copy_buffer`], [`card_buffer`]).
-static MAPPED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT));
+static MAPPED: LazyLock<Mutex<Pool<ID3D12Heap>>> = LazyLock::new(|| Mutex::new(Pool::sized(STAGING_KEPT * scale_of(copy_block()), copy_block())));
 static CARD: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE));
 /// Blocks of card memory the CPU maps (GPU upload heaps), for the windows of
 /// title memory kept there ([`bar_buffer`], `VICTORY_BAR_POOL=1`).
-static BAR: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE));
+static BAR: LazyLock<Mutex<Pool<ID3D12Heap>>> = LazyLock::new(|| Mutex::new(Pool::sized(SPARE * scale_of(bar_block()), bar_block())));
+
+/// The block size of the pool of copies and windows in the PC's memory
+/// (`VICTORY_COPY_BLOCK_MB`) and of the pool of windows in card memory the
+/// CPU maps (`VICTORY_BAR_BLOCK_MB`): a power of two from 1 to 64 MiB, 64
+/// (as before) for anything else or unset. Read once.
+///
+/// Where the bytes are: a window is a piece of a block, and a block goes
+/// back to the system only when every piece of it has. Windows come and go
+/// all through a run (5,000 let go in 150 s) beside many that stay (4,252
+/// alive, 4,023 held by a list or slot), so a block of 64 MiB is nearly never
+/// empty: the diagnostics run of 2/12 had 51 blocks (3,264 MB) for 1,796 MB
+/// of windows in card memory the CPU maps, and run memon8 of 27/11 48 blocks
+/// of PC memory with 1,271 MB of 3,072 MB free in holes, none empty. A block
+/// of 8 MiB pins 8 MiB per surviving window, not 64, but the allocator cuts
+/// from the smallest fitting hole and does not cluster by age, so how much
+/// empties is unproven: the memory line of holes says. (The test
+/// `lasting_staging_pieces_apart_keep_few_blocks` compares 64 MiB mixed with
+/// 8 MiB with the long-lived pieces in a pool of their own: it shows what
+/// keeping them apart gains, not the block size.)
+///
+/// A piece over half a block is not pooled: it is made on its own, as one
+/// over 32 MiB was, before the pool lock is taken. The empty blocks kept,
+/// and the blocks the worker of `VICTORY_BLOCKS_AHEAD` keeps ready, are
+/// counted in the bytes they were at 64 MiB ([`scale_of`]); blocks are made
+/// by `CreateHeap` with the pool's lock held (the ahead worker takes the
+/// first blocks off it), so expect up to 64 / N times the creations of a
+/// block-size N run, each cheaper only in the bytes zeroed, not in the call.
+/// The bytes of the empty blocks kept are the same; the holes are what
+/// changes. No title byte moves differently: only which heap a window's
+/// buffer is placed in.
+fn copy_block() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| block_for(crate::switch::parsed("VICTORY_COPY_BLOCK_MB"), BLOCK))
+}
+
+/// See [`copy_block`]: `VICTORY_BAR_BLOCK_MB`.
+fn bar_block() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| block_for(crate::switch::parsed("VICTORY_BAR_BLOCK_MB"), BLOCK))
+}
+
+/// How many blocks of `size` bytes hold what a block of [`BLOCK`] does: what
+/// the limits of empty blocks kept and made ahead, which count blocks of 64
+/// MiB, are multiplied by for a pool of smaller ones.
+fn scale_of(size: u64) -> usize {
+    (BLOCK / size.clamp(1, BLOCK)) as usize
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -271,6 +325,29 @@ pub(crate) fn holes() -> ([[u64; 2]; 4], u64, u64) {
         c[1] >>= 20;
     }
     (by, small >> 20, largest >> 20)
+}
+
+/// For the memory line, of the pool of copies and windows in the PC's memory
+/// and of the pool in card memory the CPU maps (in that order): bytes of its
+/// blocks in MB, the MB its pieces hold, the MB given back that rest, its
+/// blocks, the empty ones, and the bytes of a block in MiB. The blocks less
+/// what is held and rests are the holes (and the spare empty blocks): what
+/// `VICTORY_COPY_BLOCK_MB` and `VICTORY_BAR_BLOCK_MB` cut.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn copy_blocks() -> [[u64; 6]; 2] {
+    let one = |pool: &Mutex<Pool<ID3D12Heap>>| {
+        let pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let held: u64 = pool.blocks.iter().flatten().map(|b| b.held).sum();
+        [
+            (pool.blocks() as u64 * pool.size()) >> 20,
+            held >> 20,
+            pool.resting_bytes() >> 20,
+            pool.blocks() as u64,
+            pool.empty_blocks() as u64,
+            pool.size() >> 20,
+        ]
+    };
+    [one(&MAPPED), one(&BAR)]
 }
 
 /// Part of a block of mapped upload memory, back in its pool when dropped.
@@ -694,7 +771,7 @@ enum BufferKind {
     Mapped,
     Card,
     Texture,
-    /// Card memory the CPU maps ([`bar_buffer`]); never made ahead.
+    /// Card memory the CPU maps ([`bar_buffer`]); made ahead by the worker once the pools of copies have started it.
     Bar,
 }
 
@@ -705,6 +782,15 @@ impl BufferKind {
             BufferKind::Card => &CARD,
             BufferKind::Texture => &TEXTURES,
             BufferKind::Bar => &BAR,
+        }
+    }
+
+    /// The bytes of one block of this kind.
+    fn block_size(self) -> u64 {
+        match self {
+            BufferKind::Mapped => copy_block(),
+            BufferKind::Bar => bar_block(),
+            _ => BLOCK,
         }
     }
 
@@ -730,7 +816,7 @@ impl BufferKind {
     fn block(self, device: &ID3D12Device) -> Option<ID3D12Heap> {
         match self {
             BufferKind::Texture => texture_block(device),
-            _ => buffer_block(device, self.heap_properties()),
+            _ => buffer_block(device, self.heap_properties(), self.block_size()),
         }
     }
 
@@ -744,7 +830,7 @@ impl BufferKind {
                     ahead().min(SPARES.load(Ordering::Relaxed))
                 }
             }
-            _ => ahead_target(),
+            _ => ahead_target() * scale_of(self.block_size()),
         }
     }
 
@@ -775,9 +861,9 @@ static BUFFER_COUNTS: BufferCounts = BufferCounts {
 };
 
 /// A block of `properties` for buffers, resident and mapped.
-fn buffer_block(device: &ID3D12Device, properties: D3D12_HEAP_PROPERTIES) -> Option<ID3D12Heap> {
+fn buffer_block(device: &ID3D12Device, properties: D3D12_HEAP_PROPERTIES, size: u64) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: BLOCK,
+        SizeInBytes: size,
         Properties: properties,
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
@@ -797,7 +883,8 @@ fn buffer_block(device: &ID3D12Device, properties: D3D12_HEAP_PROPERTIES) -> Opt
     }
     let n = BUFFER_COUNTS.blocks_made.fetch_add(1, Ordering::Relaxed) + 1;
     tracing::info!(
-        "a block of 64 MiB for copies of title memory (VICTORY_BUFFER_POOL=1), {:?}: {n} made since the start, {} pieces cut",
+        "a block of {} MiB for copies of title memory (VICTORY_BUFFER_POOL=1), {:?}: {n} made since the start, {} pieces cut",
+        size >> 20,
         properties.Type,
         BUFFER_COUNTS.pieces_cut.load(Ordering::Relaxed)
     );
@@ -913,12 +1000,12 @@ fn placed_buffer(device: &ID3D12Device, size: u64, kind: BufferKind) -> Option<(
     let properties = kind.heap_properties();
     let len = size.max(1).next_multiple_of(ALIGN);
     let mut held = crate::slowmake::timed(crate::slowmake::POOL_LOCK, || lock(pool));
-    let taken = held.take(len, ALIGN, now(), crate::host::buried(), SPARES.load(Ordering::Relaxed), || {
-        crate::slowmake::timed(crate::slowmake::BLOCK_MADE, || buffer_block(device, properties))
+    let taken = held.take(len, ALIGN, now(), crate::host::buried(), SPARES.load(Ordering::Relaxed) * scale_of(kind.block_size()), || {
+        crate::slowmake::timed(crate::slowmake::BLOCK_MADE, || buffer_block(device, properties, kind.block_size()))
     });
     let empty = if blocks_ahead() > 0 { held.empty_blocks() } else { usize::MAX };
     drop(held);
-    if empty < blocks_ahead() {
+    if empty < blocks_ahead() * scale_of(kind.block_size()) {
         nudge_blocks(device, kind);
     }
     let taken = taken?;
@@ -954,6 +1041,10 @@ fn placed_buffer(device: &ID3D12Device, size: u64, kind: BufferKind) -> Option<(
 /// A buffer of `size` bytes in the PC's memory that the CPU maps (write
 /// back) and shaders read and write, all zeros, cut from a block ([`buffers_on`]).
 pub(crate) fn copy_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    // Over half a block: not pooled, so not worth the pool's lock.
+    if size > copy_block() / 2 {
+        return None;
+    }
     let (buffer, again) = placed_buffer(device, size, BufferKind::Mapped)?;
     let mut data = std::ptr::null_mut();
     // SAFETY: a buffer the CPU may map; dropped (its piece back) if not.
@@ -966,7 +1057,7 @@ pub(crate) fn copy_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Res
 }
 
 /// Whether the windows of title memory kept in card memory the CPU maps are
-/// cut from blocks of 64 MiB ([`bar_buffer`]): `VICTORY_BAR_POOL=1`, off by
+/// cut from blocks of 64 MiB, or `VICTORY_BAR_BLOCK_MB` ([`bar_buffer`]): `VICTORY_BAR_POOL=1`, off by
 /// default, live with `VICTORY_AB`.
 ///
 /// Where the bytes are: such a window is a committed buffer in a GPU upload
@@ -988,11 +1079,11 @@ fn bar_pool() -> bool {
 
 /// A buffer of `size` bytes in card memory the CPU maps (written by the CPU,
 /// read and written by shaders), cut from a block, or `None` for the caller
-/// to make its own (the pool is off, the buffer is bigger than a block, no
+/// to make its own (the pool is off, the buffer is over half a block, no
 /// block could be made). All zeros: a piece used before is cleared here, over
 /// the bus.
 pub(crate) fn bar_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if !bar_pool() || size >= BLOCK {
+    if !bar_pool() || size > bar_block() / 2 {
         return None;
     }
     let (buffer, again) = placed_buffer(device, size, BufferKind::Bar)?;

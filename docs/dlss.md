@@ -66,6 +66,8 @@ later), hardware-accelerated GPU scheduling on (frame generation needs it).
 | `VICTORY_RR_TARGETS` | `1`, or a comma list of upscaling numbers | off | diagnostics: logs the textures the title's passes write around the upscaling, lines start `RR targets:`; `1` samples the 1st, 300th and 3000th upscaling (so `1` cannot mean only the first; `1,2` can), a list such as `1200,5000` those; needs `VICTORY_DLSS=1`, not the Ray Reconstruction plugin; no F1 item (it costs a lock and a hash per draw and dispatch while on) |
 | `VICTORY_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` (`ultra` too; the NGX path takes both spellings) | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
 | `VICTORY_DLSS_PRESET` | `default`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model, for every mode |
+| `VICTORY_UPSCALE_MIP_BIAS` | a number of LOD steps (`-1`), or `auto` | off | adds this LOD bias to the samplers of the scene's materials (told from UI, post and shadow samplers by their description, see `sampler.rs`); `auto` takes log2 of the scale of `VICTORY_DLSS_MODE` (performance -1). Read once at the first sampler, so a sampler made before has it too; no in-run A/B (samplers are made once) |
+| `VICTORY_FORCE_ANISO` | `2` to `16` | off | the same material samplers become anisotropic with at least this many samples |
 | `VICTORY_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `VICTORY_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
 | `VICTORY_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |

@@ -156,6 +156,7 @@ impl<B: Clone> Pool<B> {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, size, avoid_below: 0, ahead_apart: false }
     }
 
+
     pub(super) fn size(&self) -> u64 {
         self.size
     }

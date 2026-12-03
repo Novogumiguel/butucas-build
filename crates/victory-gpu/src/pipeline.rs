@@ -220,6 +220,8 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether every store it can make is marked (`VICTORY_STORE_MARKS`, `crate::marks`).
+    pub(crate) marked: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
@@ -249,6 +251,12 @@ impl Shader {
                 }
                 if let Ok(t) = &mut done {
                     self.keep_code(std::mem::take(&mut t.host.dxil));
+                    // `VICTORY_NATIVE_PASSES`: hand-made code makes no marks (its stores are not
+                    // the translation's), so the program counts as unmarked and what it declares
+                    // is compared whole.
+                    if t.marked && native::code(&self.hash).is_some() {
+                        t.marked = false;
+                    }
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -286,6 +294,10 @@ impl Shader {
     /// pipeline reads it again (from the cache, or translated as at first).
     pub(crate) fn dxil(&self) -> Option<Arc<Vec<u8>>> {
         self.translated()?;
+        // `VICTORY_NATIVE_PASSES`: hand-made code for this program, if the folder has it (`native`).
+        if let Some(native) = native::code(&self.hash) {
+            return Some(native);
+        }
         let mut code = self.code.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((bytes, used)) = code.as_mut() {
             *used = std::time::Instant::now();
@@ -499,6 +511,10 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.table_reads);
+    let marked = host
+        .user_data
+        .iter()
+        .any(|u| u.root == victory_shader::native::RootType::Other(victory_shader::emit::USER_MARK_SLOT));
     Ok(Translated {
         host,
         threads,
@@ -506,6 +522,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        marked,
         picks: Default::default(),
     })
 }
@@ -1156,6 +1173,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+mod native;
 #[cfg(windows)]
 pub(crate) mod failures;
 #[cfg(windows)]

@@ -32,6 +32,34 @@ struct Count {
     last_times: u64,
 }
 
+/// Said once, with the first frame-rate line: the value each switch of the combined run has in this process (the
+/// layer reads each once; "-" is unset). Without it a log cannot tell a switch the launcher did not pass from one
+/// that was passed and logs nothing.
+fn switches_once() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let names = [
+            "VICTORY_NATIVE_R2",
+            "VICTORY_NATIVE_RING",
+            "VICTORY_ASYNC_COMPUTE",
+            "VICTORY_ASYNC_RANGES",
+            "VICTORY_STORE_MARKS",
+            "VICTORY_STORE_MARKS_CHECK",
+            "VICTORY_LOOP_LANE_EXIT",
+            "VICTORY_NATIVE_PASSES",
+            "VICTORY_UPSCALE_MIP_BIAS",
+            "VICTORY_FORCE_ANISO",
+            "VICTORY_PRESENT_DEADLINE",
+            "VICTORY_FENCE_PARK",
+        ];
+        let set: Vec<String> = names
+            .iter()
+            .map(|n| format!("{n}={}", std::env::var(n).unwrap_or_else(|_| "-".into())))
+            .collect();
+        tracing::info!(target: "victory_gpu::frames", "switches in this process: {}", set.join(" "));
+    });
+}
+
 /// What a present writes.
 #[derive(Debug, Default, PartialEq)]
 struct Lines {
@@ -127,12 +155,12 @@ pub(crate) fn presented() {
     if let Some((fps, ms)) = lines.rate {
         let drawn = crate::draw::drawn();
         let dropped_ever = crate::draw::dropped_ever();
-        let (draws, dropped) = {
+        let (draws, dropped, window) = {
             let mut at = AT_RATE.lock().unwrap_or_else(|e| e.into_inner());
             let frames = presents.saturating_sub(at.1).max(1) as f64;
             let per = [drawn.saturating_sub(at.0), dropped_ever.saturating_sub(at.2)].map(|n| n as f64 / frames);
             *at = (drawn, presents, dropped_ever);
-            (per[0], per[1])
+            (per[0], per[1], frames)
         };
         // (What flickers in a cold run: a draw whose pipeline is not made yet is left out.)
         let making = crate::pipeline::making();
@@ -140,6 +168,12 @@ pub(crate) fn presented() {
             target: "victory_gpu::frames",
             "{fps:.1} fps, {ms:.1} ms/frame (release), {draws:.0} draws/frame, {dropped:.1} dropped, {making} pipelines being made"
         );
+        crate::frame::pace_report();
+        switches_once();
+        // The stats lines of the switches, which the diagnostics build writes from `host::Meter` and a release
+        // build did not write at all (a run with the line absent could not tell a switch that was off from one
+        // that was not reported).
+        crate::host::switch_lines(window);
         #[cfg(feature = "ab")]
         {
             let t = crate::draw::TABLES_MADE.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));

@@ -47,6 +47,87 @@ cbuffer Runs : register(b0) {
     card_hash_body!()
 );
 
+/// [`CARD_COMPARE_RUNS`] with the store marks (`crate::marks`, `VICTORY_STORE_MARKS=1`): a run
+/// whose fourth word is not [`crate::marks::NONE`] is a run of pieces the compare reads only if
+/// the marks' buffer (`u2`, the root parameter 4) has a word set for them, and clears that
+/// word. The hash and everything stored are the other shader's text; an unread piece is
+/// reported unchanged, and its stored hash is left as it is. With `check` the pieces are all
+/// read as before and bit 1 of the result says: found changed, and nothing had marked it.
+pub(super) fn compare_runs_marked(check: bool) -> String {
+    let mut text = CARD_COMPARE_RUNS.to_string();
+    let mut swap = |from: &str, to: &str| {
+        assert!(text.contains(from), "the compare shader has no `{from}`");
+        text = text.replacen(from, to, 1);
+    };
+    swap("UAV(u0), UAV(u1)\"", "UAV(u0), UAV(u1), UAV(u2)\"");
+    swap("groupshared uint4 parts[64];", "groupshared uint4 parts[64];
+groupshared uint seen;
+RWByteAddressBuffer marks : register(u2);");
+    swap(
+        "    uint3 id = uint3(here, 0u, 0u);
+",
+        "    uint3 id = uint3(here, 0u, 0u);
+    uint mk = run[at_run].w;
+    bool has = mk != 0xFFFFFFFFu;
+    bool whole = has && (mk & 0x80000000u) != 0u;
+    uint idx = mk & 0x7FFFFFFFu;
+    bool marked = has && !whole && (compare != 0u);
+    if (thread == 0u && marked) {
+        seen = marks.Load((idx + here) * 4u);
+        marks.Store((idx + here) * 4u, 0u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint was = marked ? seen : 1u;
+",
+    );
+    if check && std::env::var_os("VICTORY_STORE_MARKS_KEEP").is_some_and(|v| v == "1") {
+        // (A bisection: the marks are never cleared, so a piece found changed that no program
+        // ever marked is a store that has no mark at all, not a mark lost in between.)
+        swap("        marks.Store((idx + here) * 4u, 0u);
+", "");
+    }
+    if check {
+        // Every run with a piece number keeps the hash last seen of each piece (the buffer's
+        // second half, from byte 1 MiB); a piece that changed since, that was not marked, is a
+        // miss: whoever else changed it (the CPU's sends are hashed again after they go up) left
+        // the hash it made. The miss is bit 31 of the result (bit 0 is the flag, the rest a hash;
+        // bit 1 stood for it once and was a bit of the hash: half of all changed pieces).
+        swap(
+            "differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));",
+            "uint changed = any(h != hashes.Load4(piece * 16u)) ? 1u : 0u;
+        uint at_seen = 1048576u + (idx + here) * 4u;
+        uint now = (folded >> 1u) | 0x80000000u;
+        uint before = has ? marks.Load(at_seen) : 0u;
+        // (A piece never seen before counts too: `hashes` holds what the copy had when it was first
+        // hashed, so a change there with no mark is a write the marks missed.)
+        bool missed = changed != 0u && marked && was == 0u && (before == 0u || before != now);
+        if (has) marks.Store(at_seen, now);
+        differs.Store(out_at + id.x * 4u, ((folded << 1u) & 0x7FFFFFFEu) | changed | (missed ? 0x80000000u : 0u));",
+        );
+        swap(
+            "
+        hashes.Store4(piece * 16u, h);
+",
+            "
+        hashes.Store4(piece * 16u, h);
+        if (has) marks.Store(1048576u + (idx + here) * 4u, ((h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u)) >> 1u) | 0x80000000u);
+",
+        );
+    } else {
+        // (No loads of an unmarked piece, and what it reports is that it is unchanged.)
+        swap("    hi = (hi + 15u) & ~15u;
+", "    hi = (hi + 15u) & ~15u;
+    if (was == 0u) hi = lo;
+");
+        swap(
+            "differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));",
+            "differs.Store(out_at + id.x * 4u, (was == 0u) ? 0u : ((folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u)));",
+        );
+        swap("if (compare == 2u) hashes.Store4(piece * 16u, h);", "if (compare == 2u && was != 0u) hashes.Store4(piece * 16u, h);");
+    }
+    text
+}
+
 /// Whether the passes of ours over copies in the card's memory (the hashes
 /// after ranges were sent up, the compare after the lists) take the runs of
 /// one copy in as few dispatches as the runs' table holds
@@ -133,7 +214,7 @@ pub(super) unsafe fn card_passes(
         let mut words = [0u32; 4 + 4 * RUNS_PER_PASS];
         words[..4].copy_from_slice(&[skew, size, mode, spans.len() as u32]);
         for (i, (span, at)) in spans.iter().enumerate() {
-            words[4 + 4 * i..7 + 4 * i].copy_from_slice(&[span.first, span.pieces, at * 4]);
+            words[4 + 4 * i..8 + 4 * i].copy_from_slice(&[span.first, span.pieces, at * 4, span.mark]);
         }
         // SAFETY: same root layout, dispatch group count and run order as
         // the normal joined path; all inputs remain alive for the caller.
@@ -146,12 +227,14 @@ pub(super) unsafe fn card_passes(
     }
     // The runs of the table (first piece, pieces, result byte), each no more
     // than a dispatch holds, in the order given.
-    let mut runs: Vec<[u32; 3]> = Vec::with_capacity(spans.len());
+    let mut runs: Vec<[u32; 4]> = Vec::with_capacity(spans.len());
     for (span, at) in spans {
         let mut done = 0;
         while done < span.pieces {
             let n = (span.pieces - done).min(MOST);
-            runs.push([span.first + done, n, (at + done) * 4]);
+            // (The fourth word: the marks' piece of the run's first, or none.)
+            let mark = if span.mark == crate::marks::NONE { span.mark } else { span.mark + done };
+            runs.push([span.first + done, n, (at + done) * 4, mark]);
             done += n;
         }
     }
@@ -174,7 +257,7 @@ pub(super) unsafe fn card_passes(
         let mut words = [0u32; 4 + 4 * RUNS_PER_PASS];
         words[..4].copy_from_slice(&[skew, size, mode, batch.len() as u32]);
         for (i, r) in batch.iter().enumerate() {
-            words[4 + 4 * i..7 + 4 * i].copy_from_slice(r);
+            words[4 + 4 * i..8 + 4 * i].copy_from_slice(r);
         }
         // SAFETY: the caller's; the table fits the 52 constants.
         unsafe {
@@ -191,7 +274,7 @@ mod stack_tests {
     use super::*;
 
     fn span(first: u32, pieces: u32) -> (crate::shadow::CardSpan, u32) {
-        (crate::shadow::CardSpan { from: 0, to: 0, first, pieces, skew: 0 }, first)
+        (crate::shadow::CardSpan { from: 0, to: 0, first, pieces, skew: 0, mark: u32::MAX }, first)
     }
 
     #[test]

@@ -2451,9 +2451,19 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
-        use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use victory_shader::emit::{
+            USER_MARK_ORIGIN, USER_MARK_SLOT, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+        };
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == USER_MARK_ORIGIN || kind == USER_MARK_ORIGIN + 1 {
+            // (Resolved once for the draw, [`Self::resolve_marks`]; a draw that is not a covered one
+            // has no words, and its program's marks go to the null view.)
+            return crate::marks::bound_words(slot, dword)[(kind - USER_MARK_ORIGIN) as usize];
+        }
+        if kind == USER_MARK_SLOT {
+            return self.mark_slot();
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
@@ -2505,6 +2515,133 @@ impl State {
         }
     }
 
+    /// Whether the marks' view is in the bound view heap, for a marked program's draw.
+    fn marks_ready(&self) -> bool {
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => crate::descriptor::heap(h as This).host(),
+        };
+        crate::marks::address() != 0 && heap.is_some_and(|h| crate::marks::slot(h).is_some())
+    }
+
+    /// The view heap slot a marked program writes its marks through: the marks' view in a marked
+    /// draw, else a null view (its marks are dropped).
+    fn mark_slot(&self) -> u32 {
+        let Some(heap) = (match self.heaps[0] {
+            0 => None,
+            h => crate::descriptor::heap(h as This).host(),
+        }) else {
+            return u32::MAX;
+        };
+        match crate::marks::covered().then(|| crate::marks::slot(heap)).flatten() {
+            Some(slot) => slot,
+            None => crate::marks::null_slot(heap),
+        }
+    }
+
+    /// Resolves, for the draw of stage program `t`, every view a marked program stores through
+    /// (the places [`Self::view_address`] and `root_uav` find them at), each with the two words
+    /// `crate::marks::words` gives it. `None` if one is not found, or has no place in the marks'
+    /// space: the draw is then no covered one (its program's marks go nowhere, and what it
+    /// declares is compared whole), which is the only way a store is never left unmarked.
+    fn resolve_marks(&self, compute: bool, t: &crate::pipeline::Translated) -> Option<Vec<crate::marks::Bound>> {
+        use victory_shader::emit::USER_MARK_ORIGIN;
+        let mut out: Vec<crate::marks::Bound> = Vec::new();
+        for u in &t.host.user_data {
+            if u.root != RootType::Other(USER_MARK_ORIGIN) {
+                continue;
+            }
+            if out.iter().any(|b| (b.slot, b.dword) == (u.slot, u.dword)) {
+                continue;
+            }
+            let (shadow, at, address, len, _) = self.mark_view(compute, u.slot, u.dword)?;
+            let words = crate::marks::words(&shadow, at);
+            if words == crate::marks::AWAY {
+                return None;
+            }
+            if crate::marks::check() {
+                // The host view of a table entry begins at the title address (`view_own`, `raw_window`:
+                // its first element is `shadow.offset(address)` bytes into the buffer, and a raw twin
+                // only where that is on 16 bytes): `at` counts from there. A start off dwords would
+                // shift every offset the program adds to it.
+                // SAFETY: a live buffer.
+                let base = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+                let begins = shadow.gpu(address) - base;
+                if begins % 4 != 0 {
+                    once!(slot = u.slot, dword = u.dword, begins, id = "E-GPU-STORE-MARKS-VIEW-START", "a marked program's view does not begin on a dword of its copy's buffer");
+                }
+            }
+            out.push(crate::marks::Bound {
+                slot: u.slot,
+                dword: u.dword,
+                shadow: std::sync::Arc::as_ptr(&shadow) as usize,
+                address,
+                len,
+                words,
+            });
+        }
+        Some(out)
+    }
+
+    /// The copy, the byte of its title memory the host's raw view starts at (an offset in the copy,
+    /// not in its buffer: a copy may begin inside its buffer), the title address and bytes of the
+    /// view and how the program reaches it ("table" or "root"), for [`Self::resolve_marks`].
+    #[allow(clippy::type_complexity)]
+    fn mark_view(&self, compute: bool, slot: u8, dword: u32) -> Option<(std::sync::Arc<crate::shadow::Shadow>, i64, u64, u64, &'static str)> {
+        match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
+                .and_then(|view| crate::descriptor::host::buffer_copy(&view))
+                .and_then(|(shadow, address, len)| {
+                    let at = address.checked_sub(shadow.span().0)? as i64;
+                    Some((shadow, at, address, len, "table"))
+                }),
+            // (Raw views of a root view begin on 16 bytes of the copy's buffer: `root_uav`; the
+            // shader's offsets count from there.)
+            Some(&Root::View(address)) => crate::shadow::find(address, 1).and_then(|shadow| {
+                // SAFETY: a live buffer.
+                let base = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+                let early = (shadow.gpu(address) - base) & 15;
+                let at = address.checked_sub(shadow.span().0)? as i64 - early as i64;
+                let len = shadow.left(address);
+                Some((shadow, at, address, len, "root"))
+            }),
+            _ => None,
+        }
+    }
+
+    /// With the marks' check: says once how each marked binding of the stage's program was
+    /// resolved, for the misses to be matched with them.
+    fn mark_trace(&self, compute: bool, t: &crate::pipeline::Translated, program: &str) {
+        for u in &t.host.user_data {
+            if u.root != RootType::Other(victory_shader::emit::USER_MARK_ORIGIN) {
+                continue;
+            }
+            let found = self.mark_view(compute, u.slot, u.dword);
+            let (copy, at, address, how) = found.as_ref().map_or((0, 0, 0, "none"), |(s, at, a, _, how)| (s.id(), *at, *a, *how));
+            let root = match self.roots_ref(compute).get(usize::from(u.slot)) {
+                Some(Root::Table(_)) => "table",
+                Some(Root::View(_)) => "view",
+                Some(Root::Constants(_)) => "constants",
+                Some(Root::None) | None => "unset",
+            };
+            if crate::marks::trace_once(program, u.slot, u.dword, copy) {
+                tracing::info!(
+                    program,
+                    slot = u.slot,
+                    dword = u.dword,
+                    root,
+                    how,
+                    copy,
+                    at,
+                    address = format_args!("{address:#x}"),
+                    compute,
+                    id = "E-GPU-STORE-MARKS-BINDING",
+                    "a marked program's binding of a view"
+                );
+            }
+        }
+    }
+
     /// The title address the view at dword `dword` of the table in root
     /// slot `slot` starts at, 0 without one.
     fn view_address(&self, compute: bool, slot: u8, dword: u32) -> u64 {
@@ -2528,6 +2665,9 @@ impl State {
         compute: bool,
         use_: crate::memory::Use,
     ) -> Option<crate::memory::Ready> {
+        // What this declares (arena copies, written by programs that store by address, none of
+        // them marked) is not a marked draw's, whatever draw it is made in.
+        let _outside = crate::marks::Outside::new();
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
@@ -2812,6 +2952,24 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
+            // With the store marks: what this draw declares is declared by a marked program,
+            // and the program has its marks' words (`host_word`).
+            let bound = (t.marked && crate::marks::loaded() && self.marks_ready()).then(|| self.resolve_marks(compute, t));
+            if matches!(bound, Some(None)) {
+                crate::marks::STATS[4].fetch_add(1, Ordering::Relaxed);
+            }
+            let bound = bound.flatten();
+            if let Some(views) = bound.as_ref().filter(|_| crate::marks::check()) {
+                list.note_marked_views(views);
+            }
+            let _marked = crate::marks::Covered::new(
+                bound.is_some(),
+                &if crate::marks::check() { stage.shader.hash.to_string() } else { String::new() },
+                bound.unwrap_or_default(),
+            );
+            if crate::marks::covered() && crate::marks::check() {
+                self.mark_trace(compute, t, &stage.shader.hash.to_string());
+            }
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
@@ -6133,6 +6291,14 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
+                        // Constants in the card's own memory (`crate::native_r2`)
+                        // that the raw twin did not take (the port is off, or
+                        // not on 16 bytes): moved on the card into a buffer of
+                        // ours, not read on the CPU across the bus.
+                        if let Some((buffer, gpu)) = list.card_fill_at(address, u64::from(size)) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
+                        }
                         // `VICTORY_CBV_FAST`: the chunk's buffer is the table's
                         // loop's, not cloned for each slot.
                         let owned;
@@ -7176,6 +7342,8 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
+        #[cfg(feature = "diagnostics")]
+        crate::origin::args(arguments as usize, len as usize);
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
             return false;

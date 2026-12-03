@@ -102,6 +102,11 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// At launch: `VICTORY_NATIVE_R2` makes the card's heap now, before the title has a thread.
+pub fn prepare_card_memory() {
+    victory_gpu::native_r2::prepare();
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -109,6 +114,29 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // `VICTORY_NATIVE_R2`: a commit or reset of a range of the card's heap: it is committed already, and zero from the
+    // start or from its decommit (`native_r2::wipe`). The real call is made for the parts outside it.
+    if !base.is_null() && victory_gpu::native_r2::owns_range(base as usize, size) {
+        if victory_gpu::native_r2::answered(base as usize, size) {
+            return base;
+        }
+        let mut done = base;
+        for (from, len) in victory_gpu::native_r2::outside(base as usize, size) {
+            if len != 0 && XMemVirtualAllocWork(from as *mut c_void, len, kind, flags, protect).is_null() {
+                done = std::ptr::null_mut();
+            }
+        }
+        return done;
+    }
+    let at = XMemVirtualAllocWork(base, size, kind, flags, protect);
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::origin_region(0, at as usize, size);
+    at
+}
+
+#[inline(never)]
+#[allow(non_snake_case)]
+fn XMemVirtualAllocWork(base: *mut c_void, size: usize, kind: u32, flags: u64, protect: u32) -> *mut c_void {
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
@@ -163,9 +191,29 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // `VICTORY_NATIVE_R2`: the title's graphics block (one 32-bit placeholder
+    // reservation, the last bytes of which are R2 to R4) is reserved so that
+    // its tail is the card's mapped heap (`victory_gpu::native_r2`): here only
+    // the part before the heap. A refusal makes the block as before.
+    let front = (base.is_null() && kind == 0x42000 && flags & ADDRESS_32BIT != 0)
+        .then(|| victory_gpu::native_r2::block(size))
+        .flatten()
+        .and_then(|(front, len)| {
+            // SAFETY: a reservation at the address `block` named, nothing committed.
+            let at = unsafe { VirtualAlloc2(GetCurrentProcess(), front as *mut c_void, len, kind, protect, std::ptr::null_mut(), 0) };
+            if at.is_null() {
+                victory_gpu::native_r2::block_refused();
+            } else {
+                victory_gpu::native_r2::block_placed();
+            }
+            (!at.is_null()).then_some(at)
+        });
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let at = if let Some(at) = front {
+        at
+    } else {
+        unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -179,6 +227,7 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         )
+        }
     };
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -338,14 +387,17 @@ fn hooks() -> [usize; 2] {
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
-    match hooks()[0] {
+    let at = match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
             alloc(size, attributes)
         }
-    }
+    };
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::origin_region(1, at as usize, size);
+    at
 }
 
 /// See [`XMemAlloc`].
@@ -1584,6 +1636,12 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    #[cfg(feature = "diagnostics")]
+    if pages.is_null() {
+        victory_gpu::origin_freed(address as usize, n * PAGE);
+    } else {
+        victory_gpu::origin_region(2, address as usize, n * PAGE);
+    }
     map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
 }
 
@@ -1591,6 +1649,26 @@ pub extern "system" fn XMemMapPhysicalPages(
 /// touched ([`lazy_views`], [`soft_views`]).
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
     let base = address as usize;
+    // `VICTORY_NATIVE_R2`: the card's memory the block's tail is: no pages to map or unmap there.
+    if victory_gpu::native_r2::answered(base, n * PAGE) {
+        return address;
+    }
+    // A run that only overlaps it: the real call is made for the pages outside, each with its own page numbers.
+    if victory_gpu::native_r2::owns_range(base, n * PAGE) {
+        let mut done = address;
+        for (from, len) in victory_gpu::native_r2::outside(base, n * PAGE) {
+            if len == 0 {
+                continue;
+            }
+            let first = (from - base) / PAGE;
+            // SAFETY: the page numbers are the title's, `first + len / PAGE <= n` as the part lies inside the run.
+            let part = if pages.is_null() { pages } else { unsafe { pages.add(first) } };
+            if map_pages(from as *mut c_void, len / PAGE, part, lazy).is_null() {
+                done = std::ptr::null_mut();
+            }
+        }
+        return done;
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -3441,12 +3519,40 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
+    // `VICTORY_NATIVE_R2`: the card's memory the block's tail is: nothing to split, join or free.
+    if victory_gpu::native_r2::answered(address as usize, size) {
+        // (A decommit or a release gives the pages back: they read as zero when committed again.)
+        if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+            victory_gpu::native_r2::wipe(address as usize, size);
+        }
+        return 1;
+    }
+    // `VICTORY_NATIVE_R2`: the split of what is left of the block's reservation, which ends where the heap begins.
+    if kind & MEM_RELEASE != 0 && kind & MEM_PRESERVE_PLACEHOLDER != 0 && victory_gpu::native_r2::ends_at_heap(address as usize, size) {
+        return 1;
+    }
+    // A range that only overlaps it: the card's part is wiped for a decommit or release, split and join leave it, and
+    // the real call is made for the parts outside.
+    if victory_gpu::native_r2::owns_range(address as usize, size) {
+        if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+            victory_gpu::native_r2::wipe(address as usize, size);
+        }
+        let mut done = 1;
+        for (from, len) in victory_gpu::native_r2::outside(address as usize, size) {
+            if len != 0 && title_virtual_free(from as *mut c_void, len, kind) == 0 {
+                done = 0;
+            }
+        }
+        return done;
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         // What the GPU side keeps of readable memory (`VICTORY_MAPPED_CACHE`)
         // goes before the call and again after it: a lookup that read the
         // pages while the call was under way may note them once it is done.
         let span = victory_gpu::free_span(address as usize, size);
+        #[cfg(feature = "diagnostics")]
+        victory_gpu::origin_freed(address as usize, size);
         victory_gpu::title_memory_freed(address as usize, size);
         // SAFETY: the title's own arguments.
         let freed = unsafe { VirtualFree(address, size, kind) };

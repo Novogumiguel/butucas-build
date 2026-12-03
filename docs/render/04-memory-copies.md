@@ -437,6 +437,7 @@ and turned on by the launcher.
 | `VICTORY_CARD_ALL` | not set | off | every copy gets a card side | once |
 | `VICTORY_CARD_ROOM_FOR_BUFFERS` | not set | on | texture queue leaves room for them | once |
 | `VICTORY_WINDOW_KB`, `WINDOW_TAILS` | 256, 1 | 4 MiB grid | window grid / tails | once |
+| `VICTORY_COPY_BLOCK_MB`, `VICTORY_BAR_BLOCK_MB` | not set | 64 | MiB of a block of the pools windows and copies are cut from (1 to 64, a power of two; the BAR pool of windows in card memory is cut from it too; pieces over half a block are made on their own); smaller blocks empty and go back (`pool/mod.rs::block_for`) | once |
 | `VICTORY_WINDOWS_ROOM`, `CARD_WINDOWS_MB` | not set | off / by VRAM | room for windows' card sides | once |
 | `VICTORY_WINDOWS_BAR_MB` | 4096 | 0 | windows in BAR-mapped card memory | once (inferred) |
 | `VICTORY_HOT_ON_CARD` | not set | off | swap card sides by shader reads | live (`asked_for!`) |
@@ -547,7 +548,7 @@ Known faults and open questions (heading in the doc named):
   `host::upcheck::tests::cold_piece_is_visible_when_its_queue_fence_completes`
   reproduced a defect of the old `COMPARE_HOT` shortcut (findings.md, search that
   name); the shortcut was removed from `host/hot.rs` (see its header).
-- **`STORE_MARKS`** (tried.md): half the writes unseen, not for use.
+- **`STORE_MARKS`** (tried.md): its check had a bug (half of the changed pieces counted as unseen); not for use until the corrected check is run.
 - **Windows over buffers**: windows are refreshed whole for asks without a
   length, over buffers that have copies of their own; whether a shader reads
   those bytes there is not known (findings.md, crw1 paragraph).

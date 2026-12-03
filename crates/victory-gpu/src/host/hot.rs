@@ -49,6 +49,8 @@ pub(crate) struct Pieces {
     /// [`may_write`]: the frame of `runs`, 0 when they are to be made again.
     at: AtomicU32,
     runs: RwLock<Arc<Vec<(usize, usize)>>>,
+    /// The copy's place in the store marks' space (`crate::marks`).
+    pub(crate) marks: crate::marks::Base,
 }
 
 /// Whether what shaders may write of a copy in the card's memory is what they

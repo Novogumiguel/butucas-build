@@ -11,6 +11,7 @@ pub mod config;
 pub mod errid;
 pub mod logging;
 pub mod policy;
+pub mod ring;
 pub mod title;
 
 pub use config::Config;

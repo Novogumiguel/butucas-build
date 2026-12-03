@@ -65,6 +65,9 @@ if not defined VICTORY_DECLARE_LEARNED set "VICTORY_DECLARE_LEARNED=1"
 rem the steps' fills go to the card as one table and a dispatch (-0.28 ms, p90 -0.7: gp1).
 if not defined VICTORY_FILL_BATCH set "VICTORY_FILL_BATCH=1"
 if not defined VICTORY_BAR_POOL set "VICTORY_BAR_POOL=1"
+rem Blocks of 8 MiB for the pools of windows and copies, not 64: holes 1,583 to 1,042-1,173 MB, commit -0.4 GB, card -0.3 GB, no freeze (mb0 against mbk8, 2/12).
+if not defined VICTORY_BAR_BLOCK_MB set "VICTORY_BAR_BLOCK_MB=8"
+if not defined VICTORY_COPY_BLOCK_MB set "VICTORY_COPY_BLOCK_MB=8"
 rem a waterfall loop proven once stays proven in a program's other forms (decal pass 148 -> 40 group barriers).
 if not defined VICTORY_WATERFALL_FORMS set "VICTORY_WATERFALL_FORMS=1"
 rem the send thread records our own lists (-1.2 ms p50, -4.0 ms of the submitting thread: m4).
@@ -140,6 +143,20 @@ rem Mouse sensitivity: raise it for a faster camera (1 was too slow in play).
 if not defined VICTORY_MOUSE_SENS set "VICTORY_MOUSE_SENS=3"
 if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=16"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
+rem The title's fence wait sleeps on the fence's value instead of spinning on Sleep(0): 0.22 CPU less, frame
+rem the same, picture untouched (fcpark3, claude/free-cores). Needs fence_park in the title folder's facts.
+if not defined VICTORY_FENCE_PARK set "VICTORY_FENCE_PARK=1"
+rem Our present is held to the tick (high-resolution timer at time-critical priority plus a short spin) and for the
+rem card's end of the frame: presents p95 17.13 -> 16.79, p99 18.81 -> 17.31 at the floor (pdl-1203-0058).
+if not defined VICTORY_PRESENT_DEADLINE set "VICTORY_PRESENT_DEADLINE=1"
+if not defined VICTORY_PRESENT_LEAD_US set "VICTORY_PRESENT_LEAD_US=4000"
+rem Store marks: programs say which pieces of a copy they wrote, and the compare leaves out the others. Live with the check on
+rem the whole run: 0.00 pieces changed with no mark (stack4, stack5). Both change the translations (cache key): the first run
+rem after a build with them is cold until `victory preload` has run.
+if not defined VICTORY_STORE_MARKS set "VICTORY_STORE_MARKS=1"
+rem The loop guard's spin left in the translator: a compute wave with no live lane leaves at once (-0.46 ms in the replay, exact
+rem by the translator's own test, docs/findings.md).
+if not defined VICTORY_LOOP_LANE_EXIT set "VICTORY_LOOP_LANE_EXIT=1"
 rem Levels on demand stays off: with it on the cell interior lit only by bounce light came out a silhouette, with it off
 rem walls, bed and posters were lit at the same frame time (runs 1128-0220 and 1128-0237, p50 31.0 and 30.1 ms,
 rem 60 fps, no frame generation). play.rs and play-foxhound.ps1 already had 0.
@@ -277,8 +294,8 @@ if not defined VICTORY_STEPS_LEAN set "VICTORY_STEPS_LEAN=1"
 if not defined VICTORY_JOIN_QUEUES set "VICTORY_JOIN_QUEUES=1"
 if not defined VICTORY_JOIN_LISTS set "VICTORY_JOIN_LISTS=96"
 if not defined VICTORY_TABLE_LEAN set "VICTORY_TABLE_LEAN=1"
-rem The title's own level-of-detail distance, halved: half the geometry it draws far away (-2.95 ms; 1 gives its own distance back).
-if not defined VICTORY_LOD_SCALE set "VICTORY_LOD_SCALE=0.5"
+rem The title's own level-of-detail distance at 0.3: 0.5 was -2.95 ms against 1; 0.3 takes 1.1 ms more off the card and 1.6 off the screen's p95 (lod03 against rsc-u0c, PresentMon), with no plant or pot more absent in the video (lod03vid). 1 gives its own distance back.
+if not defined VICTORY_LOD_SCALE set "VICTORY_LOD_SCALE=0.3"
 if not defined VICTORY_JOIN_READS set "VICTORY_JOIN_READS=1"
 rem textures of 1 MiB or more looked at again every 60 frames past the schedule (9 were stale for 400 frames); not run in the game yet.
 if not defined VICTORY_RECHECK_LARGE set "VICTORY_RECHECK_LARGE=60"

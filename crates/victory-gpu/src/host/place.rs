@@ -218,7 +218,148 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
     crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
 }
 
+/// The buffer placed over `[src, src + len)` if it lies in the card's own mapped heap (`crate::native_r2`): the card
+/// reads it where it is.
+fn arena_source(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
+    if !crate::native_r2::owns(src as u64, len as u64) {
+        return None;
+    }
+    crate::shadow::find(src as u64, len as u64).filter(|s| s.in_place())
+}
+
+/// How many bytes one chunk of a list's card scratch holds ([`HostList::card_fill`]).
+const CARD_CHUNK: u64 = 1 << 20;
+
+/// What a list moves on the card out of the card's own memory ([`HostList::card_fill`]): device-local chunks, each
+/// with what is used of it and the state it is in at this place of the recording.
+#[derive(Default)]
+pub(super) struct CardFill {
+    chunks: Vec<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)>,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for CardFill {}
+
+/// Chunks no list holds, in the common state.
+static CARD_SPARE: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+impl CardFill {
+    /// At the list's reset: chunks that the recording left common go back for the next list; others (a list never
+    /// closed) are let go.
+    pub(super) fn reset(&mut self) {
+        let mut spare = CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (buffer, _, state) in self.chunks.drain(..) {
+            if state == D3D12_RESOURCE_STATE_COMMON && spare.len() < 16 {
+                spare.push(buffer);
+            }
+        }
+    }
+}
+
 impl HostList {
+    /// The host address of `len` bytes of scratch memory that hold the title memory at `src` as of the list's
+    /// submission: one fill for every ask until the list next writes title memory. Out of the card's own memory the
+    /// card moves them, at this place of the list ([`HostList::card_fill_at`]): no step, nothing read.
+    pub(crate) fn fill_scratch(&self, src: *const u8, len: u64) -> Option<u64> {
+        let key = (src as usize, len as usize);
+        let known = self.deferred().filled.get(&key).copied();
+        if known.is_some() {
+            return known;
+        }
+        if let Some((_, gpu)) = self.card_fill_at(src as u64, len) {
+            self.deferred().filled.insert(key, gpu);
+            return Some(gpu);
+        }
+        let (gpu, to) = self.scratch(len)?;
+        self.defer_fill(to, src, len as usize);
+        self.deferred().filled.insert(key, gpu);
+        Some(gpu)
+    }
+
+    /// `len` bytes of the card's own memory (`crate::native_r2`) at `address`, whose placed buffer is `from`, moved on
+    /// the card, at this place of the list, into a device-local scratch the list's draws read: its buffer and address
+    /// on the card (256-aligned). `None` if they are too big for a chunk or the card has no room: the caller reads
+    /// them on the CPU, which is counted.
+    ///
+    /// Where the bytes are: in the card's memory, written by the title's CPU through the BAR; one copy of the card's
+    /// own takes them to a buffer of ours in the card's memory, and nothing crosses the bus. States: the heap's
+    /// buffer stays common and is promoted to a copy source (a buffer in a GPU upload heap keeps its initial state);
+    /// the chunk goes to copy destination, then to the read states, and back to common when the list closes
+    /// ([`HostList::card_fill_common`]). Recorded on the thread that records the list.
+    pub(crate) fn card_fill(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        let host = host()?;
+        let len = len.max(1);
+        let size = len.next_multiple_of(256);
+        if size > CARD_CHUNK || !from.in_place() || from.offset_in(address).is_none() {
+            return None;
+        }
+        let mut card = self.card_fill.lock().unwrap_or_else(|e| e.into_inner());
+        if card.chunks.last().is_none_or(|c| c.1 + size > CARD_CHUNK) {
+            let spare = CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let buffer = match spare {
+                Some(b) => b,
+                None => {
+                    let b = host.uav_buffer(CARD_CHUNK)?;
+                    name(&b, || "list card scratch".into());
+                    b
+                }
+            };
+            self.keep(&buffer);
+            card.chunks.push((buffer, 0, D3D12_RESOURCE_STATE_COMMON));
+        }
+        let (buffer, used, state) = card.chunks.last_mut()?;
+        let barrier_in = (*state != D3D12_RESOURCE_STATE_COMMON && *state != D3D12_RESOURCE_STATE_COPY_DEST)
+            .then(|| transition(buffer, *state, D3D12_RESOURCE_STATE_COPY_DEST));
+        let at = *used;
+        // The read states of a compute list are fewer than a direct list's (no pixel shader read): GENERIC_READ is
+        // not a state its queue may record, so the chunk is left in the compute bits of it.
+        let read = D3D12_RESOURCE_STATES(self.for_engine(D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32) as i32);
+        // SAFETY: an open list; live buffers (the list keeps the chunk, the title's memory keeps the heap's), ranges
+        // inside them.
+        let gpu = unsafe {
+            if let Some(b) = barrier_in {
+                self.list.ResourceBarrier(&[b]);
+            }
+            self.list.CopyBufferRegion(&*buffer, at, &from.buffer, from.offset(address), len);
+            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+            buffer.GetGPUVirtualAddress() + at
+        };
+        *state = read;
+        *used += size;
+        crate::native_r2::card_filled(len);
+        Some((buffer.clone(), gpu))
+    }
+
+    /// Before the list closes: the chunks of [`HostList::card_fill`] go back to the common state, where the next
+    /// recording expects them.
+    pub(super) fn card_fill_common(&self) {
+        let mut card = self.card_fill.lock().unwrap_or_else(|e| e.into_inner());
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = card
+            .chunks
+            .iter_mut()
+            .filter(|c| c.2 != D3D12_RESOURCE_STATE_COMMON)
+            .map(|c| {
+                let b = transition(&c.0, c.2, D3D12_RESOURCE_STATE_COMMON);
+                c.2 = D3D12_RESOURCE_STATE_COMMON;
+                b
+            })
+            .collect();
+        if !barriers.is_empty() {
+            // SAFETY: an open list and live buffers this recording left readable.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
+    }
+
+    /// [`HostList::card_fill`] for the card's own memory at `address` (the title's constants or vertices): finds the
+    /// buffer placed over it.
+    pub(crate) fn card_fill_at(&self, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        if !crate::native_r2::owns(address, len) {
+            return None;
+        }
+        let shadow = crate::shadow::find(address, len)?;
+        self.card_fill(&shadow, address, len)
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
@@ -231,7 +372,9 @@ impl HostList {
         let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
             return false;
         };
-        let own = shaders_own(src, len);
+        // Memory of the card (`crate::native_r2`) is its own host copy: the card copies out of the buffer placed over it,
+        // nothing is read on the CPU for the card's side (a read across the bus is 0.5 to 1.6 microseconds a stall).
+        let own = shaders_own(src, len).or_else(|| arena_source(src, len));
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {
@@ -248,7 +391,9 @@ impl HostList {
         unsafe { wait_for_all(host, &self.list) };
         match (&own, &scratch) {
             (Some(from), _) => {
-                from.refresh(self, src as u64, len as u64);
+                if !from.in_place() {
+                    from.refresh(self, src as u64, len as u64);
+                }
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
                     let Some(between) = self.between(host, len as u64) else {
@@ -290,6 +435,8 @@ impl HostList {
         }
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::origin::copied_to(dst, len);
         to.gpu_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
         if forward() {
@@ -316,9 +463,11 @@ impl HostList {
             return None;
         }
         let host = host()?;
-        let from = shaders_own(src, len)?;
+        let from = shaders_own(src, len).or_else(|| arena_source(src, len))?;
         let between = self.between(host, len as u64)?;
-        from.refresh(self, src as u64, len as u64);
+        if !from.in_place() {
+            from.refresh(self, src as u64, len as u64);
+        }
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {

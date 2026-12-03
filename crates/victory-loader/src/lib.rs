@@ -25,6 +25,8 @@
 mod console_insn;
 mod crash;
 #[cfg(windows)]
+mod fence_park;
+#[cfg(windows)]
 mod hooks;
 #[cfg(windows)]
 pub mod descriptor_sites;
@@ -61,6 +63,8 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
+#[cfg(windows)]
+pub use fence_park::set_gate as set_fence_park_gate;
 #[cfg(windows)]
 pub use threads::disable_thread_calls;
 #[cfg(windows)]

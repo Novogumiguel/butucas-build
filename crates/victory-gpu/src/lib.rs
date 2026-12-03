@@ -29,6 +29,13 @@ pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod origin;
+pub mod native_r2;
+/// The census of title memory by origin (`VICTORY_ORIGIN_CENSUS`, [`origin`]): the
+/// runtime calls these from the entry of its memory calls.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use origin::{freed as origin_freed, image as origin_image, region as origin_region};
+#[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(windows)]
 mod copyskip;
@@ -102,6 +109,8 @@ mod land;
 mod light;
 #[cfg(windows)]
 mod lazy;
+#[cfg(windows)]
+mod marks;
 pub mod list;
 #[cfg(windows)]
 pub mod loading;
@@ -179,6 +188,13 @@ pub fn switched(switch: &str) -> Option<bool> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
     copystat::phase()
+}
+
+/// Whether `VICTORY_FENCE_PARK` is on now (live with `VICTORY_AB`): the loader's hook of the title's fence
+/// wait parks on the fence's value while it is.
+#[cfg(windows)]
+pub fn fence_park() -> bool {
+    crate::asked_for!("VICTORY_FENCE_PARK")
 }
 
 /// Frames the title has begun (its frame waits that ended), for logs.

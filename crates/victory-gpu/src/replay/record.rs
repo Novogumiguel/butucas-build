@@ -43,6 +43,10 @@ pub struct Settings {
     /// Record lists from the start on, not only once a capture is near: for
     /// a title that submits lists it recorded long before.
     pub always: bool,
+    /// Keep a hash per page of the CPU's buffers, not a copy of each, and
+    /// read write-combined ones through one reused staging buffer: the
+    /// capture's extra memory is bounded (`VICTORY_RECORD_STREAM=1`).
+    pub stream: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,7 +62,9 @@ pub enum At {
 
 impl Settings {
     /// From `VICTORY_RECORD`, `VICTORY_RECORD_AT` (seconds, or `f<frame>`),
-    /// `VICTORY_RECORD_FRAMES` and `VICTORY_RECORD_ALWAYS=1`.
+    /// `VICTORY_RECORD_FRAMES`, `VICTORY_RECORD_ALWAYS=1` and
+    /// `VICTORY_RECORD_STREAM=1` (off by default: the baselines are whole
+    /// copies in memory, as before).
     pub fn from_env() -> Option<Settings> {
         let folder = PathBuf::from(std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty())?);
         let at = parse_at(&std::env::var("VICTORY_RECORD_AT").unwrap_or_default());
@@ -67,11 +73,13 @@ impl Settings {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(1);
         let always = std::env::var_os("VICTORY_RECORD_ALWAYS").is_some_and(|v| v == "1");
+        let stream = std::env::var_os("VICTORY_RECORD_STREAM").is_some_and(|v| v == "1");
         Some(Settings {
             folder,
             at,
             frames: std::cmp::max(frames, 1),
             always,
+            stream,
         })
     }
 }

@@ -32,7 +32,21 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// Whether it is on now (off with `VICTORY_UP_QUEUE=0`, or in the off phase of `VICTORY_AB`).
+///
+/// Off while the frame recorder is on: the copy queue's lists are not in a
+/// capture, so a replay would find our buffer as it was at the frame's start
+/// and the passes that read it (the pairs of `send`) would write where
+/// stale pairs say, and lose the card (capture of 2/12). Without the queue
+/// those copies are commands of the drawing queue, which the recorder keeps.
 pub(super) fn on() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if crate::replay::record::on() {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| {
+            tracing::info!("frame recorder: the up queue is off while recording; what goes up is copied on the drawing queue, so the capture holds those copies");
+        });
+        return false;
+    }
     crate::toggled!("VICTORY_UP_QUEUE")
 }
 

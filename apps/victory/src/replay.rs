@@ -21,6 +21,8 @@ enum Buffers {
     Vram,
     /// All in the PC's memory.
     Sysmem,
+    /// All in CPU-visible card memory (a GPU_UPLOAD heap).
+    Gpuup,
 }
 
 #[derive(Args)]
@@ -60,6 +62,12 @@ pub(crate) struct Replay {
     /// Leave out the hash and compare passes over card buffers.
     #[arg(long)]
     skip_hash_passes: bool,
+    /// Leave out only the one-group dispatches of those passes (what a table of runs could save at most).
+    #[arg(long)]
+    skip_small_compares: bool,
+    /// The compare's results of an earlier run (`--images <folder> --texture <the results buffer>` writes them): the compare passes keep only the pieces it found changed.
+    #[arg(long)]
+    compare_oracle: Option<PathBuf>,
     /// Where buffers lie.
     #[arg(long, value_enum, default_value_t = Buffers::AsRecorded)]
     buffers: Buffers,
@@ -287,6 +295,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             Buffers::AsRecorded => play::Buffers::AsRecorded,
             Buffers::Vram => play::Buffers::Card,
             Buffers::Sysmem => play::Buffers::Pc,
+            Buffers::Gpuup => play::Buffers::GpuUpload,
         },
         only_buffers: r.only_buffers,
         no_barriers: r.no_barriers,
@@ -294,6 +303,14 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         skip_clamps: r.skip_clamps,
         batch_clamps: r.batch_clamps,
         skip_hash_passes: r.skip_hash_passes,
+        skip_small_compares: r.skip_small_compares,
+        compare_oracle: match &r.compare_oracle {
+            Some(file) => {
+                let bytes = std::fs::read(file)?;
+                Some(std::sync::Arc::new(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()))
+            }
+            None => None,
+        },
         one_submit: r.one_submit,
         merge: !r.no_merge,
         wait_all: r.wait_all,
