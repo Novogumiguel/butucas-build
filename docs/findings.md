@@ -2694,3 +2694,33 @@ Read from D:/VIctory-data/profile/stack3-1203-1202-2329 and the base runs beside
 - **What the replay clears (same frame, card ms median of 9 to 15, capture-3).** LOOP_LANE_EXIT (one program of the capture changes, -0.46 ms), MIP_BIAS (-1 is what auto gives for the preset the launcher uses) and FORCE_ANISO=16 (139 samplers; 19.4 to 19.5 against base 19.4 to 19.5), STORE_MARKS+CHECK (the programs carry their extra stores, only the words are absent). None of them can add 50 ms to a frame of 20. The ring is a watch (no shader work; measured frame gain 0 live). PRESENT_DEADLINE and FENCE_PARK were on in dcp1.
 - **Suspect: VICTORY_NATIVE_R2, the card fill (`HostList::card_fill`, host/place.rs).** Every constant buffer view the draw tables read out of R2 is, with the heap on the card, a fill done in the list: `ResourceBarrier(read -> COPY_DEST)` (every fill but the first of a chunk, since the chunk is in a read state from the one before), `CopyBufferRegion`, `ResourceBarrier(COPY_DEST -> read)`, all on the same 1 MiB scratch chunk the earlier draws of the list still read. The barrier must wait for those draws, so each fill is a drain of the card between two draws. A frame of this scene makes some 23,000 constant buffer copies (renderer port 5 notes; 5,800 card steps in front of the submission in an earlier census); `filled` of the list keeps repeats, so the count is below that, but a drain of a few microseconds times thousands is tens of milliseconds: the 54 ms found. The replay cannot show it (no title memory, so no card fill), and R2 stage B was never run in the game before stack3. Not proved: the count of fills a frame (the `native r2:` line has it: "fills or copies done on the card"), and that the barriers are the whole cost. The old path took the same bytes on the CPU or in card steps batched in front of the submission (some 3 ms a frame).
 - **Next run.** One run with every switch of stack4 but `VICTORY_NATIVE_R2` unset (the ring, marks, loop exit, bias and aniso stay). If the card is back to about 20 ms, R2's card fill is the cause and needs a fix before it is tried again: fills gathered at the list's close into one prelude of copies with one barrier, or the raw in-place read of port 5 (`VICTORY_PORT_CBV=1`) for the constants that lie on 16 bytes, so that nothing is copied. If it stays slow, drop `VICTORY_STORE_MARKS`+`_CHECK` next (a mark store of each lane to one dword of a 1 MiB buffer is not measured in the replay). Use `CAPTURE_LOG=warn,victory_gpu=info,victory_hle=info,victory_loader=info` and read `native r2:` first if R2 stays on in a second run.
+
+## Public issue 3: a hang of 30 s in the first story intro, five times (3/12, branch claude/issue-3, no game run)
+
+A player (RTX 4060 Ti 8 GB, Series S profile, 1080p, DLSS Performance) crashes five times at the same place: the title's own watchdog
+ends the run (a store to address 0 in its watchdog handler) after its main thread made no progress for 30 s. The title's crash text
+names the first story intro in its stream-ahead state and one unsignalled cross-queue barrier, the same one every time. The runs lasted
+1 to 25 minutes. No game log came with the report, only the crash logs.
+
+- **What the barrier is (read in the decompiler, nothing run).** The title keeps 128 barrier slots (a pool of eight-byte values in its own
+  memory) and a list of the slots used in each frame. Its crash text prints the first slot of the current frame whose value is not the
+  fence value the queues have reached. So the title waited, on one of its queues, for a value another queue was to give. The run
+  stopped at that wait.
+- **Where our line can hold such a wait for good.** The line (`queue/behind.rs`) keeps a wait, on a fence or on a memory value, until
+  it is met, and passes it regardless only at a present (`Lane::step`). A title thread that waits on the CPU for a fence whose signal
+  stands behind such a wait never reaches its present. Nothing in the line then moves, and the watchdog ends the run. Whether this
+  is the player's case is a hypothesis: the player's game log (which lines say what the line stood at) was not sent.
+- **Reproduced without the game.** The line's test with a made-up queue: a wait nothing meets, a signal behind it, no present. The signal
+  is never given. With the new switch it is given after the time asked
+  (`a_wait_nothing_meets_is_let_go_only_when_asked_if_no_present_forces_it`).
+- **Built.** `VICTORY_STUCK_WAIT_MS=N` (off): the line stood at waits nothing meets, with no present in it, for N ms: the oldest goes
+  regardless. Without it the layer behaves as before, but it says after 4 s, once per stand, up to 16 times a run
+  (`E-GPU-QUEUE-BEHIND-LINE-STUCK`): the queues' first entries, with the memory value now held or the fence's value. That line is the
+  first failing operation the player was asked for.
+- **Not verified.** No run in the title; the picture after a let-go wait is unknown (the wait was not met, so what follows may read
+  early). It beats the crash at 30 s, not necessarily a wrong frame.
+- **Build unknown.** The launcher line "build unknown" was printed for every player: the tree names no builds (`KNOWN_BUILDS` is empty),
+  the check never looked at the title folder. It now says whether the hash is the one the title folder describes. (The crash offset the
+  player quotes is the title folder's watchdog place, so their build was the described one.)
+- **clean-memory.ps1.** It read the memory figures with `Get-Counter` and English counter paths, which a Portuguese Windows does not have:
+  `NullArray`. It reads the CIM class `Win32_PerfFormattedData_PerfOS_Memory` now (the property names do not change with the language).

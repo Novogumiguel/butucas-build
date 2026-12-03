@@ -79,6 +79,8 @@ asked of the title.
 
 **The card:** `BARRIER_PRECISE`, `BARRIER_ELIDE` (5 % of the waits can go, 19 % at most), `BATCH_PAST_WAITS`, `BATCH_PAST_TEXTURES`, `COPY_EXACT`, `COPY_BATCH`, `STEPS_JOIN_READS`, `HAIR_SHADOW=half`, wave sizes, fused multiply-adds, `RDNA_FLOAT`, `NV_FLOAT`, series-S profile, smaller GI, `RENDER_SCALE=0.5`, `SHADER_UNIFORM_CB` 1 and 2, `BVH_FAST_MEM` for raster work, `ASYNC_COMPUTE` (+1.7 card), the title settings particle shadows, soft shadows, vehicle LOD bias and decal quality (nothing), merged ExecuteIndirect (no fixed cost to save) (2/12 night, findings).
 
+**Not measured (3/12, branch `claude/issue-3`):** `STUCK_WAIT_MS` lets the oldest wait of the line go when nothing meets it and no present forces it (public issue 3, a hang of 30 s in the first story intro). Off; a diagnostic line (`E-GPU-QUEUE-BEHIND-LINE-STUCK`) is always on. Whether it is the cause of the player's crash is a hypothesis: see findings, 3/12.
+
 **Memory:** `WINDOW_HOLDER`, `WINDOW_RETIRE`, `ROOT_CBV_BOUND` (no fewer bytes), `COPY_POOL_APART`, `COPY_POOL_MB`, `PORT_POOL`, `CARD_BUDGET_MB=6800` (frame 22 -> 72 ms), `CARD_ROOM_FOR_TARGETS_MB=1400`, allocators made anew at a reset, 64 KiB pages, `WC_IN_VRAM`, idle host lists let go (they cost 0.2 MB each), texture block holes (13 %), `TEXTURE_PAGES_TRIM` and `TEXTURE_PAGES_WATCH` (2/12, branch `claude/mem-tex`, not run: `VirtualUnlock` of the title's pages behind uploaded textures leaves commit as it was, our texture hash reads the pages of every sampled texture again every 8th frame, and dirty pages go to the pagefile; thrown away by review).
 
 **Paging and the machine:** `GUARD_HOT`, `MEM_64K_PAGES`. The hypervisor stays (the owner's decision).

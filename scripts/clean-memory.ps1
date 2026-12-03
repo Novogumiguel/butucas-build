@@ -44,9 +44,15 @@ public static class VictoryMem {
 }
 '@
 
+# The CIM class and its properties have the same English names on every Windows language; the counter paths of
+# Get-Counter ('\Memory\Available MBytes') are translated, and a Portuguese Windows answered nothing (NullArray).
 function Get-Room {
-    $c = (Get-Counter '\Memory\Available MBytes', '\Memory\Modified Page List Bytes', '\Memory\Committed Bytes' -ErrorAction SilentlyContinue).CounterSamples
-    '{0:N1} GB available, {1:N1} GB modified, {2:N1} GB committed' -f ($c[0].CookedValue / 1024), ($c[1].CookedValue / 1GB), ($c[2].CookedValue / 1GB)
+    try {
+        $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop | Select-Object -First 1
+        '{0:N1} GB available, {1:N1} GB modified, {2:N1} GB committed' -f ($m.AvailableMBytes / 1024), ($m.ModifiedPageListBytes / 1GB), ($m.CommittedBytes / 1GB)
+    } catch {
+        'memory figures not read'
+    }
 }
 function Say($s) { if (-not $Quiet) { Write-Output $s } }
 

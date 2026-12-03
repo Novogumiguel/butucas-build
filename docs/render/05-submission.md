@@ -151,6 +151,14 @@ oldest head goes forced (counted as "waits not met at a present").
 
 ### Waits and what "met" means
 
+- Only a present passes a wait nothing meets (`behind.rs::Lane::step`). A title
+  thread that waits on the CPU for a fence whose signal stands behind such a
+  wait never reaches its present, and the title's watchdog ends the run after
+  30 s of no progress (public issue 3: five identical crashes in the first
+  story intro, the title's crash text names an unsignalled cross-queue barrier).
+  `Lane::stood_long` says after 4 s where each queue stands; with
+  `VICTORY_STUCK_WAIT_MS` it also lets the oldest go.
+
 - A title fence wait is met when crate::fence::completed(fence) >= value. The
   fence value the title sees (fence.rs value) is what we have told the title,
   not what the card has run (fence.rs real). Told late, on purpose.
@@ -470,6 +478,7 @@ that is read once in the shipped build (the macros say so in switch.rs).
 | VICTORY_SPLIT_WAITS | not set (on) | =0: submissions held whole behind a memory value | once |
 | VICTORY_CUT_WAITS | not set (on) | =0: lists not cut at their waits (the line needs it: started() fails) | once |
 | VICTORY_WAIT_FORCE | not set (on) | =0: a present does not pass unmet waits; the title can stop for good | once |
+| VICTORY_STUCK_WAIT_MS | not set (off) | N ms: the line stood at waits nothing meets with no present in it for N ms: the oldest goes regardless, as a present would send it. Unset: the line only says so after 4 s (`E-GPU-QUEUE-BEHIND-LINE-STUCK`, with what each queue stands at) | once |
 | VICTORY_SUBMIT_DEPTH | not set (64) | submissions in the line before the title's thread waits | once |
 | VICTORY_SUBMIT_FRAMES | not set (1) | presents in the line before a present call returns | once |
 | VICTORY_SUBMIT_HIGH | set 1 | victory-submit at time-critical priority (toggled_off!, default off in code) | live |

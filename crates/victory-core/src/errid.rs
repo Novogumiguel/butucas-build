@@ -294,6 +294,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ("E-GPU-PORT-RENDERER-PORT-1-TITLE", "renderer port 1: title memory not in place, a copy as before"),
     ("E-GPU-PORT-WINDOW-POOL-PLACE-COPY", "a window of the pool not in place, a copy as before (VICTORY_PORT_POOL=1)"),
     ("E-GPU-PRETAKE-THREAD", "the pretake thread could not be started (VICTORY_PRETAKE)"),
+    ("E-GPU-QUEUE-BEHIND-LINE-STUCK", "the line stands at waits nothing meets, with no present in it to pass them (VICTORY_STUCK_WAIT_MS lets the oldest go)"),
     ("E-GPU-QUEUE-BEHIND-QUEUE-STILL-STOOD-WAIT", "a queue still stood at a wait at a present: it was not met"),
     ("E-GPU-QUEUE-BEHIND-THREAD-PREPARE-SUBMISSIONS-THREADS", "no thread to prepare submissions: the threads that make them do"),
     ("E-GPU-QUEUE-BEHIND-VICTORY-ASYNC-SUBMIT-1", "VICTORY_ASYNC_SUBMIT=1 needs the relay and lists cut at their waits: submissions are prepared by the thread that makes them"),

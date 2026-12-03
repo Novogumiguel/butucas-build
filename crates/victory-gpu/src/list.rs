@@ -2570,6 +2570,21 @@ impl ValueWait {
         self.holds_for(u64::from_le_bytes(raw))
     }
 
+    /// What it waits for and what memory holds now, for the line that says where a queue stands.
+    pub(crate) fn describe(&self) -> String {
+        let bytes = if self.wide { 8 } else { 4 };
+        let mut raw = [0u8; 8];
+        let now = if self.address != 0 && crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
+            format!("{:#x}", u64::from_le_bytes(raw))
+        } else {
+            "unreadable".into()
+        };
+        format!(
+            "a memory value at {:#x} (comparison {}, reference {:#x}, {bytes} bytes, holds {now})",
+            self.address, self.comparison, self.reference
+        )
+    }
+
     /// Where the value waited for is: address and bytes.
     #[cfg(windows)]
     pub(crate) fn place(&self) -> (usize, usize) {

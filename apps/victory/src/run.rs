@@ -81,9 +81,15 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
+    // The tree names no build (`victory_game::KNOWN_BUILDS` is empty): a build is known by the title folder, whose
+    // facts (`image.build`) are of one hash. "unknown" for every player was only this line, not a failed check.
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
+        None if prepared.is_known_build() => println!("build          the one the title folder describes ({hash})"),
+        None if victory_core::title::text("image.build").is_some() => println!(
+            "build          not the one the title folder describes ({hash}): its places and patches stay off"
+        ),
+        None => println!("build          {hash} (no title folder: nothing is known of it)"),
     }
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the

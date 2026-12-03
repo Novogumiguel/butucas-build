@@ -114,6 +114,15 @@ pub(super) trait Work: Send {
     }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
+    /// What it is, for the line that tells where the line stands (`Lane::stood_long`).
+    fn describe(&self) -> String {
+        String::new()
+    }
+    /// `VICTORY_STUCK_WAIT_MS`: how long the line may stand at waits nothing meets, with no present in it to
+    /// pass them, before the oldest goes regardless. `None`: never (the default).
+    fn stuck_after() -> Option<Duration> {
+        None
+    }
     /// Renderer port #7 (`crate::port_journal`, from renderer patch #4): a mark taken when an entry is
     /// put in the line (by the thread that puts it, before the line's lock):
     /// the round of the heaps' records begun after that. 0: none.
@@ -178,6 +187,9 @@ struct State<W> {
     /// being done now; `None`: not known (one that stands for others is being
     /// looked at, or a list that has no summary is among them).
     doing: Option<Vec<Facts>>,
+    /// The line stands at waits nothing can pass (no present in it forces them): since when, when it was last
+    /// seen so (a stand that was broken and begins again is a new one), and whether it was told of.
+    stuck: Option<(Instant, Instant, bool)>,
 }
 
 impl<W: Work> State<W> {
@@ -236,6 +248,7 @@ impl<W: Work> Lane<W> {
                 floors: Vec::new(),
                 met: Vec::new(),
                 doing: Some(Vec::new()),
+                stuck: None,
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -347,6 +360,45 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// The line stands at waits that nothing meets and no present forces. Whether the oldest is to go
+    /// regardless now (`Work::stuck_after`); after `STUCK_SAY` it says, once a stand, where the queues stand.
+    /// Runs on our thread, which looks at the line every millisecond while it stands.
+    fn stood_long(state: &mut State<W>, limit: u64) -> bool {
+        let now = Instant::now();
+        let (since, said) = match state.stuck {
+            Some((since, last, said)) if now.duration_since(last) < Duration::from_millis(100) => (since, said),
+            _ => (now, false),
+        };
+        let stood = now.duration_since(since);
+        let release = W::stuck_after().is_some_and(|after| stood >= after);
+        let mut said = said;
+        if (release || stood >= STUCK_SAY) && (release || !said) {
+            static TOLD: AtomicU64 = AtomicU64::new(0);
+            if TOLD.fetch_add(1, Relaxed) < 16 {
+                let mut queues: Vec<usize> = Vec::new();
+                let mut heads = Vec::new();
+                for e in state.items.iter().take_while(|e| e.number < limit) {
+                    if !queues.contains(&e.queue) {
+                        queues.push(e.queue);
+                        heads.push(format!("queue {:#x} at {}", e.queue, e.what.describe()));
+                    }
+                }
+                tracing::warn!(
+                    stood_ms = stood.as_millis() as u64,
+                    entries = state.items.len(),
+                    released = release,
+                    heads = heads.join("; "),
+                    id = "E-GPU-QUEUE-BEHIND-LINE-STUCK",
+                    "the line stands at waits nothing meets, with no present in it to pass them{}",
+                    if release { ": the oldest goes regardless (VICTORY_STUCK_WAIT_MS)" } else { "" }
+                );
+            }
+            said = true;
+        }
+        state.stuck = Some((since, now, said));
+        release
+    }
+
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
         #[cfg(windows)]
@@ -453,9 +505,14 @@ impl<W: Work> Lane<W> {
                 if folded {
                     return false;
                 }
-                let state = self.lock();
+                let mut state = self.lock();
                 if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
-                    return false;
+                    // No present to force it. A title thread that waits for a fence this line gives behind
+                    // the wait never reaches its next present: say so, and with `VICTORY_STUCK_WAIT_MS`
+                    // let the oldest go (the title's own watchdog ends the run at 30 s).
+                    if !Self::stood_long(&mut state, limit) {
+                        return false;
+                    }
                 }
                 (first, true, false, first_marks)
             }
@@ -477,6 +534,7 @@ impl<W: Work> Lane<W> {
             state.running.clear();
             state.running.push(entry.queue);
             state.taken(&entry.what);
+            state.stuck = None;
             entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
@@ -848,6 +906,36 @@ impl Work for Job {
         jobs
     }
 
+    fn describe(&self) -> String {
+        match self {
+            &Job::Wait(fence, value) => {
+                format!("a fence {fence:#x} at {} for {value}", crate::fence::completed(fence as This))
+            }
+            Job::Value(_, wait) => wait.describe(),
+            Job::Run(_, lists, _) | Job::Joined(_, lists, ..) => format!("a submission of {} lists", lists.len()),
+            Job::Lists(..) => "a submission being translated".into(),
+            &Job::Signal(fence, value) => format!("a signal of fence {fence:#x} to {value}"),
+            Job::Present(..) => "a present".into(),
+        }
+    }
+
+    /// `VICTORY_STUCK_WAIT_MS` (off by default, read once): milliseconds the line may stand at waits nothing
+    /// meets with no present in it before the oldest goes regardless, as a present would send it. The line
+    /// holds a wait until memory or a fence meets it and lets it go only at a present
+    /// (`VICTORY_WAIT_FORCE`); a title thread that waits for a fence signalled behind such a wait never
+    /// presents, and the title's own watchdog ends the run at 30 s. 0 or unset: the line only says so
+    /// (`E-GPU-QUEUE-BEHIND-LINE-STUCK`, after 4 s).
+    fn stuck_after() -> Option<Duration> {
+        static AFTER: OnceLock<Option<Duration>> = OnceLock::new();
+        *AFTER.get_or_init(|| {
+            std::env::var("VICTORY_STUCK_WAIT_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis)
+        })
+    }
+
     fn settle(ask: &Ask) {
         if let Ask::Lists(recordings) = ask {
             recordings.iter().for_each(|r| r.wait());
@@ -1188,6 +1276,9 @@ const UNFOLDING: usize = 11;
 /// thread's "between its submissions" is when it runs almost nothing.
 const IDLE_EMPTY: usize = 12;
 const IDLE_STUCK: usize = 13;
+
+/// How long the line stands at waits nothing meets before it says where its queues stand ([`Lane::stood_long`]).
+const STUCK_SAY: Duration = Duration::from_secs(4);
 
 /// Since the last frame-rate line: why the submission being prepared took
 /// nothing more along ([`Lane::step`], `Job::take_along`): nothing behind it
@@ -1746,6 +1837,9 @@ mod tests {
         fn mark_now() -> u64 {
             NOW.get()
         }
+        fn stuck_after() -> Option<Duration> {
+            RELEASE_AFTER.get()
+        }
         fn mark_later() -> u64 {
             LATER.get()
         }
@@ -1764,6 +1858,8 @@ mod tests {
         /// What [`Work::mark_now`] and [`Work::mark_later`] give in a test.
         static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// What [`Work::stuck_after`] gives in a test.
+        static RELEASE_AFTER: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -2010,6 +2106,29 @@ mod tests {
     fn look(lane: &Lane<T>) {
         let limit = lane.lock().next;
         lane.look(limit);
+    }
+
+    /// A wait nothing meets holds the signal behind it, and with no present in the line nothing passes it:
+    /// a title thread that waits for that signal stands for good. `VICTORY_STUCK_WAIT_MS` lets it go.
+    #[test]
+    fn a_wait_nothing_meets_is_let_go_only_when_asked_if_no_present_forces_it() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let (waited, given) = (fence(), fence());
+        lane.push(1, [T::Wait(waited, 1), T::Signal(given, 1, log.clone())]);
+        look(&lane);
+        std::thread::sleep(Duration::from_millis(60));
+        look(&lane);
+        assert_eq!(value(given), 0, "nothing forces it: it stands");
+        RELEASE_AFTER.set(Some(Duration::from_millis(30)));
+        let began = Instant::now();
+        while value(given) == 0 && began.elapsed() < Duration::from_secs(5) {
+            look(&lane);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        RELEASE_AFTER.set(None);
+        assert_eq!(value(given), 1, "the wait went after the asked time, and the signal behind it was given");
+        assert_eq!(value(waited), 0, "the wait itself was never met");
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only
