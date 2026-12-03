@@ -1,0 +1,191 @@
+﻿# One entry point for a player: checks what is needed, offers to install what is missing, gets NVIDIA's files, asks for the
+# folders of the player's own copy, builds the exe when it is out of date and opens the launcher. Safe to run again: each
+# step looks first and does nothing when it is done. COMECE-AQUI.cmd / START-HERE.cmd run it.
+#   setup.ps1 -Check    only reports what is missing; changes nothing and asks nothing.
+param([switch]$Check)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+Set-Location $root
+$pt = (Get-UICulture).Name -like 'pt*'
+$pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+function T([string]$p, [string]$e) { if ($pt) { $p } else { $e } }
+function Say([string]$m, [string]$c = 'Gray') { Write-Host $m -ForegroundColor $c }
+function Ok([string]$m) { Say ("[ok] " + $m) Green }
+function Miss([string]$m) { Say ("[" + (T 'falta' 'missing') + "] " + $m) Yellow }
+function Ask([string]$q) {
+    if ($Check) { return $false }
+    $a = Read-Host ($q + ' ' + (T '[S/n]' '[Y/n]'))
+    return ($a -eq '' -or $a -match '^(s|y)')
+}
+function Refresh-Path {
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + "$env:USERPROFILE\.cargo\bin"
+}
+function Has-Winget { [bool](Get-Command winget -ErrorAction SilentlyContinue) }
+function Install-With-Winget([string]$id, [string]$extra = '') {
+    if (-not (Has-Winget)) { Say (T 'O winget nao existe neste Windows. Instale a mao: veja o endereco acima.' 'winget is not on this Windows. Install by hand: see the address above.') 'Red'; return $false }
+    $a = @('install', '--id', $id, '-e', '--accept-package-agreements', '--accept-source-agreements')
+    if ($extra) { $a += @('--override', $extra) }
+    & winget @a
+    $code = $LASTEXITCODE
+    Refresh-Path
+    return ($code -eq 0)
+}
+Refresh-Path
+$stop = @()   # what still blocks playing, said again at the end
+
+Say ''
+Say (T '== Butuca''s Build: preparar e jogar ==' '== Butuca''s Build: set up and play ==') 'Cyan'
+Say (T 'Cada passo olha primeiro e so mexe no que falta. Pode rodar de novo quando quiser.' 'Each step looks first and only changes what is missing. Run it again any time.')
+Say ''
+
+# 1. Windows 11
+if ([Environment]::OSVersion.Version.Build -ge 22000) { Ok 'Windows 11' }
+else { Miss (T 'Precisa do Windows 11 (64 bits). Atualize o Windows e rode de novo.' 'Needs Windows 11 (64-bit). Update Windows and run this again.'); $stop += 'Windows 11' }
+
+# 2. NVIDIA RTX card and driver (nothing to install here: the driver comes from NVIDIA)
+$gpu = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA.*RTX' })
+if ($gpu.Count -gt 0) { Ok ("NVIDIA: " + $gpu[0].Name + ', driver ' + $gpu[0].DriverVersion) }
+else {
+    Miss (T 'Nao achei uma placa NVIDIA RTX. Este programa so roda em placa RTX. Se voce tem uma, instale o driver: https://www.nvidia.com/drivers' 'No NVIDIA RTX card found. This only runs on an RTX card. If you have one, install the driver: https://www.nvidia.com/drivers')
+    $stop += 'NVIDIA RTX'
+}
+
+# 3. Rust (the toolchain version is pinned by rust-toolchain.toml; cargo fetches it on the first build)
+if (Get-Command cargo -ErrorAction SilentlyContinue) { Ok 'Rust (cargo)' }
+else {
+    Miss (T 'Falta o Rust (https://rustup.rs).' 'Rust is missing (https://rustup.rs).')
+    if (Ask (T 'Instalar o Rust agora com o winget?' 'Install Rust now with winget?')) { [void](Install-With-Winget 'Rustlang.Rustup') }
+    if (Get-Command cargo -ErrorAction SilentlyContinue) { Ok 'Rust (cargo)' } else { $stop += 'Rust' }
+}
+
+# 4. Visual Studio Build Tools with the C++ workload (the linker)
+$vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
+function Has-Cpp { (Test-Path $vswhere) -and [bool](& $vswhere -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) }
+if (Has-Cpp) { Ok 'Visual Studio Build Tools (C++)' }
+else {
+    Miss (T 'Faltam as Ferramentas de Build do Visual Studio com "Desenvolvimento para desktop com C++" (https://visualstudio.microsoft.com/downloads, em "Ferramentas para Visual Studio").' 'Visual Studio Build Tools with "Desktop development with C++" is missing (https://visualstudio.microsoft.com/downloads, under "Tools for Visual Studio").')
+    if (Ask (T 'Instalar agora com o winget? (grande, pede permissao de administrador)' 'Install now with winget? (large, asks for administrator rights)')) {
+        [void](Install-With-Winget 'Microsoft.VisualStudio.2022.BuildTools' '--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended')
+    }
+    if (Has-Cpp) { Ok 'Visual Studio Build Tools (C++)' } else { $stop += 'Visual Studio Build Tools' }
+}
+
+# 5. NVIDIA's DLSS SDK, for the build (scripts/dlss/fetch.sh: NVIDIA's own GitHub, licence saved beside it)
+$sdk = if ($env:VICTORY_DLSS_SDK) { $env:VICTORY_DLSS_SDK } else { Join-Path $root 'third_party\dlss' }
+$sdkLib = Join-Path $sdk 'lib\Windows_x86_64\x64\nvsdk_ngx_d.lib'
+function Find-Bash { @("$env:ProgramFiles\Git\bin\bash.exe", "$pf86\Git\bin\bash.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1 }
+if (Test-Path $sdkLib) { Ok (T 'DLSS SDK da NVIDIA' 'NVIDIA DLSS SDK') }
+else {
+    Miss (T 'Faltam os arquivos do DLSS da NVIDIA para compilar (pequenos, vem do GitHub da NVIDIA, sob a licenca dela). Sem eles o jogo cai uns 50 s depois de abrir.' 'NVIDIA''s DLSS files for the build are missing (small, from NVIDIA''s GitHub, under its licence). Without them the title dies some 50 s in.')
+    $bash = Find-Bash
+    if (-not $bash -and (Ask (T 'Isso usa o bash do Git. Instalar o Git agora com o winget?' 'This uses the bash that comes with Git. Install Git now with winget?'))) {
+        [void](Install-With-Winget 'Git.Git')
+        $bash = Find-Bash
+    }
+    if ($bash -and (Ask (T 'Baixar os arquivos do DLSS agora?' 'Download the DLSS files now?'))) {
+        & $bash (Join-Path $root 'scripts/dlss/fetch.sh')
+    }
+    if (-not (Test-Path $sdkLib)) { $stop += 'DLSS SDK' }
+}
+
+# 6. NVIDIA's run-time files (about 70 MB; the panel and the title use them): scripts/get-nvidia-sdks.ps1
+$rt = Join-Path $root 'nvidia-sdk\Streamline\bin\x64\sl.dlss.dll'
+if (Test-Path $rt) { Ok (T 'Arquivos de execucao da NVIDIA' 'NVIDIA run-time files') }
+else {
+    Miss (T 'Faltam os arquivos de execucao da NVIDIA (uns 70 MB, do GitHub da NVIDIA).' 'NVIDIA''s run-time files are missing (some 70 MB, from NVIDIA''s GitHub).')
+    if (Ask (T 'Baixar agora?' 'Download now?')) {
+        try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') } catch { Say (T 'Nao baixou; o jogo abre sem eles, com a ampliacao propria.' 'Not downloaded; the title still opens, with its own upscaling.') 'Yellow' }
+    }
+}
+
+# 7. The player's folders go to local.cmd (not in Git): Play-VIctory.cmd and the panel read it.
+$localFile = Join-Path $root 'local.cmd'
+function Local-Get([string]$name) {
+    if (Test-Path $localFile) {
+        $m = [regex]::Match([IO.File]::ReadAllText($localFile), '(?im)set\s+"' + $name + '=([^"]*)"')
+        if ($m.Success) { return $m.Groups[1].Value }
+    }
+    return $null
+}
+function Local-Set([string]$name, [string]$value) {
+    $keep = @()
+    if (Test-Path $localFile) { $keep = @(Get-Content $localFile | Where-Object { $_ -notmatch ('set\s+"' + $name + '=') }) }
+    $keep += ('@if not defined ' + $name + ' set "' + $name + '=' + $value + '"')
+    [IO.File]::WriteAllLines($localFile, $keep, (New-Object Text.UTF8Encoding $false))
+}
+function Ask-Folder([string]$what) {
+    $p = (Read-Host $what).Trim().Trim('"')
+    if (-not $p) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $d = New-Object Windows.Forms.FolderBrowserDialog
+        $d.Description = $what
+        if ($d.ShowDialog() -eq 'OK') { $p = $d.SelectedPath }
+    }
+    return $p
+}
+function Game-There([string]$d) { $d -and ((Test-Path "$d\game_scarlett_master.exe") -or (Test-Path "$d\gta6.exe")) }
+
+# Caches and saves go under the player's profile unless local.cmd already says otherwise (the launcher's own default is a D: drive).
+$data = Local-Get 'VICTORY_DATA_DIR'
+if (-not $data -and -not $Check) { $data = Join-Path $env:LOCALAPPDATA 'victory\data'; Local-Set 'VICTORY_DATA_DIR' $data }
+if (-not (Local-Get 'VICTORY_CACHE_DIR') -and -not $Check) { Local-Set 'VICTORY_CACHE_DIR' (Join-Path $env:LOCALAPPDATA 'victory\cache') }
+
+$game = Local-Get 'VICTORY_GAME_DIR'
+if (Game-There $game) { Ok (T ('Sua copia do jogo: ' + $game) ('Your copy of the title: ' + $game)) }
+else {
+    Miss (T 'Falta a pasta da SUA copia do jogo, obtida legalmente (a pasta com o executavel dele). Este projeto nao fornece nem ajuda a achar copias.' 'The folder of YOUR own, lawfully obtained copy is missing (the one with its executable). This project does not provide or help find copies.')
+    if (-not $Check) {
+        $game = Ask-Folder (T 'Cole o caminho da pasta da sua copia (ou Enter para escolher numa janela)' 'Paste the path of your copy''s folder (or Enter to pick it in a window)')
+        if (Game-There $game) { Local-Set 'VICTORY_GAME_DIR' $game; Ok (T 'Pasta guardada em local.cmd.' 'Folder saved in local.cmd.') }
+        else { Say (T 'Nao achei o executavel do jogo nessa pasta.' 'The title''s executable is not in that folder.') 'Red' }
+    }
+    if (-not (Game-There (Local-Get 'VICTORY_GAME_DIR'))) { $stop += (T 'pasta do jogo' 'game folder') }
+}
+
+# The title folder (VICTORY_TITLE_DIR): facts about the player's own copy. It is made from that copy, is not in this tree
+# and is not handed out, and the tree has no tool that makes it. Without it the title does not get into the world.
+$title = Local-Get 'VICTORY_TITLE_DIR'
+if (-not $title -and $data) { $title = Join-Path $data 'title' }
+if ($title -and (Test-Path (Join-Path $title 'bcpack-tables.bin'))) { Ok (T ('Pasta do titulo: ' + $title) ('Title folder: ' + $title)) }
+else {
+    Miss (T 'Falta a pasta do titulo (VICTORY_TITLE_DIR): a pasta com title.toml e bcpack-tables.bin, feita a partir da sua propria copia. Ela nao fica neste repositorio, nao e distribuida, e este repositorio nao tem ferramenta que a gere. Sem ela o jogo nao entra no mundo e o launcher para.' 'The title folder (VICTORY_TITLE_DIR) is missing: the folder with title.toml and bcpack-tables.bin, made from your own copy. It is not in this repository, is not handed out, and this repository has no tool that makes it. Without it the title does not get into the world and the launcher stops.')
+    if (-not $Check) {
+        $p = Ask-Folder (T 'Se voce ja tem essa pasta, cole o caminho (ou Enter para escolher numa janela; feche a janela para pular)' 'If you already have that folder, paste its path (or Enter to pick it in a window; close the window to skip)')
+        if ($p -and (Test-Path (Join-Path $p 'bcpack-tables.bin'))) { Local-Set 'VICTORY_TITLE_DIR' $p; $title = $p; Ok (T 'Pasta guardada em local.cmd.' 'Folder saved in local.cmd.') }
+    }
+    if (-not ($title -and (Test-Path (Join-Path $title 'bcpack-tables.bin')))) { $stop += (T 'pasta do titulo' 'title folder') }
+}
+
+# 8. Build the exe unless it is newer than every source file.
+$exe = Join-Path $root 'target\release\victory.exe'
+function Build-Stale {
+    if (-not (Test-Path $exe)) { return $true }
+    $t = (Get-Item $exe).LastWriteTime
+    $src = @(Get-ChildItem -Path (Join-Path $root 'crates'), (Join-Path $root 'apps') -Recurse -File -Include *.rs, *.toml, build.rs)
+    $locks = @('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') | ForEach-Object { Get-Item (Join-Path $root $_) }
+    $latest = ($src + $locks | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime
+    return $latest -gt $t
+}
+$canBuild = (Get-Command cargo -ErrorAction SilentlyContinue) -and (Has-Cpp)
+if (-not (Build-Stale)) { Ok (T 'O programa ja esta compilado e em dia.' 'The program is built and up to date.') }
+elseif ($Check) { Miss (T 'Falta compilar (ou esta velho): cargo build --release --locked -p victory' 'Needs a build (or is out of date): cargo build --release --locked -p victory') }
+elseif (-not $canBuild) { Say (T 'Nao da para compilar antes de resolver o que falta acima.' 'Cannot build before what is missing above is fixed.') 'Yellow' }
+else {
+    Say (T 'Compilando. Na primeira vez leva de 10 a 30 minutos; o Rust baixa o que precisa. Nao feche a janela.' 'Building. The first time takes 10 to 30 minutes; Rust fetches what it needs. Do not close this window.') 'Cyan'
+    if (-not $env:VICTORY_DLSS_SDK -and (Test-Path $sdkLib)) { $env:VICTORY_DLSS_SDK = $sdk }
+    & cargo build --release --locked -p victory
+    if ($LASTEXITCODE -ne 0) { Say (T 'A compilacao falhou: leia o erro acima.' 'The build failed: read the error above.') 'Red'; $stop += (T 'compilacao' 'build') }
+    else { Ok (T 'Compilado.' 'Built.') }
+}
+
+# 9. The launcher.
+Say ''
+if ($Check) { Say (T 'Modo -Check: nada foi mudado.' '-Check mode: nothing was changed.'); if ($stop.Count) { exit 1 } else { exit 0 } }
+if ($stop.Count -gt 0 -or -not (Test-Path $exe)) {
+    Say ((T 'Ainda falta: ' 'Still missing: ') + ($stop -join ', ')) 'Yellow'
+    Say (T 'Resolva isso e rode COMECE-AQUI.cmd de novo.' 'Fix that and run START-HERE.cmd again.') 'Yellow'
+    exit 1
+}
+Say (T 'Tudo pronto. Abrindo o Launcher.' 'All set. Opening the launcher.') 'Green'
+Start-Process (Join-Path $root 'Launcher.cmd')

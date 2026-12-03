@@ -10,67 +10,83 @@ console shaders are recompiled to DXIL. Written in Rust.
 > and helps with no other, and does not endorse piracy. Not affiliated with or endorsed by any game developer, publisher,
 > console or graphics card maker. Read [LEGAL.md](LEGAL.md) and [docs/asset-policy.md](docs/asset-policy.md).
 
-## Where it stands (1 December 2026)
+## Quick start
 
-**The goal is 60 fps at p95 (16.7 ms), without frame generation, with nothing missing from the picture. It is not met: 41 fps now.**
+You need: Windows 11, an **NVIDIA RTX** card with a current driver, and **your own, lawfully obtained** copy of the title.
 
-Ryzen 7 9800X3D, 32 GB, RTX 4070 SUPER 12 GB, Windows 11. Series S profile, DLSS Performance, 60 fps cap, no frame generation.
-One street scene standing still for 110 s, 4,573 frames, the profile-guided build with the launcher's defaults
-(run `safe3-1201-1632`). Moving through the city is not measured yet.
+1. Download this repository (green **Code** button, then **Download ZIP**, and unzip it) or `git clone` it.
+2. Double-click [`START-HERE.cmd`](START-HERE.cmd). It checks each requirement and says in plain words what is missing. It offers to
+   install Rust and the Visual Studio C++ tools with `winget` (it asks first), fetches NVIDIA's DLSS files from NVIDIA, asks for the
+   folder of your copy, builds the program (10 to 30 minutes the first time, seconds after) and opens the launcher.
+3. In the launcher, press **PLAY**. Run `START-HERE.cmd` again any time: it only does what is still missing.
+
+One step is yours alone: the **title folder** (`VICTORY_TITLE_DIR`), a folder of facts about your copy (`title.toml`,
+`bcpack-tables.bin`). It is made from your own copy, it is not in this repository and it is not handed out, and this repository has no
+tool that makes it. Without it the title does not get into the world and the launcher stops with a message.
+
+## Começo rápido
+
+Você precisa de: Windows 11, uma placa **NVIDIA RTX** com driver atual e a **sua própria cópia, obtida legalmente**, do jogo.
+
+1. Baixe este repositório (botão verde **Code**, depois **Download ZIP**, e descompacte) ou use `git clone`.
+2. Dê dois cliques em [`COMECE-AQUI.cmd`](COMECE-AQUI.cmd). Ele confere cada requisito e diz com palavras simples o que falta.
+   Ele oferece instalar o Rust e as ferramentas C++ do Visual Studio pelo `winget` (pergunta antes), baixa os arquivos DLSS da NVIDIA,
+   pede a pasta da sua cópia, compila o programa (de 10 a 30 minutos na primeira vez, segundos depois) e abre o launcher.
+3. No launcher, aperte **JOGAR**. Rode o `COMECE-AQUI.cmd` de novo quando quiser: ele só faz o que ainda falta.
+
+Um passo é só seu: a **pasta do título** (`VICTORY_TITLE_DIR`), uma pasta de fatos sobre a sua cópia (`title.toml`,
+`bcpack-tables.bin`). Ela é feita a partir da sua própria cópia, não está neste repositório, não é distribuída, e este repositório
+não tem ferramenta que a gere. Sem ela o jogo não entra no mundo e o launcher para com um aviso.
+
+## Where it stands (3 December 2026)
+
+**The goal is 60 fps at p95 (16.7 ms), without frame generation, with nothing missing from the picture. It is not met: 55.5 fps at the median now, p95 25.8 ms.**
+
+Ryzen 7 9800X3D, 32 GB, RTX 4070 SUPER 12 GB, Windows 11. Series S profile, DLSS Performance, no frame generation. PresentMon,
+one street scene (a save, standing still) for 90 s, 4,904 frames, the profile-guided build with the launcher's defaults
+(run `lm0-1203-1203-1151`). Moving through the city is not measured yet.
 
 | | |
 |---|---|
-| Frame time, median | **24.2 ms** (41.3 fps) |
-| Frame time, 95 % / 99 % / worst | 34.9 / 39.1 / 104.0 ms |
-| Frame rate, 5 s windows | 38 to 45 fps |
-| Draws a frame | some 4,200 |
-| Card busy / PCIe in / out (`nvidia-smi dmon`) | 90 % / 7.8 / 3.1 GB/s |
-| RAM in use / private / committed | 17.6 / 8.5 / 19.3 GB |
-| Card memory | 8.0 GB, and 2.7 GB of PC memory it maps |
-| Start of an unchanged build: shaders | 0.6 s (34 s after a change of the translator) |
+| Frame time, median | **18.02 ms** (55.5 fps) |
+| Frame time, 95 % / 99 % / worst | 25.77 / 30.48 / 38.7 ms |
+| Card busy, median / 95 % | 16.76 / 18.08 ms |
+| CPU busy, median / 95 % | 17.69 / 25.46 ms |
+
+Earlier the same day, runs of the same kind gave a median of 17.5 to 18.3 ms and a 95 % of 24.3 to 25.3 ms (`wd2`, `wd3`, `wd4`).
+The README of 1 December said 24.2 ms at the median and 34.9 at 95 %.
 
 ### Where the time goes
 
-Parts of the frame switched off in one run (`f60cel-1201-0115`, an earlier build in a later window, so its levels do not compare
-with the table above; only the differences do):
+Two runs with a part of the work switched off (PresentMon, 2 December; the levels are of that day's build, so read the
+differences, not the levels):
 
-| | Median | 95 % | 99 % |
-|---|---|---|---|
-| As it is | 20.3 ms | 25.4 ms | 29.8 ms |
-| No work on the card | 18.6 ms | 21.4 ms | 25.1 ms |
-| None of the draws recorded or run | 14.7 ms | 17.7 ms | 19.5 ms |
-
-Without the draws the frame holds the 60 Hz clock (16.7 ms median, 17.1 at 95 %). So the gap to 60 is the draw path: our list
-threads, the submitting thread and the card, about 1.9 us of frame a draw. 60 fps needs some 2,000 draws fewer, or a draw at about
-half its cost.
-
-### The flicker
-
-Meshes, hair and plants went missing for a frame, 10 to 12 times in 108 s. **The cause was found on 1 December:** our threads
-translate a list while the title still records, and read its descriptors then. The title may write descriptors until it submits the
-list, and 79 lists a second were made with another draw's. Now the descriptors read are looked at again at the submission, and the
-lists that changed (two a frame) are translated anew (`VICTORY_THIN_VERIFY`; 24.3 ms at the median against 22.9, two runs of the same kind of build).
-
-| Plants missing, 6,480 video frames a run | |
+| | 95 % |
 |---|---|
-| Before | 15 frames in 12 moments |
-| With it, four runs | 0, 0, 0 and **1** frame |
+| With no work on the card (`nullgpu-1202-0159`) | 21.79 ms |
+| With none of the title's draws made (`nulldraws-1202-0209`) | 18.78 ms |
 
-Almost gone, not proven gone. A second flicker, of the early fences, is open, and they are off for it: with
-`VICTORY_EARLY_SIGNAL` and the switches tried with it the frame is faster (29.6 ms at p95 against 35.1 in a pair of runs), and
-437 of 6,480 frames miss something. How the fault was searched for is the worked example of
-[docs/render/10-tools-and-debugging.md](docs/render/10-tools-and-debugging.md).
+- The card is busy about 16.8 ms of each frame. That alone is close to the 16.7 ms goal, with nothing to spare.
+- The frame is the cycle of our thread that submits the title's lists. It does about 13 ms of work a frame.
+- Even with the card doing nothing, or with no draws at all, the 95 % stays over 16.7 ms. So the card is not the only wall:
+  the title's own CPU frame and the rest of the layer hold it too. Reaching 60 at p95 needs the CPU side cut first.
 
-### What else is open
+### The picture
 
-Series X at 3440x1440 runs at some 21 fps (`pan6-1201-1801`: 47.1 ms median, 77.9 at 95 %, builds of the same evening).
-Frame generation shows twice the frames only while the game has the focus (`pan5-1201-1757`). The title's ray tracing is off; an estimate of indirect light stands in. Some 150 draws a frame are left out (passes known to be
-slow or wrong here). `VICTORY_WC_NO_BACK` ended the one run it was last tried in.
+Meshes, hair and plants used to go missing for a frame. The cause was found on 1 December: lists were translated while the title
+still wrote their descriptors. The launcher now looks at them again at the submission (`VICTORY_THIN_VERIFY`), and in the
+runs after it none was missing (0 of 4,546 frames). A second flicker, tied to the early fences, is open and those are off by
+default. Details: [docs/findings.md](docs/findings.md) and [docs/visual-fault.md](docs/visual-fault.md).
+
+Series X at 3440x1440 is slow (some 21 fps in a run of 1 December). The title's ray tracing is off; an estimate of indirect
+light stands in. Some 150 draws a frame are left out (passes known to be slow or wrong here).
 
 ## Playing
 
+`START-HERE.cmd` does all of this for you (see Quick start). By hand:
+
 1. Have **your own, lawfully obtained** copy in a folder outside this one, and name it in `VICTORY_GAME_DIR`, or in a `local.cmd`
-   beside the launcher: `if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=<folder>"`.
+   beside the launcher: `if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=<folder>"`. `local.cmd` is not in Git.
 2. Build (below).
 3. Start [`Launcher.cmd`](Launcher.cmd): a panel with tabs for picture, performance, controls, experimental and diagnostics (presets, a dot on each default,
    the last choices kept), which starts `Play-VIctory.cmd` with what you picked (amber notes mark what is not proven). Or start
@@ -91,8 +107,8 @@ Windows 11 x64, [Rust](https://rustup.rs) (the toolchain is pinned), Visual Stud
 ```powershell
 git clone https://github.com/lennix1337/butucas-build
 cd butucas-build
+bash scripts/dlss/fetch.sh                              # NVIDIA's DLSS SDK into third_party\dlss (needs Git's bash)
 .\Get-NVIDIA-DLSS.cmd                                   # NVIDIA's run-time files, once
-$env:VICTORY_DLSS_SDK = 'C:\path\to\the\DLSS\SDK'       # or put it in third_party\dlss
 cargo build --release --locked -p victory               # target\release\victory.exe
 ```
 
