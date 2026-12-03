@@ -139,6 +139,169 @@ impl Early {
     }
 }
 
+
+/// `VICTORY_WARM_AT_CLOSE=1` (off by default; read at each close, so
+/// `VICTORY_AB=<s>,VICTORY_WARM_AT_CLOSE` flips it live; `VICTORY_WARM_THREADS`,
+/// 1 to 4, 2): when a list closes (`HostList::summarize`, on a thread of the
+/// recorders), the copies it refreshes are brought up to date on threads of
+/// their own, before the title submits it and long before the submitting
+/// thread comes to it.
+///
+/// Where the bytes are: the same one hop, title memory to the copy's CPU side,
+/// that the submission's own refresh makes; a byte the title does not write
+/// again is not moved a second time (the submission's refresh asks the write
+/// watch, which finds what was written since, and copies those pages only).
+///
+/// Why rule 1 holds: the title may write until it submits, so nothing here is
+/// trusted. Unlike [`bring_up`] no fold is marked done (`Early::set` is never
+/// called): the submitting thread refreshes every span as without the switch,
+/// and the journal tells it, per page, what was written after this refresh's
+/// asking (the kernel's write watch is reset by every asking; a write while
+/// the copy is read is found by the next one). So the picture does not depend
+/// on whether the title wrote before or after the close, only on the protocol
+/// that two refreshes of one copy in a row already keep
+/// (`refreshed_ranges_hold_title_memory` plays it). Rule 3: a byte the title
+/// writes again after the close is moved twice.
+///
+/// What is left out, as in [`bring_up`] (a copy shaders were ever declared to
+/// write, one in place or an arena, a range flights in the air write, ranges
+/// the list's own steps give), and also a range a put of a copy done in a
+/// list may still write ([`super::placed_wait::pending_meets`]).
+/// What the lists in front of this one in the line do is not known at the close:
+/// a title buffer copy done on the CPU or a step of ours there writes title
+/// memory later, and the kernel's watch or `wrote` tells the submission's
+/// refresh of the pages it wrote.
+pub(crate) fn warm_on() -> bool {
+    crate::toggled_off!("VICTORY_WARM_AT_CLOSE")
+}
+
+fn warm_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_WARM_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2).clamp(1, 4))
+}
+
+type WarmQueue = (Mutex<std::collections::VecDeque<Arc<summary::Summary>>>, std::sync::Condvar);
+static WARM: WarmQueue = (Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new());
+/// Lists warmed, copies refreshed, copies with nothing new, lists dropped
+/// (the queue was long), microseconds of the threads, bytes copied.
+static WARMED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// The most lists waiting; older ones are let go (their submission is near).
+const WARM_MOST: usize = 64;
+
+/// A list closed with this summary.
+pub(super) fn warm_post(sum: Arc<summary::Summary>) {
+    if !warm_on() {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        for n in 0..warm_threads() {
+            let made = std::thread::Builder::new().name(format!("victory-warm-{n}")).spawn(warm_serve);
+            if made.is_err() {
+                tracing::warn!(id = "E-GPU-HOST-WARM-THREAD", "a thread of the refreshes at a list's close could not be started (VICTORY_WARM_AT_CLOSE)");
+            }
+        }
+    });
+    let mut queue = WARM.0.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= WARM_MOST {
+        queue.pop_front();
+        WARMED[3].fetch_add(1, Ordering::Relaxed);
+    }
+    queue.push_back(sum);
+    drop(queue);
+    WARM.1.notify_one();
+}
+
+fn warm_serve() {
+    crate::shadow::solo_thread();
+    #[cfg(windows)]
+    let mut priority = crate::cores::Priority::new();
+    let _beside = crate::watch::alongside();
+    let mut room = Room::default();
+    loop {
+        #[cfg(windows)]
+        priority.keep();
+        let sum = {
+            let mut queue = WARM.0.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(sum) = queue.pop_front() {
+                    break sum;
+                }
+                queue = WARM.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if warm_on() {
+            let began = std::time::Instant::now();
+            warm_one(&sum, &mut room);
+            WARMED[4].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// [`bring_up`] without the line's facts and without marking anything done.
+fn warm_one(sum: &summary::Summary, room: &mut Room) {
+    let Room { written, at, spans, ranges } = room;
+    WARMED[0].fetch_add(1, Ordering::Relaxed);
+    written.clear();
+    let mut all = Vec::new();
+    join_ranges(&mut all, super::line().written.iter().copied());
+    written.append(&mut all);
+    at.clear();
+    for (i, (key, _)) in sum.front.shadows().iter().enumerate() {
+        at.insert(*key, i);
+    }
+    spans.clear();
+    for (n, &(key, from, to, given)) in sum.front.copies().iter().enumerate() {
+        if from >= to || given {
+            continue;
+        }
+        let Some(&i) = at.get(&key) else { continue };
+        if sum.front.shadows()[i].1.front_may() && !touches(written, from, to) && !super::placed_wait::pending_meets(from, to) {
+            spans.push((n, i, from, to));
+        }
+    }
+    if spans.is_empty() {
+        return;
+    }
+    let shadow = |i: usize| &sum.front.shadows()[i].1;
+    ranges.clear();
+    ranges.extend(spans.iter().filter(|s| shadow(s.1).asked_ahead()).map(|s| (s.2, s.3)));
+    crate::watch::ask_once(ranges);
+    {
+        let look = crate::watch::look();
+        spans.retain(|&(_, i, from, to)| {
+            let s = shadow(i);
+            let known = s.nothing_new_since(&look, from, to - from) || s.nothing_new_in(&look, from, to - from);
+            if known {
+                WARMED[2].fetch_add(1, Ordering::Relaxed);
+            }
+            !known
+        });
+    }
+    for &(_, i, from, to) in spans.iter() {
+        if shadow(i).front_update(from, to) {
+            WARMED[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    crate::watch::ask_once_end();
+}
+
+/// [`WARMED`], for the frame line.
+fn warm_line(frames: f64) {
+    let s: Vec<f64> = WARMED.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if s[0] > 0.0 {
+        tracing::info!(
+            "refreshes at a list's close, per frame (VICTORY_WARM_AT_CLOSE): {:.1} lists, {:.0} copies refreshed, {:.0} with nothing new, \
+             {:.1} lists let go; {:.2} ms, all threads",
+            s[0],
+            s[1],
+            s[2],
+            s[3],
+            s[4] / 1e3
+        );
+    }
+}
+
 /// What the line needs to know of a list in it.
 #[derive(Clone)]
 pub(crate) struct Facts(Arc<summary::Summary>);
@@ -201,6 +364,7 @@ pub(super) fn found(done: usize, left: usize) {
 
 /// [`STATS`], for the frame line.
 pub(super) fn line(frames: f64) {
+    warm_line(frames);
     let s: Vec<f64> = STATS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if s[LISTS] > 0.0 || s[FOUND] > 0.0 {
         tracing::info!(

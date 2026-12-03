@@ -278,6 +278,7 @@ fn setup() -> (&'static Host, DebugCapture, TablePlan) {
     assert!(std::env::var_os("VICTORY_AB").is_none(), "no live flag changes in a correctness gate");
     assert!(!crate::switch::on("VICTORY_D3D12_WARP"), "run this gate on hardware");
     assert!(!crate::port_cbv::in_place_on() && !crate::port_cbv::card_on(), "set VICTORY_PORT_CBV=0");
+    #[cfg(feature = "diagnostics")]
     assert!(crate::host::made_host().is_none(), "run this gate alone in a new process");
     assert!(super::cbv_snapshots());
     let host = host().expect("a hardware host GPU is required; no skip");
@@ -426,4 +427,198 @@ fn same_cbv_table_is_resnapshotted_on_the_next_host_part() {
     state.tables_done();
     debug.finish();
     assert_eq!(result, expected(B), "the new host part must fill its own snapshot");
+}
+
+// Tables kept in place (VICTORY_TABLES_INPLACE). Isolated process:
+// VICTORY_D3D12_DEBUG=1 VICTORY_TABLES_INPLACE=1 VICTORY_CARD_BUFFERS_MIN_KB=64, test-threads=1.
+
+/// A shader-visible title heap of `slots` slots whose slot `s` holds a constant buffer view of
+/// `SIZE` bytes at `base + s * SIZE` (on 256 bytes: the ones that can be kept in place on a
+/// host without raw twins).
+fn constants_heap(base: *mut u8, slots: u32) -> TableHeap {
+    #[repr(C)]
+    struct Extended {
+        desc: [u32; 4],
+        placement: [u64; 2],
+    }
+    let desc = Extended { desc: [0, slots, 1, 0], placement: [0, 0] };
+    let mut pointer = std::ptr::null();
+    assert_eq!(
+        crate::descriptor::create_heap(std::ptr::null(), std::ptr::from_ref(&desc.desc).cast(), &IUNKNOWN, &mut pointer),
+        S_OK,
+    );
+    let heap = TableHeap(pointer);
+    for s in 0..slots {
+        let address = base.wrapping_add(s as usize * SIZE) as u64;
+        let cbv = [address as u32, (address >> 32) as u32, SIZE as u32, 0];
+        crate::descriptor::create_cbv(std::ptr::null(), &cbv, heap.handle(s));
+    }
+    heap
+}
+
+fn big_title(bytes: usize) -> *mut u8 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    // SAFETY: a private mapping kept until the end of the process.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE | 0x20_0000, PAGE_READWRITE) };
+    assert!(!base.is_null(), "allocate title memory with write watch");
+    base.cast()
+}
+
+fn inplace_setup() -> &'static Host {
+    assert!(crate::port_cbv::inplace_on(), "set VICTORY_TABLES_INPLACE=1");
+    assert!(std::env::var_os("VICTORY_AB").is_none(), "no live flag changes");
+    let host = host().expect("a hardware host GPU is required; no skip");
+    // (As the title's boot does before its first view heap.)
+    crate::descriptor::host::probe_view_limit();
+    host
+}
+
+fn plan_of(constants: u32, views: u32) -> TablePlan {
+    let used: Vec<UsedResource> = (0..constants + views)
+        .map(|j| UsedResource {
+            kind: if j < constants { ResourceType::Cbv } else { ResourceType::Srv },
+            root: RootType::Table, table_offset_dwords: j * 8,
+            lower_bound: j, stride: if j < constants { 0 } else { 16 }, dwords: 4, user_data: 0, slot: 0,
+        })
+        .collect();
+    TablePlan::new(&used, &[], &[])
+}
+
+#[test]
+#[ignore = "isolated process: VICTORY_D3D12_DEBUG=1 VICTORY_TABLES_INPLACE=1 VICTORY_CARD_BUFFERS_MIN_KB=64; test-threads=1"]
+fn table_kept_in_place_reads_the_bytes_of_its_slot() {
+    let host = inplace_setup();
+    let debug = DebugCapture::new(host);
+    let title = big_title(1 << 20);
+    // SAFETY: the mapping above, 16 bytes in each of two constants.
+    unsafe {
+        std::ptr::copy_nonoverlapping(A.as_ptr().cast::<u8>(), title, 16);
+        std::ptr::copy_nonoverlapping(B.as_ptr().cast::<u8>(), title.add(SIZE), 16);
+    }
+    let heap = constants_heap(title, 2);
+    let consumer = Consumer::new(host);
+    let list = host.new_list().unwrap();
+    let plan = plan_of(1, 0);
+    let mut state = State::default();
+    state.set_heaps(&[heap.0]);
+    consumer.begin(&list);
+    for (s, at) in [(0u32, 0u32), (1, 16)] {
+        state.set_table(true, 0, heap.handle(s));
+        let made = state.tables(&list, &plan, true);
+        assert!(made.is_empty(), "the table is the title's own, not made afresh: {} made; {:?}", made.len(), crate::port_cbv::inplace_line(1.0));
+        // SAFETY: the title's own slot, as the host root signature of a draw binds it.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(heap.host().heap.clone())]);
+            list.list.SetComputeRootSignature(&consumer.root);
+            list.list.SetPipelineState(&consumer.pso);
+            list.list.SetComputeRootDescriptorTable(0, heap.host().gpu_handle(s));
+            list.list.SetComputeRoot32BitConstant(1, at, 0);
+            list.list.SetComputeRootUnorderedAccessView(2, consumer.output.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+        }
+    }
+    consumer.end(&list);
+    list.close();
+    host.execute(&[&list]);
+    let result = consumer.read();
+    eprintln!("in place output={result:?} {:?}", crate::port_cbv::inplace_line(1.0));
+    state.tables_done();
+    debug.finish();
+    let mut want = [SENTINEL; 16];
+    want[..4].copy_from_slice(&A);
+    want[4..8].copy_from_slice(&B);
+    assert_eq!(result, want, "each draw read the bytes of its own constant buffer");
+}
+
+/// The list thread's cost of one table with `K` constant buffers, made afresh against kept in
+/// place, on the real `State::tables` (no shaders run). Two modes in one process through the veto
+/// ([`super::set_inplace_veto`]).
+#[test]
+#[ignore = "isolated process: VICTORY_D3D12_DEBUG=1 VICTORY_TABLES_INPLACE=1 VICTORY_CARD_BUFFERS_MIN_KB=64; test-threads=1"]
+fn a_write_over_a_constant_buffer_read_in_place_is_noticed() {
+    let host = inplace_setup();
+    let title = big_title(1 << 20);
+    let heap = constants_heap(title, 2);
+    let list = host.new_list().unwrap();
+    let plan = plan_of(1, 0);
+    let mut state = State::default();
+    state.set_heaps(&[heap.0]);
+    state.set_table(true, 0, heap.handle(0));
+    assert!(state.tables(&list, &plan, true).is_empty(), "kept in place");
+    assert!(!list.inplace_hazard());
+    // A write to another constant: not the draw's.
+    list.defer_copy(title.wrapping_add(SIZE), title.wrapping_add(4 * SIZE), 16);
+    assert!(!list.inplace_hazard(), "another range");
+    // A write over the one a draw reads in place, after it: the card would read the new bytes.
+    list.defer_copy(title, title.wrapping_add(4 * SIZE), 16);
+    assert!(list.inplace_hazard(), "the write is noticed");
+    // A write before a draw: its table is made afresh, as the old way takes the bytes at their place.
+    state.set_table(true, 0, heap.handle(1));
+    assert_eq!(state.tables(&list, &plan, true).len(), 1, "made afresh after the write");
+    state.tables_done();
+    list.close();
+}
+
+#[test]
+#[ignore = "a measurement, isolated process: VICTORY_TABLES_INPLACE=1 VICTORY_CARD_BUFFERS_MIN_KB=64; test-threads=1"]
+fn tables_in_place_cost_of_a_table() {
+    let host = inplace_setup();
+    let title = big_title(64 << 20);
+    const TABLES: u32 = 700;
+    // Memory to read between rounds, so that what a round finds is cold, as a frame's is.
+    let mut trash = vec![1u8; 96 << 20];
+    // Buffers the tables' other entries view (a pool each table picks from, as draws share them).
+    let pool = |n: u32| title.wrapping_add((48 << 20) + n as usize * 0x4000) as u64;
+    for (constants, views) in [(1u32, 0u32), (3, 0), (2, 6), (2, 10)] {
+        let width = constants + views;
+        let heap = constants_heap(title, TABLES * width);
+        let plan = plan_of(constants, views);
+        let mut spent = [[0.0f64; 2]; 2];
+        for round in 0..10u32 {
+            let veto = round % 2 == 0;
+            // The title writes the slots again, each time to other constants (a ring of its own).
+            let shift = (round as usize % 6) * (TABLES * constants) as usize * SIZE;
+            for t in 0..TABLES {
+                for j in 0..width {
+                    let s = t * width + j;
+                    if j < constants {
+                        let address = title.wrapping_add(shift + (t * constants + j) as usize * SIZE) as u64;
+                        let cbv = [address as u32, (address >> 32) as u32, SIZE as u32, 0];
+                        crate::descriptor::create_cbv(std::ptr::null(), &cbv, heap.handle(s));
+                    } else {
+                        let at = pool((t * 7 + j * 13) % 64);
+                        let resource = [1, 0, 0, 0, 0x4000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+                        let desc = [0, 1, 0x1688, 0, 0, 0, 64, 16, 0, 0, at as u32, (at >> 32) as u32, 0, 0, 0, 0];
+                        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, heap.handle(s));
+                    }
+                }
+            }
+            trash.iter_mut().step_by(64).for_each(|b| *b = b.wrapping_add(1));
+            super::set_inplace_veto(veto);
+            let list = host.new_list().unwrap();
+            let mut state = State::default();
+            state.set_heaps(&[heap.0]);
+            let began = std::time::Instant::now();
+            let mut afresh = 0;
+            for t in 0..TABLES {
+                state.set_table(true, 0, heap.handle(t * width));
+                afresh += state.tables(&list, &plan, true).len();
+            }
+            let us = began.elapsed().as_secs_f64() * 1e6 / f64::from(TABLES);
+            eprintln!("TABLES round {round} {:9} {constants}+{views}: {us:.2} us a table, {afresh} of {TABLES} made afresh", if veto { "afresh" } else { "in place" });
+            if round >= 2 {
+                spent[usize::from(!veto)][0] += us;
+                spent[usize::from(!veto)][1] += 1.0;
+            }
+            state.tables_done();
+            list.close();
+        }
+        super::set_inplace_veto(false);
+        eprintln!(
+            "TABLES MEAN {constants} constant buffers and {views} buffer views a table: afresh {:.2} us, in place {:.2} us",
+            spent[0][0] / spent[0][1],
+            spent[1][0] / spent[1][1],
+        );
+    }
+    eprintln!("{:?}", crate::port_cbv::inplace_line(1.0));
 }

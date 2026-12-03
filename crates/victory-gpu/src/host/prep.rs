@@ -62,6 +62,25 @@ pub(crate) fn workers() -> usize {
 
 /// Whether groups are timed and judged for the model (`VICTORY_PREP_MODEL=1`,
 /// off by default, or more than one worker asked for). A/B-able.
+/// `VICTORY_PREP_OTHER_QUEUE=1` (off, read once; only the model and the admission
+/// test read it, nothing is prepared beside anything yet): a group on another queue
+/// of the title than the one before is judged by the other tests alone.
+///
+/// Why that holds, from the code: `submit_cut` runs every title queue's lists on the
+/// one host queue (compute runs on its own queue only with `VICTORY_ASYNC_COMPUTE`,
+/// which the dispatcher would refuse); what the asking and the refresh of a group
+/// read and write is host copies and title memory, found by the lists' own ranges
+/// (`written_ranges`, `blocked_by`), not by the queue. The only thing a queue
+/// adds is the order a fence gives: a wait of the group on a value the group before
+/// signals is the join's stop (`Why::Wait`), kept; a wait already met or on a
+/// signal the group before makes after its own card work does not touch what is
+/// asked or refreshed. Steps that write title memory (`Steps`, `PrevSteps`) and
+/// reads of what the one before writes (`Reads`) are refused as before.
+fn other_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("VICTORY_PREP_OTHER_QUEUE"))
+}
+
 pub(crate) fn model_on() -> bool {
     crate::asked_for!("VICTORY_PREP_MODEL") || workers() > 1
 }
@@ -295,6 +314,9 @@ const SEC_NAMES: [&str; SECS] = [
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Group {
     pub(crate) why: u8,
+    /// The verdict with the rule of [`other_queue`] on whatever the switch says
+    /// (the same as `why` when it is on): what the model replays for the ceiling.
+    pub(crate) other: u8,
     pub(crate) sec: [u64; SECS],
 }
 
@@ -335,17 +357,16 @@ pub(crate) const STOP_VALUE: usize = 2;
 pub(crate) const STOP_FENCE: usize = 3;
 pub(crate) const STOP_OTHER: usize = 8;
 
-fn judge(before: Option<&Before>, queue: usize, stop: usize, runs: &[&HostList]) -> (Why, Before) {
+fn judge(before: Option<&Before>, queue: usize, stop: usize, runs: &[&HostList]) -> (Why, Why, Before) {
     let steps = runs.iter().any(|l| l.copy_or_run());
     let mut written = Vec::new();
     join_ranges(&mut written, runs.iter().flat_map(|l| l.written_ranges()));
     let now = Before { queue, stop, written, steps };
     let Some(before) = before else {
-        return (Why::None, now);
+        return (Why::None, Why::None, now);
     };
-    let why = if before.queue != queue {
-        Why::Queue
-    } else if before.stop == STOP_VALUE || before.stop == STOP_FENCE {
+    // The tests that hold on any queue, then the queue itself.
+    let rest = if before.stop == STOP_VALUE || before.stop == STOP_FENCE {
         Why::Wait
     } else if before.stop == STOP_OTHER {
         Why::Other
@@ -360,7 +381,10 @@ fn judge(before: Option<&Before>, queue: usize, stop: usize, runs: &[&HostList])
     } else {
         Why::None
     };
-    (why, now)
+    // `rest` is the verdict with the rule of [`other_queue`]; the strict one refuses
+    // a group on another queue at once.
+    let strict = if before.queue != queue { Why::Queue } else { rest };
+    (if other_queue() { rest } else { strict }, rest, now)
 }
 
 /// Times the sections of one group's `submit`, with the verdict of the
@@ -381,11 +405,11 @@ impl Timer {
         // (The verdict is not timed: it is the model's own cost.)
         let why = {
             let mut stream = STREAM.lock().unwrap_or_else(|e| e.into_inner());
-            let (why, now) = judge(stream.before.as_ref(), queue, stop, runs);
+            let (why, other, now) = judge(stream.before.as_ref(), queue, stop, runs);
             stream.before = Some(now);
-            why
+            (why, other)
         };
-        let group = Group { why: why as u8, sec: [0; SECS] };
+        let group = Group { why: why.0 as u8, other: why.1 as u8, sec: [0; SECS] };
         Some(Timer { group, last: Instant::now() })
     }
 
@@ -448,6 +472,11 @@ const CONTENTION: f64 = 1.35;
 /// been sent. `contention` multiplies the parallel sections when `k` is above
 /// 1. With `k` = 1 this is the sum of everything, the thread's own time.
 pub(crate) fn makespan(groups: &[Group], k: usize, contention: f64) -> f64 {
+    makespan_by(groups, k, contention, |g| g.why)
+}
+
+/// [`makespan`] with the admission verdict `why` picks of each group.
+fn makespan_by(groups: &[Group], k: usize, contention: f64, why: impl Fn(&Group) -> u8) -> f64 {
     let k = k.max(1);
     let scale = if k > 1 { contention } else { 1.0 };
     // When each group was sent.
@@ -458,7 +487,7 @@ pub(crate) fn makespan(groups: &[Group], k: usize, contention: f64) -> f64 {
         let s = |i: usize| g.sec[i] as f64;
         let before = n.checked_sub(1).map_or(0.0, |m| sent[m]);
         let free = n.checked_sub(k).map_or(0.0, |m| sent[m]);
-        let begin = if g.why != Why::None as u8 { free.max(before) } else { free };
+        let begin = if why(g) != Why::None as u8 { free.max(before) } else { free };
         head = begin.max(head) + s(SEC_HEAD);
         let ready = head + (s(SEC_ASK) + s(SEC_REFRESH)) * scale;
         stale = ready.max(stale) + s(SEC_STALE);
@@ -487,6 +516,13 @@ pub(crate) fn line(frames: f64) {
     let k1 = makespan(&groups, 1, 1.0);
     let [k2, k3] = [2, 3].map(|k| makespan(&groups, k, 1.0));
     let [k2c, k3c] = [2, 3].map(|k| makespan(&groups, k, CONTENTION));
+    // The same groups judged by the rule of VICTORY_PREP_OTHER_QUEUE, whatever the switch says.
+    let mut other = [0u64; WHYS];
+    for g in &groups {
+        other[g.other as usize] += 1;
+    }
+    let [o2, o3] = [2, 3].map(|k| makespan_by(&groups, k, 1.0, |g| g.other));
+    let [o2c, o3c] = [2, 3].map(|k| makespan_by(&groups, k, CONTENTION, |g| g.other));
     tracing::info!(
         "prep model (VICTORY_PREP_MODEL; nothing is prepared beside anything yet): {:.1} groups a frame, of which {:.1} admitted beside the one before; \
          not admitted: {}",
@@ -499,9 +535,26 @@ pub(crate) fn line(frames: f64) {
             .join(", "),
     );
     tracing::info!(
+        "prep model with a group on another queue judged by the other tests (VICTORY_PREP_OTHER_QUEUE rule): {:.1} admitted a frame; not admitted: {}; \
+         model: {:.1} -> {:.1} ms with 2 workers ({:.1} with the parallel parts dearer), {:.1} with 3 ({:.1})",
+        other[0] as f64 / frames,
+        (1..WHYS)
+            .filter(|&i| other[i] > 0)
+            .map(|i| format!("{:.1} {}", other[i] as f64 / frames, WHY_NAMES[i]))
+            .collect::<Vec<_>>()
+            .join(", "),
+        ms(k1),
+        ms(o2),
+        ms(o2c),
+        ms(o3),
+        ms(o3c),
+    );
+    tracing::info!(
         "prep model sections, ms a frame: {}",
         (0..SECS).map(|i| format!("{} {:.2}", SEC_NAMES[i], ms(total[i]))).collect::<Vec<_>>().join("; ")
     );
+    // What the asking section's time is made of: a call per submission, the kernel askings in it.
+    crate::watch::once_line(frames);
     tracing::info!(
         "model: {:.1} -> {:.1} ms with 2 workers ({:.1} with the parallel parts {:.0}% dearer for the shared pool and memory way), \
          {:.1} with 3 ({:.1}); the line's own time is the first number (groups come with no wait for the title here; the model has \
@@ -540,7 +593,7 @@ mod tests {
     use std::sync::Arc;
 
     fn group(why: Why, head: u64, ask: u64, refresh: u64, send: u64) -> Group {
-        let mut g = Group { why: why as u8, sec: [0; SECS] };
+        let mut g = Group { why: why as u8, other: why as u8, sec: [0; SECS] };
         g.sec[SEC_HEAD] = head;
         g.sec[SEC_ASK] = ask;
         g.sec[SEC_REFRESH] = refresh;

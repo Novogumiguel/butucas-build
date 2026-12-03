@@ -65,6 +65,10 @@ pub(crate) struct Replay {
     /// Leave out only the one-group dispatches of those passes (what a table of runs could save at most).
     #[arg(long)]
     skip_small_compares: bool,
+    /// Leave out all title draws and dispatches, keeping only the layer's own
+    /// passes, copies, clears and barriers (measures the layer's card overhead).
+    #[arg(long)]
+    skip_title_work: bool,
     /// The compare's results of an earlier run (`--images <folder> --texture <the results buffer>` writes them): the compare passes keep only the pieces it found changed.
     #[arg(long)]
     compare_oracle: Option<PathBuf>,
@@ -304,6 +308,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         batch_clamps: r.batch_clamps,
         skip_hash_passes: r.skip_hash_passes,
         skip_small_compares: r.skip_small_compares,
+        skip_title_work: r.skip_title_work,
         compare_oracle: match &r.compare_oracle {
             Some(file) => {
                 let bytes = std::fs::read(file)?;

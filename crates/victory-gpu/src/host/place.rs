@@ -40,7 +40,11 @@ use crate::shadow::Shadow;
 
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0");
+        crate::flight::read("VICTORY_COPIES_IN_PLACE", if on { "on" } else { "off" });
+        on
+    })
 }
 
 /// `VICTORY_PLACED_FORWARD` (off by default; live with `VICTORY_AB`, for lists
@@ -224,33 +228,68 @@ fn arena_source(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
     if !crate::native_r2::owns(src as u64, len as u64) {
         return None;
     }
-    crate::shadow::find(src as u64, len as u64).filter(|s| s.in_place())
+    crate::shadow::find(src as u64, len as u64).filter(|s| s.arena_backed())
 }
 
-/// How many bytes one chunk of a list's card scratch holds ([`HostList::card_fill`]).
+/// Whether the host copy `from` has to be brought up to date for `[src, src + len)` before the card copies out of it: not when it
+/// is title memory in place, nor when the range lies in the card's mapped heap (the heap's buffer is the card's side of it).
+fn needs_refresh(from: &Shadow, src: usize, len: usize) -> bool {
+    !from.in_place() && !(from.arena_backed() && crate::native_r2::owns(src as u64, len as u64))
+}
+
+/// How many bytes the chunks of a list's card scratch hold ([`HostList::card_fill`]): a list's first chunk is small (a list
+/// of the street save fills 45 KB on average, and 88 lists a frame each made a whole megabyte new every frame, 66 GB of
+/// committed buffers in a minute, because only 16 went back to the spare pool), the ones after it large.
+const CARD_CHUNK_FIRST: u64 = 128 << 10;
 const CARD_CHUNK: u64 = 1 << 20;
+/// How many of each size wait in the spare pool: a frame's lists, three frames in flight.
+const SPARE_FIRST: usize = 384;
+const SPARE_LARGE: usize = 32;
 
 /// What a list moves on the card out of the card's own memory ([`HostList::card_fill`]): device-local chunks, each
-/// with what is used of it and the state it is in at this place of the recording.
+/// with what is used of it and the state the main list leaves it in (common until a fill is made into it, then the
+/// read states), and the list of the copies themselves.
+///
+/// The copies are not recorded in the list that reads them. A chunk that earlier draws of a list still read cannot go
+/// back to copy destination without the card draining those draws, and a fill made at the place of its draw did that
+/// for every constant buffer of the frame (stack4: the card at 74 ms of a 19 ms frame). The copies go into a list of
+/// their own, run in front of the list ([`HostList::card_copies`]); every chunk is written there, once, from common, and
+/// moved to its read states by one barrier at the end of that list. The list that reads a chunk finds it in the read
+/// states from its first command and moves it back to common at its end: no transition of a chunk that a draw reads
+/// comes before the last of its readers, and none is made inside the list at all.
 #[derive(Default)]
 pub(super) struct CardFill {
-    chunks: Vec<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)>,
+    chunks: Vec<(ID3D12Resource, u64, D3D12_RESOURCE_STATES, u64)>,
+    /// The list of the copies, open while the list records; taken from the preludes' pool.
+    copies: Option<StatePrelude>,
+    /// The list of copies is closed (the list closed): no fill is made from then on.
+    shut: bool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for CardFill {}
 
 /// Chunks no list holds, in the common state.
-static CARD_SPARE: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+static CARD_SPARE: Mutex<[Vec<ID3D12Resource>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
 impl CardFill {
     /// At the list's reset: chunks that the recording left common go back for the next list; others (a list never
     /// closed) are let go.
-    pub(super) fn reset(&mut self) {
+    pub(super) fn reset(&mut self, engine: two_queues::Engine) {
+        // Every submission of the list has run: the copies' list is done with, and an open one is closed by `recycle`.
+        if let Some(copies) = self.copies.take() {
+            copies.recycle();
+            let mut spare = lock(prelude_pool_of(engine));
+            if spare.len() < PRELUDES_KEPT {
+                spare.push(copies);
+            }
+        }
+        self.shut = false;
         let mut spare = CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (buffer, _, state) in self.chunks.drain(..) {
-            if state == D3D12_RESOURCE_STATE_COMMON && spare.len() < 16 {
-                spare.push(buffer);
+        for (buffer, _, state, cap) in self.chunks.drain(..) {
+            let (pool, most) = if cap == CARD_CHUNK_FIRST { (0, SPARE_FIRST) } else { (1, SPARE_LARGE) };
+            if state == D3D12_RESOURCE_STATE_COMMON && spare[pool].len() < most {
+                spare[pool].push(buffer);
             }
         }
     }
@@ -282,46 +321,55 @@ impl HostList {
     /// them on the CPU, which is counted.
     ///
     /// Where the bytes are: in the card's memory, written by the title's CPU through the BAR; one copy of the card's
-    /// own takes them to a buffer of ours in the card's memory, and nothing crosses the bus. States: the heap's
-    /// buffer stays common and is promoted to a copy source (a buffer in a GPU upload heap keeps its initial state);
-    /// the chunk goes to copy destination, then to the read states, and back to common when the list closes
-    /// ([`HostList::card_fill_common`]). Recorded on the thread that records the list.
+    /// own takes them to a buffer of ours in the card's memory, and nothing crosses the bus. The copy is recorded in
+    /// the list's own list of copies ([`CardFill`]), run in front of it: the heap's buffer stays common and is
+    /// promoted to a copy source (a buffer in a GPU upload heap keeps its initial state); the chunk is promoted from
+    /// common to copy destination by its first copy, goes to the read states by the one barrier that ends the copies'
+    /// list, and back to common at the end of this list ([`HostList::card_fill_common`]). The bytes are read from the
+    /// heap when the copies run, after the title submitted (it writes them until then and not after). Recorded on the
+    /// thread that records the list.
     pub(crate) fn card_fill(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         let host = host()?;
         let len = len.max(1);
         let size = len.next_multiple_of(256);
-        if size > CARD_CHUNK || !from.in_place() || from.offset_in(address).is_none() {
+        if size > CARD_CHUNK || !from.arena_backed() || from.offset_in(address).is_none() {
             return None;
         }
         let mut card = self.card_fill.lock().unwrap_or_else(|e| e.into_inner());
-        if card.chunks.last().is_none_or(|c| c.1 + size > CARD_CHUNK) {
-            let spare = CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        if card.shut {
+            return None;
+        }
+        if card.copies.is_none() {
+            let taken = lock(prelude_pool_of(self.engine)).pop().or_else(|| host.make_state_prelude(self.engine));
+            card.copies = Some(taken?);
+        }
+        let CardFill { chunks, copies, .. } = &mut *card;
+        let copies = copies.as_ref()?;
+        if chunks.last().is_none_or(|c| c.1 + size > c.3) {
+            // The first chunk of a list is small unless what it asks for does not fit.
+            let cap = if chunks.is_empty() && size <= CARD_CHUNK_FIRST { CARD_CHUNK_FIRST } else { CARD_CHUNK };
+            let spare = CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner())[usize::from(cap == CARD_CHUNK)].pop();
             let buffer = match spare {
                 Some(b) => b,
                 None => {
-                    let b = host.uav_buffer(CARD_CHUNK)?;
+                    let b = host.uav_buffer(cap)?;
                     name(&b, || "list card scratch".into());
                     b
                 }
             };
             self.keep(&buffer);
-            card.chunks.push((buffer, 0, D3D12_RESOURCE_STATE_COMMON));
+            chunks.push((buffer, 0, D3D12_RESOURCE_STATE_COMMON, cap));
         }
-        let (buffer, used, state) = card.chunks.last_mut()?;
-        let barrier_in = (*state != D3D12_RESOURCE_STATE_COMMON && *state != D3D12_RESOURCE_STATE_COPY_DEST)
-            .then(|| transition(buffer, *state, D3D12_RESOURCE_STATE_COPY_DEST));
+        let (buffer, used, state, _) = chunks.last_mut()?;
         let at = *used;
         // The read states of a compute list are fewer than a direct list's (no pixel shader read): GENERIC_READ is
         // not a state its queue may record, so the chunk is left in the compute bits of it.
         let read = D3D12_RESOURCE_STATES(self.for_engine(D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32) as i32);
-        // SAFETY: an open list; live buffers (the list keeps the chunk, the title's memory keeps the heap's), ranges
-        // inside them.
+        // SAFETY: the copies' list is open (it closes with this list, and a fill after that is refused above); live
+        // buffers (the list keeps the chunk, the title's memory keeps the heap's), ranges inside them. The chunk is
+        // common until the copies' list ends, and a copy into a common buffer promotes it to copy destination.
         let gpu = unsafe {
-            if let Some(b) = barrier_in {
-                self.list.ResourceBarrier(&[b]);
-            }
-            self.list.CopyBufferRegion(&*buffer, at, &from.buffer, from.offset(address), len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+            copies.begin().CopyBufferRegion(&*buffer, at, &from.buffer, from.offset(address), len);
             buffer.GetGPUVirtualAddress() + at
         };
         *state = read;
@@ -334,6 +382,26 @@ impl HostList {
     /// recording expects them.
     pub(super) fn card_fill_common(&self) {
         let mut card = self.card_fill.lock().unwrap_or_else(|e| e.into_inner());
+        card.shut = true;
+        // The end of the copies' list: every chunk that was written goes to the read states its draws use, in one
+        // barrier, and the list closes. (Its chunks are not read by anything in it.)
+        if let Some(copies) = &card.copies {
+            let to_read: Vec<D3D12_RESOURCE_BARRIER> = card
+                .chunks
+                .iter()
+                .filter(|c| c.2 != D3D12_RESOURCE_STATE_COMMON)
+                .map(|c| transition(&c.0, D3D12_RESOURCE_STATE_COPY_DEST, c.2))
+                .collect();
+            let list = copies.begin();
+            if !to_read.is_empty() {
+                // SAFETY: an open list and live chunks, written by the copies recorded into it.
+                unsafe { list.ResourceBarrier(&to_read) };
+            }
+            crate::native_r2::card_list(to_read.len() as u64);
+            if let Err(e) = copies.close() {
+                fail(format_args!("the list of a host list's card fills did not close ({e})"));
+            }
+        }
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = card
             .chunks
             .iter_mut()
@@ -348,6 +416,13 @@ impl HostList {
             // SAFETY: an open list and live buffers this recording left readable.
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
+    }
+
+    /// The list of the copies of [`HostList::card_fill`], closed, to run on the queue just before this list (None
+    /// if the list made no fill).
+    pub(crate) fn card_copies(&self) -> Option<ID3D12CommandList> {
+        let card = self.card_fill.lock().unwrap_or_else(|e| e.into_inner());
+        card.copies.as_ref().filter(|_| card.shut).and_then(|c| c.list().cast().ok())
     }
 
     /// [`HostList::card_fill`] for the card's own memory at `address` (the title's constants or vertices): finds the
@@ -369,7 +444,7 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place() && !(s.arena_backed() && crate::native_r2::owns(dst as u64, len as u64))) else {
             return false;
         };
         // Memory of the card (`crate::native_r2`) is its own host copy: the card copies out of the buffer placed over it,
@@ -391,7 +466,7 @@ impl HostList {
         unsafe { wait_for_all(host, &self.list) };
         match (&own, &scratch) {
             (Some(from), _) => {
-                if !from.in_place() {
+                if needs_refresh(from, src, len) {
                     from.refresh(self, src as u64, len as u64);
                 }
                 let offset = from.offset(src as u64);
@@ -465,7 +540,7 @@ impl HostList {
         let host = host()?;
         let from = shaders_own(src, len).or_else(|| arena_source(src, len))?;
         let between = self.between(host, len as u64)?;
-        if !from.in_place() {
+        if needs_refresh(&from, src, len) {
             from.refresh(self, src as u64, len as u64);
         }
         STATS[3].fetch_add(1, Ordering::Relaxed);

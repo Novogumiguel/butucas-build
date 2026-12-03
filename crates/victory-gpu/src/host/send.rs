@@ -535,11 +535,12 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
+        probe: &mut Option<super::stamps::Probe>,
     ) {
         // (With `crate::host::upq`: a copy of the memory in the card's.)
         let source = from.unwrap_or(&self.memory.buffer);
         // SAFETY: the caller's.
-        unsafe { record(host, list, &self.copies, |i| &dirty[i].0, looked, source) }
+        unsafe { record(host, list, &self.copies, |i| &dirty[i].0, looked, source, probe) }
     }
 
     /// The memory and the bytes of it used.
@@ -571,9 +572,15 @@ impl Sends {
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
-    pub(super) unsafe fn record(&self, host: &Host, list: &ID3D12GraphicsCommandList, shadows: &[std::sync::Arc<Shadow>]) {
+    pub(super) unsafe fn record(
+        &self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        shadows: &[std::sync::Arc<Shadow>],
+        probe: &mut Option<super::stamps::Probe>,
+    ) {
         // SAFETY: the caller's.
-        unsafe { record(host, list, &self.copies, |i| &shadows[i], |_| false, &self.source) }
+        unsafe { record(host, list, &self.copies, |i| &shadows[i], |_| false, &self.source, probe) }
     }
 }
 
@@ -588,6 +595,7 @@ unsafe fn record<'a>(
     shadow_of: impl Fn(usize) -> &'a std::sync::Arc<Shadow>,
     looked: impl Fn(&Shadow) -> bool,
     source: &ID3D12Resource,
+    probe: &mut Option<super::stamps::Probe>,
 ) {
     {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -621,6 +629,7 @@ unsafe fn record<'a>(
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
+            super::stamps::mark(probe, list, crate::flight::P_SEND_COPIES);
             if let Some(gather) = super::gather::pass(host)
                 && copies.iter().any(|c| !c.dispatches.is_empty())
             {
@@ -675,6 +684,7 @@ unsafe fn record<'a>(
             if !last.is_empty() {
                 list.ResourceBarrier(&last);
             }
+            super::stamps::mark(probe, list, crate::flight::P_SEND_PASSES);
         }
     }
 }

@@ -25,6 +25,7 @@ impl CardPlan {
                         continue;
                     }
                     crate::marks::STATS[3].fetch_add(1, Relaxed);
+                    crate::tally!("store_marks.check_misses");
                     if crate::marks::STATS[3].load(Relaxed) <= 64 {
                         let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                         let programs: Vec<&str> = self.programs.iter().filter(|b| b.0 == copy).map(|b| b.1.as_str()).collect();
@@ -56,6 +57,9 @@ pub(super) struct Unmarked {
     pub(super) full: Vec<Declared>,
     pub(super) by: Vec<(usize, String)>,
     pub(super) views: Vec<(usize, u64, u64)>,
+    /// With the census (`crate::marks::census`): per range of `full`, who declared it and why it
+    /// is read whole (copy by address, first byte, end, why, hash of the declaring program).
+    pub(super) why: Vec<(usize, usize, usize, &'static str, String)>,
 }
 
 pub(super) fn unmarked_writes(runs: &[&HostList]) -> Unmarked {
@@ -73,6 +77,9 @@ pub(super) fn unmarked_writes(runs: &[&HostList]) -> Unmarked {
                 out.full.len() - 1
             });
             out.full[i].1.push((*address, *address + *len));
+        }
+        for (key, (why, program)) in &deferred.unmarked_why {
+            out.why.push((key.0, key.1, key.1 + key.2, why, program.clone()));
         }
         for by in &deferred.marked_by {
             if !out.by.contains(by) {
@@ -151,8 +158,18 @@ pub(super) fn declared(deferred: &mut Deferred, shadow: &Arc<crate::shadow::Shad
     if !crate::marks::loaded() {
         return;
     }
-    if !(crate::marks::covered() && crate::marks::covers(shadow) && crate::marks::base_of(shadow).is_some()) {
+    if !(crate::marks::covered() && (crate::marks::narrow() || crate::marks::covers(shadow)) && crate::marks::base_of(shadow).is_some()) {
         deferred.unmarked.entry(key).or_insert_with(|| shadow.clone());
+        if crate::marks::census() {
+            let why = if !crate::marks::covered() {
+                crate::marks::why()
+            } else if !crate::marks::covers(shadow) {
+                "a view a marked draw declares and does not store through"
+            } else {
+                "the copy has no place in the marks' space"
+            };
+            deferred.unmarked_why.entry(key).or_insert_with(|| (why, crate::marks::program()));
+        }
         return;
     }
     if crate::marks::check() {
@@ -170,6 +187,56 @@ pub(super) fn declared(deferred: &mut Deferred, shadow: &Arc<crate::shadow::Shad
         let by = (key.0, crate::marks::program());
         if !deferred.marked_by.contains(&by) {
             deferred.marked_by.push(by);
+        }
+    }
+}
+
+/// With the census: the ranges read whole of one copy, by first byte, with the largest end up to
+/// each (to find those that touch a piece quickly).
+pub(super) struct Whys {
+    ranges: Vec<(usize, usize, &'static str, String)>,
+    reach: Vec<usize>,
+}
+
+impl Whys {
+    /// `unmarked.why` and `picked.written` of one copy.
+    pub(super) fn new(shadow: &Arc<crate::shadow::Shadow>, unmarked: &Unmarked, picked: &crate::picked::Ranges) -> Self {
+        let copy = Arc::as_ptr(shadow) as usize;
+        let mut ranges: Vec<(usize, usize, &'static str, String)> =
+            unmarked.why.iter().filter(|w| w.0 == copy).map(|w| (w.1, w.2, w.3, w.4.clone())).collect();
+        for (s, at, len) in &picked.written {
+            if Arc::as_ptr(s) as usize == copy {
+                ranges.push((*at, at + len, "written by a pass of ours (crate::picked)", String::new()));
+            }
+        }
+        ranges.sort_unstable();
+        ranges.dedup();
+        let mut top = 0;
+        let reach = ranges.iter().map(|r| { top = top.max(r.1); top }).collect();
+        Self { ranges, reach }
+    }
+}
+
+/// Counts, for the census, the pieces of `span` of `shadow` that `crate::marks::split` reads whole,
+/// by why: the range that touches the piece (of those, the first by why), else a piece more than
+/// one declared range lies in (`shared`).
+pub(super) fn census(shadow: &Arc<crate::shadow::Shadow>, span: &crate::shadow::CardSpan, whys: &Whys, shared: &[u32]) {
+    let start = shadow.span().0 as usize;
+    for i in 0..span.pieces {
+        let (lo, hi) = shadow.card_piece(span, i);
+        let (lo, hi) = (start + lo, start + hi);
+        let from = whys.reach.partition_point(|&r| r <= lo);
+        let hit = whys.ranges[from..]
+            .iter()
+            .take_while(|r| r.0 < hi)
+            .filter(|r| r.1 > lo)
+            .min_by_key(|r| (r.2, r.3.as_str()));
+        match hit {
+            Some(r) => crate::marks::count_whole(r.2, &r.3, shadow.id(), 1),
+            None if shared.binary_search(&(span.first + i)).is_ok() => {
+                crate::marks::count_whole("a piece more than one declared range of the copy lies in", "", shadow.id(), 1)
+            }
+            None => {}
         }
     }
 }

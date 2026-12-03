@@ -311,6 +311,30 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // `VICTORY_CB_ALIGN256=1` (off by default, read here once): the title's constant blocks start on
+    // 256 bytes (its allocator asked for 16), so a constant buffer view can read one where it lies
+    // (`VICTORY_TABLES_INPLACE`). Costs the padding in the title's chunks (see `victory_loader::cb_align`).
+    // `=1`: its seven callers that name 16; `=2`: its allocator, for every request of 16.
+    #[cfg(windows)]
+    #[cfg(windows)]
+    if execute && let Ok(mode) = std::env::var("VICTORY_CB_ALIGN256") {
+        use victory_loader::cb_align::{Patched, apply, apply_allocator, sites};
+        let size = image.info().size_of_image as usize;
+        match mode.trim() {
+            "1" => {
+                // SAFETY: the image stays mapped and nothing of it has run yet.
+                let done = unsafe { apply(image.base(), size, sites()) };
+                let patched = done.iter().filter(|d| **d == Patched::Done).count();
+                println!("constant blocks: {patched} of {} allocations of the title aligned to 256 bytes", sites().len());
+            }
+            "2" => {
+                // SAFETY: as above.
+                let done = unsafe { apply_allocator(image.base(), size) };
+                println!("constant blocks: the title's allocator gives 256 for 16: {done:?}");
+            }
+            _ => {}
+        }
+    }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots.
     #[cfg(windows)]

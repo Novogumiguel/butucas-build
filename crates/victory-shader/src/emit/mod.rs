@@ -139,7 +139,7 @@ pub use shader::{
     MEMORY_BASE_ARENA, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
     SLOT_ARENA, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_ADDRESSES,
     VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
-    USER_MARK_ORIGIN, USER_MARK_SLOT, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, index_tables, raw_views, set_index_tables, set_raw_views, set_view_heap_limit, view_heap_limit,
+    USER_MARK_ELEMENT, USER_MARK_ORIGIN, USER_MARK_SLOT, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, index_tables, raw_views, set_index_tables, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -934,6 +934,31 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// Part of the translation: the shader cache keys on it while it is on.
 pub fn store_marks() -> bool {
     lower::marks::asked()
+}
+
+/// `VICTORY_LOOP_LANE_EXIT` as read (0 off, 1, 2) and the loops that got the exit so far in this process.
+pub fn lane_exit() -> (u8, u64) {
+    (lower::loop_lane_exit_mode(), lower::LANE_EXIT_APPLIED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `VICTORY_STORE_MARKS_TYPED=1` (with the switch above): stores through typed buffer views
+/// (`buffer_store_format_*`) are marked too, by the element size the host gives
+/// ([`USER_MARK_ELEMENT`]); without it a program with one is left unmarked, as before. Off by
+/// default, read once; part of the translation (the shader cache keys on it).
+pub fn store_marks_typed() -> bool {
+    lower::marks::typed_asked()
+}
+
+/// Why the program this thread last translated with marks ([`translate`], [`emit_with_marks`]) is
+/// not marked, a class name; `None` when it is. Only for the census of what is left unmarked
+/// (`VICTORY_STORE_MARKS_CENSUS`, `victory translate`): the translation does not depend on it.
+pub fn marks_why() -> Option<&'static str> {
+    lower::marks::last_why()
+}
+
+/// Every class of store without a mark that program has (`marks_why` is the first of them).
+pub fn marks_why_all() -> Vec<&'static str> {
+    lower::marks::last_all()
 }
 
 /// [`emit`] as [`translate`] makes it with `VICTORY_STORE_MARKS=1` (the offline tools' census of

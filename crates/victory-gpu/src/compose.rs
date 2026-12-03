@@ -202,6 +202,15 @@ fn band(aspect: f32, width: u32, height: u32) -> Option<(u32, u32)> {
     Some(((width - band) / 2, band))
 }
 
+/// `VICTORY_PRESENT_LEAN=1` (off by default, read once, live with `VICTORY_AB` in ab builds): the
+/// black bars around a picture that does not fill the screen (`VICTORY_KEEP_ASPECT`, a 21:9 screen) are
+/// cleared alone, not the whole back buffer before the picture is drawn over most of it. The picture is the
+/// same: its rectangle is written whole by the composite's draw. Saves the clear's bytes of the
+/// picture's rectangle (about 3/4 of 3440x1440x4) a frame on the card; not measured live.
+fn lean_clear() -> bool {
+    crate::toggled_off!("VICTORY_PRESENT_LEAN")
+}
+
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
         let (vs, ps) = (
@@ -323,7 +332,31 @@ impl Composer {
             let rtv = host.rtv(Some(back), None);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             if (w, h) != (width, height) {
-                list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], None);
+                if lean_clear() {
+                    // The picture's rectangle is written whole by the draw below (no blending), so only the bars
+                    // around it need the black: up to four rectangles instead of the whole screen.
+                    let (w, h, x, y) = (w.min(width), h.min(height), x.min(width), y.min(height));
+                    let rect = |left: u32, top: u32, right: u32, bottom: u32| windows::Win32::Foundation::RECT {
+                        left: left as i32,
+                        top: top as i32,
+                        right: right as i32,
+                        bottom: bottom as i32,
+                    };
+                    let bars: Vec<_> = [
+                        rect(0, 0, x, height),
+                        rect(x + w, 0, width, height),
+                        rect(x, 0, x + w, y),
+                        rect(x, y + h, x + w, height),
+                    ]
+                    .into_iter()
+                    .filter(|r| r.right > r.left && r.bottom > r.top)
+                    .collect();
+                    if !bars.is_empty() {
+                        list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], Some(&bars));
+                    }
+                } else {
+                    list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], None);
+                }
             }
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);

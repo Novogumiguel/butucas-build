@@ -123,6 +123,7 @@ For a constant buffer in a table (the common case, `VICTORY_PORT_CBV` off):
 ### 5.3 A draw's tables (list thread)
 
 For each root table group of the draw's plan (`State::tables`):
+0. With `VICTORY_TABLES_INPLACE` a table with a CBV whose every constant can be read where it lies is not made afresh (`State::constants_inplace`, `constant_inplace`): the title's slot is made from its record (`HostHeap::mirror`, as a CBV of the host copy at the constant's address, or as the raw twin where the host has twins), the list refreshes the range (`shadow.refresh`) and notes it (`HostList::note_inplace`, `host/inplace_notes.rs`); the table goes through step 1's "other tables" path. Not in place (made afresh as before): a shader that picks slots by a computed number, a constant not on 256 bytes of its copy (no twins), not in title memory in place or a card copy, written over by the list before the draw. Counts: the `tables kept in place` line.
 1. Decide whether the table is made afresh: it has a CBV (`group.has_cbv`), or `needs_snapshot`. Other tables are not made afresh; their entries are brought up to date in place (`table_entry`, once per list epoch with `VICTORY_TABLE_ENTRY_ONCE`) and the draw uses the title's own slot numbers.
 2. Compute the table length n from the largest dword the shader reads and the slots picked through root constants (`group.indexed`). If n > `DYNAMIC` or the table runs past the title heap: warning `E-GPU-DRAW-FRESH-DESCRIPTOR-TABLE-EXCEEDS`, skipped.
 3. Key = (table address, n, hash of the records of the slots wanted). With `VICTORY_TABLE_NAMED` only the slots the shader reads are made (`group.named`, `table_reads`); a shader that computes its slot gets the whole range. With `VICTORY_TABLE_KEY_WANTED` the key hashes only those slots.
@@ -158,6 +159,8 @@ Read styles (`switch.rs`): "toggled!" is on unless the variable is `0`; "toggled
 | VICTORY_HEAP_SYNC_EARLY_BACKOFF | not set (off) | after an empty round the next early one waits 4 times as long | toggled_off, live in ab |
 | VICTORY_HEAP_SYNC_FIRST | not set (off) | begin the round before steps are planned | once (`switch::on`) |
 | VICTORY_SYNC_IN_PLACE | not set (off) | read changed pages in place, compare as read | toggled_off |
+| VICTORY_HEAP_WATCH | not set (off) | `sync_heaps` copies of a changed page only the records it compares, and not a page with no host slot; stats line "heap watch" | toggled_off |
+| VICTORY_HEAP_WATCH_ASK | not set (off), needs HEAP_WATCH | `sync_heaps` asks the watch only to the page that holds the last slot with a host counterpart | toggled_off |
 | VICTORY_SYNC_FINE | not set (off) | 2 pages / 64 records a job, not 8 / 256 | once, ab-pickable |
 | VICTORY_HEAPS_ON_CARD | 1 | the card waits for the round on a fence; the submitting thread goes on | toggled_off |
 | VICTORY_PORT_DESCRIPTORS (+_CHECK, _EVERY) | not set (off) | renderer port 2: marked slots instead of changed pages; fallback looks at 16 pages every 8 frames | once |
@@ -198,6 +201,8 @@ Read styles (`switch.rs`): "toggled!" is on unless the variable is `0`; "toggled
 | VICTORY_SCRATCH_POOL | not set (on) | lists share scratch chunks (256 KiB first chunk, 4 MiB after) | once |
 | VICTORY_SCRATCH_BAR_MB | 1024 | MB of scratch in card memory the CPU maps; 0 none | once |
 | VICTORY_SPARE_CHUNKS_WIDE | 1 | keep 512 MiB of spare chunks, not 128 | asked_for |
+| VICTORY_TABLES_INPLACE (+_CENSUS) | not set (off) | a table with constant buffers is the title's own, like one without: each constant buffer's view is made in the title's slot (the card reads the host copy where the bytes lie), the draw brings the range up to date; only where every constant lies in title memory in place or in a copy in the card's memory and, on a host without raw twins (this PC: views capped at 1,000,000), on 256 bytes. A write of the list over a noted constant after its draw has the recording translated anew without the switch (`list/thin.rs`, needs `THIN_VERIFY`). `_CENSUS=1`: the stats line without the switch, with the title's constant views by alignment | toggled_off; asked_for |
+| VICTORY_CB_ALIGN256 | not set (off; read once by the launcher program, `apps/victory/src/run.rs`) | the loader changes the title's seven constant block allocations to ask 256 bytes of alignment, not 16 (`victory_loader::cb_align`; sites are facts in the title folder), so a constant lies on 256 in its host copy and `VICTORY_TABLES_INPLACE` can keep its table; the padding (about 640 KB a frame) comes from the title's chunks | the stats line of `VICTORY_TABLES_INPLACE` (`on 256 bytes`, `not on 256 bytes`) |
 | VICTORY_PORT_CBV (+_PLACE, _CARD) | not set (off) | renderer port 5: shaders read constants as raw bytes; table CBVs of title memory read in place / in the card copy | once; PLACE and CARD toggled |
 | VICTORY_PORT_CONSTANTS | 0 | renderer port 1: the title's constants heap in place | once |
 | VICTORY_CARD_STEPS | 2 | 1: constant fills on the card; 2: and buffer copies | once |

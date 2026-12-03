@@ -862,6 +862,7 @@ pub(super) fn flight(s: Sending<'_>) -> Option<Flown> {
         (waits, parts, ops)
     };
     count(&ask, &waits, &parts, &s.calls, engines.iter().filter(|&&e| e == Engine::Compute).count());
+    crate::tally!("async_compute.split_submissions");
     Some(Flown { ops })
 }
 

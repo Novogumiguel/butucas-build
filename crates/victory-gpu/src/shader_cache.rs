@@ -115,6 +115,7 @@ fn build() -> [u8; 32] {
             "VICTORY_SCC_WAVE",
             "VICTORY_LANE_SPLIT",
             "VICTORY_PAIRED_LANES",
+            "VICTORY_LEGACY_MUL_PLAIN",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -192,6 +193,11 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::store_marks() {
             bytes.extend_from_slice(b"VICTORY_STORE_MARKS=1");
             bytes.push(0);
+            // (Typed stores marked too: other translations.)
+            if victory_shader::emit::store_marks_typed() {
+                bytes.extend_from_slice(b"VICTORY_STORE_MARKS_TYPED=1");
+                bytes.push(0);
+            }
         }
         bytes
     });

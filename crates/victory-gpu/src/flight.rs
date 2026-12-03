@@ -1,0 +1,1366 @@
+//! The flight recorder: what every part of the layer did, from one run of the
+//! release build, with no A/B and no diagnostics build. On by default;
+//! `VICTORY_FLIGHT=0` switches it off (read once; with `VICTORY_AB` it can be A/B'd in a run).
+//!
+//! It keeps four things:
+//! 1. A ring of binary events a thread, the last seconds of the run:
+//!    spans of ours ([`crate::timeline::span`] sites, those that took 5 us or
+//!    more), a mark at each present, and the card's own time of each
+//!    submission. Each ring has one writer (its thread), so a write is a
+//!    clock read ('rdtsc'), a few stores and one release store of the head:
+//!    no lock, no allocation, no atomic read-modify-write. 32 bytes an event,
+//!    32,768 events a thread, 32 threads at most: 32 MiB at the most, made
+//!    when a thread records its first event.
+//! 2. The card's time: every submission is wrapped by two timestamps the card
+//!    writes into memory the PC reads (`host/stamps.rs`); they are read in a batch
+//!    at each present, never by waiting.
+//! 3. Counters of what a switch did ([`tally!`]), and the registry of the
+//!    switches read through the `toggled!` family of macros with the value each
+//!    came out as.
+//! 4. A line a second (target `victory_gpu::flight`) with the frame rate, the card
+//!    ms a frame by kind, the counters that moved, and the dumps: the rings
+//!    written as a Chrome/Perfetto trace in the run's folder on a freeze, a
+//!    crash, the F10 key and at exit (`scripts/flight/summary.py` reads one).
+//!
+//! Where the bytes are: the rings are PC memory written by the thread that
+//! owns them and read only when a dump is made. Nothing here moves a byte of
+//! the title's or touches the card's queue but the timestamp lists.
+//! The ring is allowed to be torn at the one slot its writer is on while a
+//! dump copies it; events a lap behind the head are dropped.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+/// `VICTORY_FLIGHT_CARD` (on unless 0, read once; live with `VICTORY_AB`): the
+/// timestamp lists around each submission. Off, the card's time is not read
+/// ("card ? ms") and the submissions carry no extra list.
+pub(crate) fn card_on() -> bool {
+    crate::toggled!("VICTORY_FLIGHT_CARD")
+}
+
+/// Whether the recorder runs (`VICTORY_FLIGHT`, on unless it is `0`).
+#[inline(always)]
+pub(crate) fn on() -> bool {
+    crate::toggled!("VICTORY_FLIGHT")
+}
+
+/// The processor's time-stamp counter: the recorder's clock (7 ns; the
+/// performance counter takes 20 to 25). It is made seconds by [`hz`].
+#[inline(always)]
+pub(crate) fn now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: the instruction exists on every x86-64 processor.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        qpc()
+    }
+}
+
+fn qpc() -> u64 {
+    let mut ticks = 0;
+    // SAFETY: a valid out pointer.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut ticks) };
+    ticks as u64
+}
+
+fn qpc_frequency() -> u64 {
+    static F: OnceLock<u64> = OnceLock::new();
+    *F.get_or_init(|| {
+        let mut f = 0;
+        // SAFETY: a valid out pointer.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut f) };
+        f.max(1) as u64
+    })
+}
+
+struct Start {
+    tsc: u64,
+    at: Instant,
+}
+
+fn start() -> &'static Start {
+    static START: OnceLock<Start> = OnceLock::new();
+    START.get_or_init(|| Start {
+        tsc: now(),
+        at: Instant::now(),
+    })
+}
+
+/// Ticks of [`now`] a second, from the time since the first event: more exact
+/// the longer the run (a run shorter than 50 ms waits for it).
+pub(crate) fn hz() -> f64 {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        qpc_frequency() as f64
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let s = start();
+        let mut elapsed = s.at.elapsed().as_secs_f64();
+        if elapsed < 0.05 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            elapsed = s.at.elapsed().as_secs_f64();
+        }
+        (now().wrapping_sub(s.tsc)) as f64 / elapsed
+    }
+}
+
+/// Spans shorter than this many ticks are not kept (5 us; set at the first
+/// present, from [`hz`]).
+static MIN_TICKS: AtomicU64 = AtomicU64::new(10_000);
+
+/// A performance-counter reading as a reading of [`now`].
+pub(crate) fn from_qpc(q: u64) -> u64 {
+    let (qn, tn) = (qpc(), now());
+    let back = qn.saturating_sub(q) as f64 / qpc_frequency() as f64 * hz();
+    tn.saturating_sub(back as u64)
+}
+
+// --- the rings ---------------------------------------------------------------
+
+/// What an event is.
+const SPAN: u32 = 0;
+const MARK: u32 = 1;
+const CARD: u32 = 2;
+
+/// 32 bytes: the begin (ticks), the name ([`crate::freeze::pack`]), one argument,
+/// the length in 16-tick units and the kind.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Ev {
+    t0: u64,
+    name: u64,
+    a: u64,
+    dt: u32,
+    kind: u32,
+}
+const _: () = assert!(size_of::<Ev>() == 32);
+
+/// Seconds before the newest event that a dump keeps.
+const KEPT_SECONDS: f64 = 20.0;
+
+const RING_LEN: usize = 1 << 15;
+const MAX_RINGS: usize = 32;
+
+struct Ring {
+    buf: *mut Ev,
+    /// Events ever written; only the owner stores it.
+    head: AtomicU64,
+    tid: AtomicU32,
+    /// Spans that were too short to keep, counted by the owner (for the cost line).
+    short: AtomicU64,
+    /// A thread owns it (a finished thread's ring is taken by a new one).
+    live: AtomicBool,
+    name: Mutex<String>,
+}
+
+// SAFETY: one writer; readers copy events racily and discard what a lap of
+// the writer may have touched (`snapshot`).
+unsafe impl Send for Ring {}
+// SAFETY: as above.
+unsafe impl Sync for Ring {}
+
+impl Ring {
+    fn make(tid: u32, name: String) -> &'static Ring {
+        let layout = std::alloc::Layout::array::<Ev>(RING_LEN).expect("a small array");
+        // SAFETY: not of no size; zeroed events are valid ones (t0 0: empty).
+        let buf = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Ev>();
+        assert!(!buf.is_null(), "no memory for a flight ring");
+        Box::leak(Box::new(Ring {
+            buf,
+            head: AtomicU64::new(0),
+            tid: AtomicU32::new(tid),
+            short: AtomicU64::new(0),
+            live: AtomicBool::new(true),
+            name: Mutex::new(name),
+        }))
+    }
+
+    #[inline(always)]
+    fn push(&self, ev: Ev) {
+        let h = self.head.load(Relaxed);
+        // SAFETY: inside the buffer; this thread is the only writer.
+        unsafe { self.buf.add(h as usize & (RING_LEN - 1)).write_volatile(ev) };
+        self.head.store(h + 1, Release);
+    }
+
+    /// The events that ended at or after `since`, oldest first (the last second or so: the ring is
+    /// walked back from its head and left where the events are older).
+    fn recent(&self, since: u64) -> Vec<Ev> {
+        let h1 = self.head.load(Acquire);
+        let floor = h1.saturating_sub(RING_LEN as u64);
+        let mut out = Vec::new();
+        let mut i = h1;
+        while i > floor {
+            i -= 1;
+            // SAFETY: inside the buffer; a racy copy of plain bytes.
+            let e = unsafe { self.buf.add(i as usize & (RING_LEN - 1)).read_volatile() };
+            if e.t0 == 0 || e.t0 + (u64::from(e.dt) << 4) < since {
+                break;
+            }
+            out.push(e);
+        }
+        // Those the writer may have overwritten meanwhile are the oldest, last in `out`.
+        let valid = h1
+            - self
+                .head
+                .load(Acquire)
+                .saturating_sub(RING_LEN as u64)
+                .max(floor);
+        out.truncate(valid as usize);
+        out.reverse();
+        out
+    }
+
+    /// The events still in the ring, oldest first.
+    fn snapshot(&self) -> Vec<Ev> {
+        let h1 = self.head.load(Acquire);
+        let from = h1.saturating_sub(RING_LEN as u64);
+        let mut out = Vec::with_capacity((h1 - from) as usize);
+        for i in from..h1 {
+            // SAFETY: inside the buffer; a racy copy of plain bytes.
+            out.push(unsafe { self.buf.add(i as usize & (RING_LEN - 1)).read_volatile() });
+        }
+        // What the writer may have overwritten while it was copied.
+        let h2 = self.head.load(Acquire);
+        let lapped = h2.saturating_sub(RING_LEN as u64).saturating_sub(from) as usize;
+        out.drain(..lapped.min(out.len()));
+        out.retain(|e| e.t0 != 0);
+        out
+    }
+}
+
+static RINGS: [AtomicPtr<Ring>; MAX_RINGS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_RINGS];
+
+/// The ring of this thread, and whether it has none to be had.
+struct Mine {
+    ring: Cell<*const Ring>,
+    full: Cell<bool>,
+}
+
+impl Drop for Mine {
+    fn drop(&mut self) {
+        // SAFETY: rings are never freed.
+        if let Some(r) = unsafe { self.ring.get().as_ref() } {
+            r.live.store(false, Release);
+        }
+    }
+}
+
+thread_local! {
+    static MINE: Mine = const { Mine { ring: Cell::new(std::ptr::null()), full: Cell::new(false) } };
+}
+
+#[cold]
+fn register(mine: &Mine) -> *const Ring {
+    start();
+    let tid = thread_id();
+    let current = std::thread::current();
+    let name = current
+        .name()
+        .map_or_else(|| format!("thread {tid}"), str::to_owned);
+    for slot in &RINGS {
+        let p = slot.load(Acquire);
+        if p.is_null() {
+            let ring = Ring::make(tid, name.clone());
+            if slot
+                .compare_exchange(
+                    std::ptr::null_mut(),
+                    std::ptr::from_ref(ring).cast_mut(),
+                    Release,
+                    Acquire,
+                )
+                .is_ok()
+            {
+                mine.ring.set(ring);
+                return ring;
+            }
+            // Another thread took the slot; the ring made is let be (rare, 1 MiB of address space).
+            continue;
+        }
+        // SAFETY: rings are never freed.
+        let r = unsafe { &*p };
+        if r.live
+            .compare_exchange(false, true, Acquire, Relaxed)
+            .is_ok()
+        {
+            r.head.store(0, Release);
+            r.tid.store(tid, Relaxed);
+            *r.name.lock().unwrap_or_else(|e| e.into_inner()) = name;
+            mine.ring.set(r);
+            return r;
+        }
+    }
+    mine.full.set(true);
+    std::ptr::null()
+}
+
+fn thread_id() -> u32 {
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+#[inline(always)]
+fn put(name: &'static str, t0: u64, dt_ticks: u64, a: u64, kind: u32) {
+    let ev = Ev {
+        t0,
+        name: crate::freeze::pack(name),
+        a,
+        dt: (dt_ticks >> 4).min(u64::from(u32::MAX)) as u32,
+        kind,
+    };
+    let _ = MINE.try_with(|m| {
+        let mut r = m.ring.get();
+        if r.is_null() {
+            if m.full.get() {
+                return;
+            }
+            r = register(m);
+            if r.is_null() {
+                return;
+            }
+        }
+        // SAFETY: rings are never freed.
+        unsafe { (*r).push(ev) };
+    });
+}
+
+/// A span of ours began: the stamp to hand to [`span_end`] (0: not recorded).
+#[inline(always)]
+pub(crate) fn span_begin() -> u64 {
+    if on() { now() } else { 0 }
+}
+
+/// A span too short to keep: counted in its thread's ring (one thread writes it).
+#[inline(always)]
+fn count_short() {
+    let _ = MINE.try_with(|m| {
+        // SAFETY: rings are never freed.
+        if let Some(r) = unsafe { m.ring.get().as_ref() } {
+            r.short.store(r.short.load(Relaxed) + 1, Relaxed);
+        }
+    });
+}
+
+/// The span `name` that began at `began` ends now.
+#[inline(always)]
+pub(crate) fn span_end(name: &'static str, began: u64) {
+    if began != 0 {
+        let t = now();
+        let dt = t.wrapping_sub(began);
+        if dt >= MIN_TICKS.load(Relaxed) {
+            put(name, began, dt, 0, SPAN);
+        } else {
+            count_short();
+        }
+    }
+}
+
+/// Lists went to the card: the sending that began at `t0` ([`now`]) ends now, behind them the
+/// fence value `fence`.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn sent(t0: u64, fence: u64, _stamp: Option<usize>, compute: bool) {
+    if on() && t0 != 0 {
+        let t = now();
+        put(
+            if compute {
+                "ExecuteCommandLists (title compute queue)"
+            } else {
+                "ExecuteCommandLists"
+            },
+            t0,
+            t.wrapping_sub(t0),
+            fence,
+            SPAN,
+        );
+        SUBMITTED.fetch_add(1, Relaxed);
+        if let Some(s) = _stamp {
+            note_sent(s);
+        }
+    }
+}
+
+/// When the lists of the submission at each stamp slot were sent ([`now`]).
+static SENT: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+/// The lists of the submission with the stamps at `slot` were just sent.
+pub(crate) fn note_sent(slot: usize) {
+    SENT[slot % SENT.len()].store(now(), Relaxed);
+}
+
+/// Presents so far, and the frames whose submissions carry stamps: one in `VICTORY_FLIGHT_CARD_EVERY`
+/// (4 without it; 1 is every frame). Each stamp list costs the thread that sends 7 to 15 us of CPU
+/// (`stamps::cost::stamps_cost`: +10 to +23 us for two lists, +15 us for one, a noisy figure), a frame
+/// has about 10 submissions: every frame would be 0.1 ms or more, one in four 0.025.
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static SAMPLED: AtomicU64 = AtomicU64::new(0);
+
+fn card_every() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_FLIGHT_CARD_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4)
+            .max(1)
+    })
+}
+
+/// Whether the submissions of the frame now going carry stamps.
+pub(crate) fn card_sample() -> bool {
+    PRESENTS.load(Relaxed).is_multiple_of(card_every())
+}
+
+static SUBMITTED: AtomicU64 = AtomicU64::new(0);
+
+// --- the card ------------------------------------------------------------------
+
+/// Pseudo threads of the trace: the card's submissions by kind.
+const CARD_TID: [u32; 2] = [0x7fff_0001, 0x7fff_0002];
+const CARD_NAME: [&str; 2] = [
+    "card: our submissions",
+    "card: title compute-queue submissions",
+];
+
+fn card_ring(compute: bool) -> &'static Ring {
+    CARD_MADE[usize::from(compute)].get_or_init(|| {
+        Ring::make(
+            CARD_TID[usize::from(compute)],
+            CARD_NAME[usize::from(compute)].to_owned(),
+        )
+    })
+}
+
+/// The two pseudo rings, once made.
+static CARD_MADE: [OnceLock<&'static Ring>; 2] = [OnceLock::new(), OnceLock::new()];
+
+/// The kinds of what the card ran, by the stamp behind it (`host/stamps.rs`): what is in the window of
+/// a stamp is what was sent on its queue since the stamp before (the direct queue runs in order), so
+/// every kind of send on the direct queue carries its own stamp and what is left between them is
+/// idle time. The title's submissions hold the title's lists with our compares and copies and, in a
+/// frame, DLSS (see [`DLSS_NS`]); the compute queue's overlap the direct ones.
+pub(crate) const K_TITLE: u8 = 0;
+pub(crate) const K_COMPUTE: u8 = 1;
+/// A submission of lists of ours alone: the present's composite (and the panel, the menu), settled
+/// copies and the like (`Host::execute`, `execute_own`).
+pub(crate) const K_OWN: u8 = 2;
+/// The send of the host copies in the card's memory: the compare and the copies a submission is
+/// prepared with, when they go as a submission of their own (`card_before`).
+pub(crate) const K_SENDS: u8 = 3;
+/// The relay's fetch of what shaders wrote, back to PC memory (`relay_card_back`, `card_back`).
+pub(crate) const K_FETCH: u8 = 4;
+pub(crate) const KINDS: usize = 5;
+const KIND_LABEL: [&str; KINDS] = ["title lists", "title compute queue", "own lists (present)", "our sends", "fetch"];
+const KIND_EVENT: [&str; KINDS] = ["submission", "title compute submission", "own submission", "our sends", "fetch"];
+
+/// Sums of the card's time since the last line (ticks of [`now`]) by kind ([`K_TITLE`] on), then
+/// the idle time between submissions of the direct queue, the longest
+/// submission, submissions counted, and stamps lost.
+static CARD_TICKS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+/// What the card ran inside lists of ours or the title's, by marks in the list (`stamps::Probe`): the
+/// stretches between marks, by label. DLSS (inside a title list), then the list that sends the host
+/// copies (all of it, its copies, its gather and pair passes, its hash passes), then the present's
+/// list (the composite, the rest). Parts of [`K_TITLE`], [`K_SENDS`] and [`K_OWN`] and not added to them: what
+/// a kind has more than its parts is waits before the list (fences) and the drain between lists.
+pub(crate) const P_DLSS: u8 = 0;
+pub(crate) const P_SEND_COPIES: u8 = 1;
+pub(crate) const P_SEND_PASSES: u8 = 2;
+pub(crate) const P_SEND_HASHES: u8 = 3;
+pub(crate) const P_PRESENT_COMPOSE: u8 = 4;
+pub(crate) const P_PRESENT_REST: u8 = 5;
+const PARTS: usize = 6;
+static PART_NS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+static PART_N: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+
+/// A stretch of `ns` on the card was labelled `label`.
+pub(crate) fn part(label: u8, ns: u64) {
+    let at = usize::from(label).min(PARTS - 1);
+    PART_NS[at].fetch_add(ns, Relaxed);
+    PART_N[at].fetch_add(1, Relaxed);
+}
+static CARD_IDLE: AtomicU64 = AtomicU64::new(0);
+static CARD_LONGEST: AtomicU64 = AtomicU64::new(0);
+static CARD_SUBS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CARD_LOST: AtomicU64 = AtomicU64::new(0);
+static CARD_LAST_END: AtomicU64 = AtomicU64::new(0);
+
+/// A submission ran on the card from `from` to `to` (performance counter), the
+/// `slot`th of the stamps. Called by the one thread that reads them
+/// (`host/stamps.rs` `resolve`).
+pub(crate) fn card(kind: u8, from: Option<u64>, to: u64, slot: u64) {
+    if !on() {
+        return;
+    }
+    let compute = kind == K_COMPUTE;
+    let t1 = from_qpc(to);
+    // The start: the stamp ahead if there is one, else the moment the lists were sent or the end of the
+    // submission before, whichever is later (the card runs a queue's work in order).
+    let sent = SENT[slot as usize % SENT.len()].load(Relaxed);
+    let last = CARD_LAST_END.load(Relaxed);
+    let t0 = from
+        .map_or_else(|| if compute { sent } else { sent.max(last) }, from_qpc)
+        .min(t1);
+    let dt = t1.saturating_sub(t0);
+    CARD_TICKS[usize::from(kind).min(KINDS - 1)].fetch_add(dt, Relaxed);
+    CARD_SUBS.fetch_add(1, Relaxed);
+    CARD_LONGEST.fetch_max(dt, Relaxed);
+    if !compute {
+        CARD_LAST_END.store(t1, Relaxed);
+        // (A gap over 25 ms is the frames between two stamped ones, not idle time.)
+        if last != 0 && t0 > last && (t0 - last) as f64 / hz_cached() < 0.025 {
+            CARD_IDLE.fetch_add(t0 - last, Relaxed);
+        }
+    }
+    let ring = card_ring(compute);
+    ring.push(Ev {
+        t0,
+        name: crate::freeze::pack(KIND_EVENT[usize::from(kind).min(KINDS - 1)]),
+        a: slot,
+        dt: (dt >> 4).min(u64::from(u32::MAX)) as u32,
+        kind: CARD,
+    });
+}
+
+// --- counters and the switches ---------------------------------------------------
+
+/// A count of something a switch did, and what it did it to (bytes, say):
+/// one per site, made by [`tally!`]. Listed on its first use; a line a second
+/// says those that moved.
+pub struct Counter {
+    name: &'static str,
+    n: AtomicU64,
+    sum: AtomicU64,
+    last: [AtomicU64; 2],
+    listed: AtomicBool,
+}
+
+static COUNTERS: Mutex<Vec<&'static Counter>> = Mutex::new(Vec::new());
+
+impl Counter {
+    pub const fn new(name: &'static str) -> Counter {
+        Counter {
+            name,
+            n: AtomicU64::new(0),
+            sum: AtomicU64::new(0),
+            last: [const { AtomicU64::new(0) }; 2],
+            listed: AtomicBool::new(false),
+        }
+    }
+
+    /// One more, of `sum` (bytes, microseconds: the name says which).
+    #[inline]
+    pub fn add(&'static self, sum: u64) {
+        if !on() {
+            return;
+        }
+        self.n.fetch_add(1, Relaxed);
+        if sum != 0 {
+            self.sum.fetch_add(sum, Relaxed);
+        }
+        if !self.listed.load(Relaxed) && !self.listed.swap(true, Relaxed) {
+            COUNTERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self);
+        }
+    }
+}
+
+/// `tally!("switch.what")` counts one more of what a switch did at this place;
+/// `tally!("switch.what", bytes)` also adds an amount to it. Give the unit in the
+/// name (`native_r2.bytes`). Not for a place that runs per draw: it is a shared
+/// atomic; count there into a local and tally once a list.
+#[macro_export]
+macro_rules! tally {
+    ($name:literal) => {
+        $crate::tally!($name, 0)
+    };
+    ($name:literal, $sum:expr) => {{
+        static COUNTER: $crate::flight::Counter = $crate::flight::Counter::new($name);
+        COUNTER.add(($sum) as u64);
+    }};
+}
+
+/// The switches the `toggled!` family read, and what each came out as.
+static SWITCHES: Mutex<Vec<(&'static str, &'static str)>> = Mutex::new(Vec::new());
+
+/// A switch was read (once a site) and came out `shown` (`on`, `off` or
+/// `ab`: decided while the title runs, by `VICTORY_AB`).
+pub(crate) fn read(name: &'static str, shown: &'static str) {
+    let mut s = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.iter().any(|(n, v)| *n == name && *v == shown) {
+        s.push((name, shown));
+    }
+}
+
+/// `VICTORY_*` variables set in this process, as `NAME=value` (values cut at 80).
+fn env_set() -> Vec<String> {
+    let mut v: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, val)| {
+            let k = k.to_string_lossy().into_owned();
+            let secret = ["TOKEN", "SECRET", "PASSWORD"]
+                .iter()
+                .any(|s| k.contains(s));
+            (k.starts_with("VICTORY_") && !secret).then(|| {
+                let val = val.to_string_lossy();
+                format!("{k}={}", val.chars().take(80).collect::<String>())
+            })
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn switches_text() -> String {
+    let mut s: Vec<(&str, &str)> = SWITCHES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    s.sort();
+    s.iter()
+        .map(|(n, v)| format!("{n}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// --- the line a second -----------------------------------------------------------------
+
+struct Sec {
+    at_us: f64,
+    secs: f64,
+    frames: u64,
+    busy_ms: [f64; 2],
+    /// The card's ms a frame by kind ([`K_TITLE`] on), and DLSS's of the title lists'.
+    kinds_ms: [f64; KINDS],
+    dlss_ms: f64,
+    idle_ms: f64,
+    subs: f64,
+    longest_ms: f64,
+    lost: u64,
+    events: f64,
+    counters: Vec<(&'static str, u64, u64)>,
+}
+
+struct State {
+    last: u64,
+    last_events: u64,
+    last_submitted: u64,
+    last_lane: u64,
+    frames: u64,
+    history: VecDeque<Sec>,
+    presents: u64,
+    key_down: bool,
+    stamps_started: bool,
+    last_short: u64,
+    dump_next: usize,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    last: 0,
+    last_events: 0,
+    last_submitted: 0,
+    last_lane: 0,
+    frames: 0,
+    history: VecDeque::new(),
+    presents: 0,
+    key_down: false,
+    stamps_started: false,
+    last_short: 0,
+    dump_next: 0,
+});
+
+/// Seconds of lines kept for a dump.
+const HISTORY: usize = 600;
+
+/// Costs the cost line multiplies by, in nanoseconds (microbench `the_record_path_costs_little` and
+/// `stamps::cost::stamps_cost`, this PC, `quick` profile): a span too short to keep, the extra of a
+/// span that is kept, and the CPU of a submission's stamps (two lists in the call, the slot, the read).
+const SHORT_NS: f64 = 14.0;
+const KEPT_NS: f64 = 21.0;
+const STAMP_NS: f64 = 10_000.0 / 4.0;
+
+fn total_short() -> u64 {
+    RINGS
+        .iter()
+        .map(|r| {
+            // SAFETY: rings are never freed.
+            unsafe { r.load(Acquire).as_ref() }.map_or(0, |r| r.short.load(Relaxed))
+        })
+        .sum()
+}
+
+/// `VICTORY_FLIGHT_DUMP_AT=<s>[,<s>..]`: the rings are written (reason `at`) when the run is that many
+/// seconds old (from the recorder's first event, near the process's start). For a run the capture scripts
+/// end without a normal exit; `capture.sh` sets it to the middle of the measure window.
+fn dump_at() -> &'static [f64] {
+    static AT: OnceLock<Vec<f64>> = OnceLock::new();
+    AT.get_or_init(|| {
+        let mut v: Vec<f64> = std::env::var("VICTORY_FLIGHT_DUMP_AT")
+            .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+            .unwrap_or_default();
+        v.sort_by(f64::total_cmp);
+        v
+    })
+}
+
+fn total_events() -> u64 {
+    RINGS
+        .iter()
+        .map(|r| {
+            // SAFETY: rings are never freed.
+            unsafe { r.load(Acquire).as_ref() }.map_or(0, |r| r.head.load(Relaxed))
+        })
+        .sum()
+}
+
+/// A frame was presented (the host's frame counter). Marks it in the
+/// presenting thread's ring, reads the card's stamps, and once a second says
+/// what the last second held.
+pub(crate) fn presented() {
+    if !on() {
+        return;
+    }
+    let t = now();
+    put("present", t, 0, 0, MARK);
+    if card_sample() {
+        SAMPLED.fetch_add(1, Relaxed);
+    }
+    PRESENTS.fetch_add(1, Relaxed);
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.presents += 1;
+    st.frames += 1;
+    if st.presents == 1 {
+        MIN_TICKS.store((hz() * 5e-6) as u64, Relaxed);
+        st.last = t;
+        // Switches read by crates that cannot call the registry.
+        let lane = victory_shader::emit::lane_exit().0;
+        read(
+            "VICTORY_LOOP_LANE_EXIT",
+            ["off", "1", "2"][usize::from(lane.min(2))],
+        );
+        read(
+            "VICTORY_STORE_MARKS",
+            if victory_shader::emit::store_marks() {
+                "on"
+            } else {
+                "off"
+            },
+        );
+        read(
+            "VICTORY_NATIVE_RING",
+            match std::env::var("VICTORY_NATIVE_RING").as_deref() {
+                Err(_) | Ok("0") => "off",
+                Ok("1") => "1",
+                Ok("2") => "2",
+                Ok(_) => "on",
+            },
+        );
+        tracing::info!(target: "victory_gpu::flight", "flight recorder on (VICTORY_FLIGHT=0 switches it off; F10 writes a trace); VICTORY variables set in this process: {}", env_set().join(" "));
+    }
+    if !st.stamps_started && st.presents >= 120 && crate::host::stamps::host_ready() {
+        st.stamps_started = true;
+        // Made off the title's threads: some hundreds of small lists.
+        let _ = std::thread::Builder::new()
+            .name("victory-flight-init".into())
+            .spawn(crate::host::stamps::timeline_ready);
+    }
+    crate::host::stamps::resolve();
+    if st.presents.is_multiple_of(8) {
+        // SAFETY: a plain query of the key's state.
+        let down = unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F10,
+            ))
+        } < 0;
+        if down && !st.key_down {
+            dump_async("key");
+        }
+        st.key_down = down;
+    }
+    let hz = hz_cached();
+    if let Some(&at) = dump_at().get(st.dump_next)
+        && t.wrapping_sub(start().tsc) as f64 / hz >= at
+    {
+        st.dump_next += 1;
+        dump_async("at");
+    }
+    let since = t.wrapping_sub(st.last);
+    if (since as f64) < hz {
+        return;
+    }
+    let secs = since as f64 / hz;
+    let frames = std::mem::take(&mut st.frames).max(1);
+    let f = frames as f64;
+    let window_from = st.last;
+    st.last = t;
+    let ms = |ticks: u64| ticks as f64 / hz * 1e3;
+    // (The card's figures are over the frames that were stamped.)
+    let sampled = SAMPLED.swap(0, Relaxed).max(1) as f64;
+    let kinds = std::array::from_fn::<f64, KINDS, _>(|k| ms(CARD_TICKS[k].swap(0, Relaxed)) / sampled);
+    // (Direct queue: all but the compute queue's, which overlaps it.)
+    let busy = [kinds.iter().enumerate().filter(|&(k, _)| k != usize::from(K_COMPUTE)).map(|(_, v)| v).sum::<f64>(), kinds[usize::from(K_COMPUTE)]];
+    let parts = std::array::from_fn::<f64, PARTS, _>(|k| PART_NS[k].swap(0, Relaxed) as f64 / 1e6 / sampled);
+    let dlss_n = PART_N[usize::from(P_DLSS)].swap(0, Relaxed);
+    PART_N.iter().for_each(|n| n.store(0, Relaxed));
+    let dlss_ms = parts[usize::from(P_DLSS)];
+    let idle = ms(CARD_IDLE.swap(0, Relaxed)) / sampled;
+    let subs = CARD_SUBS.swap(0, Relaxed) as f64 / sampled;
+    let longest = ms(CARD_LONGEST.swap(0, Relaxed));
+    let lost = CARD_LOST.swap(0, Relaxed);
+    let events_now = total_events();
+    let events = events_now.saturating_sub(st.last_events) as f64 / f;
+    st.last_events = events_now;
+    let submitted = SUBMITTED.load(Relaxed);
+    let sent = (submitted - st.last_submitted) as f64 / f;
+    let short_now = total_short();
+    let short = short_now.saturating_sub(st.last_short) as f64 / f;
+    st.last_short = short_now;
+    // What the recorder cost the CPU a frame: the spans at the microbench's costs
+    // (`the_record_path_costs_little`) and the card's stamps at theirs.
+    let cost_ms = (short * SHORT_NS + events * KEPT_NS + sent * STAMP_NS) / 1e6;
+    st.last_submitted = submitted;
+    let mut moved = Vec::new();
+    for c in COUNTERS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let (n, s) = (c.n.load(Relaxed), c.sum.load(Relaxed));
+        let (dn, ds) = (
+            n - c.last[0].swap(n, Relaxed),
+            s - c.last[1].swap(s, Relaxed),
+        );
+        if dn != 0 || ds != 0 {
+            moved.push((c.name, dn, ds));
+        }
+    }
+    let lane = victory_shader::emit::lane_exit().1;
+    if lane != st.last_lane {
+        moved.push(("loop_lane_exit.loops", lane - st.last_lane, 0));
+        st.last_lane = lane;
+    }
+    let card = if subs > 0.0 {
+        format!(
+            "card {:.2} ms/frame ({:.1} submissions: {}), of which DLSS {dlss_ms:.2} ms ({dlss_n} timed) inside the title lists; in the list of our sends {:.2} ms (copies {:.2}, gather and pairs {:.2}, hashes {:.2}; the rest of its kind is waits before it and drains), in the present's list {:.2} ms (composite {:.2}, rest {:.2}); {idle:.2} ms/frame idle between sends, longest {longest:.2} ms, {lost} stamps lost",
+            busy[0] + busy[1],
+            subs,
+            kinds
+                .iter()
+                .zip(KIND_LABEL)
+                .map(|(v, name)| format!("{name} {v:.2} ms"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            parts[1] + parts[2] + parts[3],
+            parts[1],
+            parts[2],
+            parts[3],
+            parts[4] + parts[5],
+            parts[4],
+            parts[5],
+        )
+    } else {
+        "card ? ms (no stamps read yet)".to_owned()
+    };
+    let counters = moved
+        .iter()
+        .map(|(n, dn, ds)| {
+            if *ds != 0 {
+                format!("{n}={dn}/{ds}")
+            } else {
+                format!("{n}={dn}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    tracing::info!(
+        target: "victory_gpu::flight",
+        "flight: {:.1} fps over {secs:.1} s; {card}; {sent:.1} sends, {events:.0} events kept and {short:.0} spans too short to keep a frame; recorder about {cost_ms:.3} ms/frame of CPU{}{}",
+        f / secs,
+        if counters.is_empty() { "" } else { "; counters/sum: " },
+        counters,
+    );
+    if st.presents / 60 % 20 == 1 && st.presents < 60 * 90 {
+        // Once the run has read most of its switches (the first minutes).
+        tracing::info!(target: "victory_gpu::flight", "flight: switches read so far: {}", switches_text());
+    }
+    // The long pole of the slowest frame of the second, worked out beside the title (below).
+    let _ = pole_worker().send((window_from, t));
+    if st.history.len() == HISTORY {
+        st.history.pop_front();
+    }
+    st.history.push_back(Sec {
+        at_us: t.wrapping_sub(start().tsc) as f64 / hz * 1e6,
+        secs,
+        frames,
+        busy_ms: busy,
+        kinds_ms: kinds,
+        dlss_ms,
+        idle_ms: idle,
+        subs,
+        longest_ms: longest,
+        lost,
+        events,
+        counters: moved,
+    });
+}
+
+fn hz_cached() -> f64 {
+    static HZ: AtomicU64 = AtomicU64::new(0);
+    let v = HZ.load(Relaxed);
+    if v != 0 {
+        return f64::from_bits(v);
+    }
+    let h = hz();
+    HZ.store(h.to_bits(), Relaxed);
+    h
+}
+
+// --- dumps ---------------------------------------------------------------------------------
+
+fn run_log() -> Option<&'static PathBuf> {
+    static LOG: OnceLock<Option<PathBuf>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        std::env::var_os("VICTORY_LOG_FILE")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_ref()
+}
+
+/// Where a dump for `reason` goes: beside the run's log (`flight-<run>-<reason>.json`), or
+/// in the folder of the executable.
+fn dump_path(reason: &str) -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = run_log()
+        .and_then(|l| l.parent().map(Path::to_path_buf))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(Path::to_path_buf))
+        })
+        .unwrap_or_default();
+    let stem = run_log().and_then(|l| l.file_stem()).map_or_else(
+        || format!("{}", std::process::id()),
+        |s| s.to_string_lossy().replacen("play-", "", 1),
+    );
+    dir.join(format!(
+        "flight-{stem}-{reason}-{}.json",
+        N.fetch_add(1, Relaxed)
+    ))
+}
+
+/// Writes the rings as a trace in the run's folder, on another thread
+/// (not the caller's: a freeze or a present).
+pub(crate) fn dump_async(reason: &'static str) {
+    if !on() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("victory-flight-dump".into()).spawn(move || {
+        let path = dump_path(reason);
+        match dump_to(&path, reason) {
+            Ok(n) => tracing::info!(target: "victory_gpu::flight", "flight recorder: {n} events written to {} ({reason})", path.display()),
+            Err(e) => tracing::info!(target: "victory_gpu::flight", "flight recorder: {} not written: {e}", path.display()),
+        }
+    });
+}
+
+/// Writes the rings as a trace here and now (exit, crash).
+pub fn dump_now(reason: &str) {
+    if on() {
+        let path = dump_path(reason);
+        let _ = dump_to(&path, reason);
+    }
+}
+
+/// The crash reporter's own file name for the dump.
+pub fn dump_crash(path: &Path) {
+    if on() {
+        let _ = dump_to(path, "crash");
+    }
+}
+
+fn json(s: &str, w: &mut impl std::io::Write) -> std::io::Result<()> {
+    w.write_all(b"\"")?;
+    for c in s.chars() {
+        match c {
+            '"' => w.write_all(b"\\\"")?,
+            '\\' => w.write_all(b"\\\\")?,
+            c if (c as u32) < 0x20 => write!(w, "\\u{:04x}", c as u32)?,
+            c => write!(w, "{c}")?,
+        }
+    }
+    w.write_all(b"\"")
+}
+
+/// Writes the trace to `path` (Chrome trace format, for Perfetto or
+/// `chrome://tracing`); the events written.
+fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Acquire) {
+        return Ok(0);
+    }
+    struct Free;
+    impl Drop for Free {
+        fn drop(&mut self) {
+            BUSY.store(false, Release);
+        }
+    }
+    let _free = Free;
+    let hz = hz();
+    let s = start();
+    let us = |t: u64| t.wrapping_sub(s.tsc) as f64 / hz * 1e6;
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
+    w.write_all(b"{\"traceEvents\":[")?;
+    let mut first = true;
+    let mut written = 0usize;
+    let mut sep = |w: &mut std::io::BufWriter<std::fs::File>| -> std::io::Result<()> {
+        if !std::mem::replace(&mut first, false) {
+            w.write_all(b",\n")?;
+        }
+        Ok(())
+    };
+    let rings: Vec<&Ring> = RINGS
+        .iter()
+        // SAFETY: rings are never freed.
+        .filter_map(|r| unsafe { r.load(Acquire).as_ref() })
+        .chain(CARD_MADE.iter().filter_map(|r| r.get().copied()))
+        .collect();
+    // Only the last seconds of the run go into a file (a ring of a busy thread holds
+    // less than that; the quiet ones hold more).
+    let snaps: Vec<(&Ring, Vec<Ev>)> = rings.into_iter().map(|r| (r, r.snapshot())).collect();
+    let newest = snaps
+        .iter()
+        .flat_map(|(_, s)| s.iter().map(|e| e.t0))
+        .max()
+        .unwrap_or(0);
+    let cutoff = newest.saturating_sub((hz * KEPT_SECONDS) as u64);
+    for (r, events) in snaps {
+        let tid = r.tid.load(Relaxed);
+        sep(&mut w)?;
+        write!(
+            w,
+            "{{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":1,\"tid\":{tid},\"args\":{{\"name\":"
+        )?;
+        json(&r.name.lock().unwrap_or_else(|e| e.into_inner()), &mut w)?;
+        w.write_all(b"}}")?;
+        for e in events.into_iter().filter(|e| e.t0 >= cutoff) {
+            sep(&mut w)?;
+            written += 1;
+            let name = if e.name == 0 {
+                "?"
+            } else {
+                crate::freeze::unpack(e.name)
+            };
+            let ts = us(e.t0);
+            if e.kind == MARK {
+                write!(
+                    w,
+                    "{{\"ph\":\"i\",\"s\":\"t\",\"pid\":1,\"tid\":{tid},\"ts\":{ts:.1},\"name\":"
+                )?;
+                json(name, &mut w)?;
+                w.write_all(b"}")?;
+            } else {
+                let dur = (u64::from(e.dt) << 4) as f64 / hz * 1e6;
+                write!(
+                    w,
+                    "{{\"ph\":\"X\",\"pid\":1,\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"name\":"
+                )?;
+                json(name, &mut w)?;
+                write!(w, ",\"args\":{{\"a\":{}}}}}", e.a)?;
+            }
+        }
+    }
+    // (try: a crash on the thread that holds it must not wait for itself)
+    let st = STATE.try_lock().ok();
+    let empty = VecDeque::new();
+    let history = st.as_ref().map_or(&empty, |s| &s.history);
+    for sec in history {
+        sep(&mut w)?;
+        write!(
+            w,
+            "{{\"ph\":\"C\",\"pid\":1,\"name\":\"card ms per frame\",\"ts\":{:.1},\"args\":{{\"ours\":{:.3},\"compute\":{:.3},\"idle\":{:.3}}}}}",
+            sec.at_us, sec.busy_ms[0], sec.busy_ms[1], sec.idle_ms
+        )?;
+    }
+    w.write_all(b"],\"displayTimeUnit\":\"ms\",\"otherData\":{\"reason\":")?;
+    json(reason, &mut w)?;
+    write!(
+        w,
+        ",\"ticks_per_second\":{hz:.0},\"dumped_at_us\":{:.1},\"switches\":",
+        us(now())
+    )?;
+    json(&switches_text(), &mut w)?;
+    w.write_all(b",\"env\":")?;
+    json(&env_set().join(" "), &mut w)?;
+    w.write_all(b",\"seconds\":[")?;
+    for (i, sec) in history.iter().enumerate() {
+        if i > 0 {
+            w.write_all(b",")?;
+        }
+        write!(
+            w,
+            "{{\"at_us\":{:.0},\"secs\":{:.2},\"frames\":{},\"card_ours_ms\":{:.3},\"card_compute_ms\":{:.3},\"idle_ms\":{:.3},\"card_kinds_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3}],\"dlss_ms\":{:.3},\"subs\":{:.2},\"longest_ms\":{:.2},\"lost\":{},\"events\":{:.1},\"counters\":{{",
+            sec.at_us,
+            sec.secs,
+            sec.frames,
+            sec.busy_ms[0],
+            sec.busy_ms[1],
+            sec.idle_ms,
+            sec.kinds_ms[0],
+            sec.kinds_ms[1],
+            sec.kinds_ms[2],
+            sec.kinds_ms[3],
+            sec.kinds_ms[4],
+            sec.dlss_ms,
+            sec.subs,
+            sec.longest_ms,
+            sec.lost,
+            sec.events
+        )?;
+        for (j, (n, dn, ds)) in sec.counters.iter().enumerate() {
+            if j > 0 {
+                w.write_all(b",")?;
+            }
+            json(n, &mut w)?;
+            write!(w, ":[{dn},{ds}]")?;
+        }
+        w.write_all(b"}}")?;
+    }
+    w.write_all(b"]}}\n")?;
+    w.flush()?;
+    Ok(written)
+}
+
+// --- the long pole of the slowest frame ------------------------------------------------------------
+
+/// Sends the span of ticks of a second to the thread that works out what the slowest frame in it waited on
+/// (it reads the rings, which takes a few milliseconds a second: not on the title's or the present's thread).
+fn pole_worker() -> &'static std::sync::mpsc::Sender<(u64, u64)> {
+    static TX: OnceLock<std::sync::mpsc::Sender<(u64, u64)>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
+        let _ = std::thread::Builder::new()
+            .name("victory-flight-pole".into())
+            .spawn(move || {
+                // SAFETY: this thread's own priority.
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                while let Ok((from, to)) = rx.recv() {
+                    // (Only the newest second if it fell behind.)
+                    let (mut from, mut to) = (from, to);
+                    while let Ok((f, t)) = rx.try_recv() {
+                        (from, to) = (f, t);
+                    }
+                    if let Some(line) = pole(from, to) {
+                        tracing::info!(target: "victory_gpu::flight", "flight pole: {line}");
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// What a thread did in a frame: ticks of work and of waits (a span whose name says "wait", not counting
+/// the spans inside it), and the biggest span of each.
+#[derive(Default)]
+struct Spent {
+    work: u64,
+    wait: u64,
+    top_work: (u64, &'static str),
+    top_wait: (u64, &'static str),
+}
+
+/// The slowest frame between `from` and `to` ([`now`] ticks): who presented it, what that thread waited in,
+/// and the threads that worked most in it (the span with the most time of its own in each). The same chain
+/// the diagnostics timeline's report draws from waits and wake-ups, shortened to what the spans say.
+fn pole(from: u64, to: u64) -> Option<String> {
+    let hz = hz_cached();
+    let rings: Vec<&Ring> = RINGS
+        .iter()
+        // SAFETY: rings are never freed.
+        .filter_map(|r| unsafe { r.load(Acquire).as_ref() })
+        .collect();
+    let evs: Vec<Vec<Ev>> = rings.iter().map(|r| r.recent(from)).collect();
+    let mut marks: Vec<(u64, usize)> = Vec::new();
+    for (i, e) in evs.iter().enumerate() {
+        marks.extend(
+            e.iter()
+                .filter(|e| {
+                    e.kind == MARK && e.t0 <= to && crate::freeze::unpack(e.name) == "present"
+                })
+                .map(|e| (e.t0, i)),
+        );
+    }
+    marks.sort_unstable();
+    let (i, gap) = marks
+        .windows(2)
+        .enumerate()
+        .map(|(i, w)| (i, w[1].0 - w[0].0))
+        .max_by_key(|&(_, g)| g)?;
+    let (a, b, presenter) = (marks[i].0, marks[i + 1].0, marks[i + 1].1);
+    let mut spent: Vec<Spent> = Vec::new();
+    for e in &evs {
+        let mut spans: Vec<(u64, u64, &'static str)> = e
+            .iter()
+            .filter(|e| e.kind == SPAN)
+            .map(|e| {
+                (
+                    e.t0.max(a),
+                    (e.t0 + (u64::from(e.dt) << 4)).min(b),
+                    crate::freeze::unpack(e.name),
+                )
+            })
+            .filter(|s| s.1 > s.0)
+            .collect();
+        spans.sort_unstable_by_key(|s| (s.0, std::cmp::Reverse(s.1)));
+        // Time of its own: the span's length less that of the spans directly inside it.
+        let mut own: Vec<u64> = spans.iter().map(|s| s.1 - s.0).collect();
+        let mut stack: Vec<usize> = Vec::new();
+        for k in 0..spans.len() {
+            while stack.last().is_some_and(|&p| spans[p].1 <= spans[k].0) {
+                stack.pop();
+            }
+            if let Some(&p) = stack.last() {
+                own[p] = own[p].saturating_sub(spans[k].1 - spans[k].0);
+            }
+            stack.push(k);
+        }
+        let mut s = Spent::default();
+        for (sp, &o) in spans.iter().zip(&own) {
+            if sp.2.contains("wait") {
+                s.wait += o;
+                s.top_wait = s.top_wait.max((o, sp.2));
+            } else {
+                s.work += o;
+                s.top_work = s.top_work.max((o, sp.2));
+            }
+        }
+        spent.push(s);
+    }
+    let ms = |t: u64| t as f64 / hz * 1e3;
+    let name = |i: usize| {
+        rings[i]
+            .name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    };
+    let p = &spent[presenter];
+    let waited = if p.wait > 0 {
+        format!(
+            "the presenting thread '{}' waited {:.1} ms in '{}'",
+            name(presenter),
+            ms(p.wait),
+            p.top_wait.1
+        )
+    } else {
+        format!(
+            "the presenting thread '{}' did not wait in a named span",
+            name(presenter)
+        )
+    };
+    let mut order: Vec<usize> = (0..spent.len()).filter(|&i| spent[i].work > 0).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(spent[i].work));
+    let busiest: Vec<String> = order
+        .iter()
+        .take(3)
+        .map(|&i| {
+            format!(
+                "'{}' {:.1} ms ('{}', {:.1})",
+                name(i),
+                ms(spent[i].work),
+                spent[i].top_work.1,
+                ms(spent[i].top_work.0)
+            )
+        })
+        .collect();
+    Some(format!(
+        "the slowest frame of the second took {:.1} ms: {waited}; most work of its own in it: {}",
+        ms(gap),
+        if busiest.is_empty() {
+            "none in named spans".to_owned()
+        } else {
+            busiest.join(", ")
+        }
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a write costs, and that the ring keeps the latest events.
+    #[test]
+    fn the_record_path_costs_little() {
+        let ring = Ring::make(1, "test".into());
+        let name = "a span";
+        let n = 4_000_000u64;
+        let t = Instant::now();
+        let t0 = now();
+        for i in 0..n {
+            ring.push(Ev {
+                t0: t0 + i + 1,
+                name: crate::freeze::pack(name),
+                a: i,
+                dt: 7,
+                kind: SPAN,
+            });
+        }
+        let push_ns = t.elapsed().as_nanos() as f64 / n as f64;
+        let snap = ring.snapshot();
+        assert_eq!(snap.len(), RING_LEN);
+        assert_eq!(snap.last().map(|e| e.a), Some(n - 1));
+        // The whole path of a recorded span: two clock reads, the thread's ring, the push.
+        let t = Instant::now();
+        let m = 2_000_000u64;
+        for _ in 0..m {
+            let b = now();
+            span_end_forced(name, b);
+        }
+        let span_ns = t.elapsed().as_nanos() as f64 / m as f64;
+        // A span that is too short to keep: the two clock reads and a compare.
+        MIN_TICKS.store(u64::MAX, Relaxed);
+        let t = Instant::now();
+        for _ in 0..m {
+            let b = span_begin();
+            span_end(name, b);
+        }
+        let short_ns = t.elapsed().as_nanos() as f64 / m as f64;
+        // A trace to look at with the summary script (`VICTORY_FLIGHT_TEST_OUT=<file>`).
+        if let Some(out) = std::env::var_os("VICTORY_FLIGHT_TEST_OUT") {
+            for i in 0..50u64 {
+                let t = now();
+                put("test: a span", t, 40_000 + i * 100, i, SPAN);
+                put("present", t, 0, 0, MARK);
+            }
+            println!("flight: test trace {:?}", dump_to(Path::new(&out), "test"));
+        }
+        // The long pole of a made-up frame: a wait of 4 ms and work of 1 ms between two presents.
+        let t = now();
+        let ms = (hz() / 1000.0) as u64;
+        put("present", t, 0, 0, MARK);
+        put("a submission waits for room in the line", t + ms, 4 * ms, 0, SPAN);
+        put("submit: sending", t + 5 * ms, ms, 0, SPAN);
+        put("present", t + 7 * ms, 0, 0, MARK);
+        let line = pole(t, t + 8 * ms).expect("two presents make a frame");
+        println!("flight: {line}");
+        assert!(line.contains("waited 4.0 ms in 'a submission waits for room in the line'"), "{line}");
+        println!(
+            "flight: push {push_ns:.1} ns, a recorded span end {span_ns:.1} ns, a span too short to keep (open and close) {short_ns:.1} ns"
+        );
+    }
+
+    fn span_end_forced(name: &'static str, began: u64) {
+        let t = now();
+        put(name, began, t.wrapping_sub(began).max(1 << 20), 0, SPAN);
+    }
+}

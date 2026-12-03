@@ -447,6 +447,7 @@ and turned on by the launcher.
 | `VICTORY_RELAY` | 2 | on (not in tests) | copy-back on its own thread, numbered sends, `Flights` | once |
 | `VICTORY_RELAY_COPY` | 1 | off | fetch on the copy queue | once |
 | `VICTORY_WIDE_BACK` | 1 | on | snapshots taken wide at the end | once |
+| `VICTORY_ASK_LINE`, `_LISTS`, `_MS` | not set | off | one asking of the write watch for a submission and the lists behind it in the line, kept (up to 8 ms) for the submissions whose lists it holds (`host/ask_line.rs`, `watch::carry_*`) | live (`toggled_off!`) |
 | `VICTORY_KEEP_SNAPSHOTS` | not set | off | kept snapshots; also turns `relay` off | once |
 | `VICTORY_EXACT_BACK` | not set | on | write back run by run, not first-to-last byte | once |
 | `VICTORY_SEND_OWN` | not set | on | sends read from memory of the submission | once |

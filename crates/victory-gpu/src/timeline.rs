@@ -19,7 +19,8 @@
 //!
 //! Without the variable nothing is wrapped and a span is one load of a
 //! flag (and a phase for the freeze catcher, [`crate::freeze`]); a build
-//! without `diagnostics` has nothing else of it.
+//! without `diagnostics` has nothing else of it but the same span sites
+//! feeding the flight recorder ([`crate::flight`]), which is always on.
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod hooks;
@@ -36,12 +37,68 @@ pub use record::{Span, span};
 pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
 
 /// A span of ours: from where it is made until it is dropped. Without the
-/// timeline it is only a phase of the thread for the freeze catcher
-/// ([`crate::freeze`]).
+/// timeline it is a phase of the thread for the freeze catcher
+/// ([`crate::freeze`]) and, when it took 5 us or more, an event of the flight
+/// recorder ([`crate::flight`]).
+#[cfg(all(windows, not(feature = "diagnostics")))]
+pub struct Span {
+    name: &'static str,
+    /// When it began ([`crate::flight::now`]; 0: not recorded).
+    began: u64,
+    phase: crate::freeze::Held,
+}
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+impl Span {
+    /// The span ends here and another begins.
+    #[inline(always)]
+    pub fn next(&mut self, name: &'static str) {
+        crate::flight::span_end(self.name, std::mem::take(&mut self.began));
+        (self.name, self.began) = (name, crate::flight::span_begin());
+        self.phase.next(name);
+    }
+
+    /// The span ends here.
+    #[inline(always)]
+    pub fn end(self) {}
+}
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+impl Drop for Span {
+    #[inline(always)]
+    fn drop(&mut self) {
+        crate::flight::span_end(self.name, self.began);
+    }
+}
+
+/// A span named `name`.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[inline(always)]
+pub fn span(name: &'static str) -> Span {
+    // `VICTORY_SPAN_LIGHT` (off, live): the span names the phase and leaves
+    // its start time to the span outside it, with no clock read: the
+    // watchdog then times a stall from the outer phase (the name is still the
+    // inner one). A span is opened for each slot the passes make.
+    let phase = if crate::toggled_off!("VICTORY_SPAN_LIGHT") { crate::freeze::enter_light(name) } else { crate::freeze::enter(name) };
+    Span { name, began: crate::flight::span_begin(), phase }
+}
+
+/// Lists went to the card (the flight recorder's mark of the sending).
+#[cfg(all(windows, not(feature = "diagnostics")))]
+pub(crate) use crate::flight::sent;
+
+/// The timeline is a diagnostics build's: never recording here.
 #[cfg(not(all(windows, feature = "diagnostics")))]
+#[inline(always)]
+pub(crate) fn on() -> bool {
+    false
+}
+
+/// A span of ours (not on Windows: only the phase).
+#[cfg(not(windows))]
 pub struct Span(crate::freeze::Held);
 
-#[cfg(not(all(windows, feature = "diagnostics")))]
+#[cfg(not(windows))]
 impl Span {
     /// The span ends here and another begins.
     #[inline(always)]
@@ -55,15 +112,8 @@ impl Span {
 }
 
 /// A span named `name`.
-#[cfg(not(all(windows, feature = "diagnostics")))]
+#[cfg(not(windows))]
 #[inline(always)]
 pub fn span(name: &'static str) -> Span {
-    // `VICTORY_SPAN_LIGHT` (off, live): the span names the phase and leaves
-    // its start time to the span outside it, with no clock read: the
-    // watchdog then times a stall from the outer phase (the name is still the
-    // inner one). A span is opened for each slot the passes make.
-    if crate::toggled_off!("VICTORY_SPAN_LIGHT") {
-        return Span(crate::freeze::enter_light(name));
-    }
     Span(crate::freeze::enter(name))
 }

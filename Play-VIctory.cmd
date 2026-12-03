@@ -157,6 +157,30 @@ if not defined VICTORY_STORE_MARKS set "VICTORY_STORE_MARKS=1"
 rem The loop guard's spin left in the translator: a compute wave with no live lane leaves at once (-0.46 ms in the replay, exact
 rem by the translator's own test, docs/findings.md).
 if not defined VICTORY_LOOP_LANE_EXIT set "VICTORY_LOOP_LANE_EXIT=1"
+rem Typed stores and narrowed copies get their marks too, argument clamps go where the title barred the copy for
+rem indirect reads, and the 1 s sweep runs beside the submit thread: card busy p50 18.82 -> 17.70, frames p95
+rem 28.7 -> 24.7 on the street (fl3/fl5-1203, picture checked).
+if not defined VICTORY_STORE_MARKS_TYPED set "VICTORY_STORE_MARKS_TYPED=1"
+if not defined VICTORY_STORE_MARKS_NARROW set "VICTORY_STORE_MARKS_NARROW=1"
+if not defined VICTORY_CLAMP_GONE set "VICTORY_CLAMP_GONE=1"
+if not defined VICTORY_SWEEP_WORKER set "VICTORY_SWEEP_WORKER=1"
+rem The title's naming of an argument copy holds for later lists too: 1706 of 3961 executions read straight, no hang
+rem (fl7-1203); marks of computed-index views: whole compares 5134 -> 314 a frame, CHECK 0.00.
+if not defined VICTORY_CLAMP_CARRY set "VICTORY_CLAMP_CARRY=1"
+rem A record inside an address range the title barred for indirect reads is read where it lies: all 3946 executions
+rem straight, card busy p50 17.07 -> 16.55 (pm1-1203, picture checked).
+if not defined VICTORY_CLAMP_RANGE set "VICTORY_CLAMP_RANGE=1"
+rem The present clears only the bars beside the picture; same picture (cl2-1203).
+if not defined VICTORY_PRESENT_LEAN set "VICTORY_PRESENT_LEAN=1"
+rem R2's chunk area in CPU-visible card memory, the title's tables in a ring of PC memory in front of it, R3 and R4
+rem on the watch path: screen p50 19.12 -> 17.94, p95 25.63 -> 24.82, submit chain -4 ms (nb0 against nn7, nn8-1203).
+if not defined VICTORY_NATIVE_R2 set "VICTORY_NATIVE_R2=2"
+rem The line looks again every 20 us for the first 1.5 ms of a wait nothing announces (a memory value the title's CPU
+rem writes): screen p50 17.94 -> 17.52, p95 24.82 -> 23.89 (nn8 against ls1-1203).
+if not defined VICTORY_LINE_SPIN set "VICTORY_LINE_SPIN=1"
+rem Two card arenas over R2 and R3/R4 but the pools and blocks the title's CPU reads: asked bytes -70%, submit chain
+rem -1 ms, screen p50/p95 -0.5/-0.8 in two pairs (wd2/bw0, wd3/bw1-1203); no hitch after the load fix (wd4).
+if not defined VICTORY_NATIVE_R2_LAYOUT set "VICTORY_NATIVE_R2_LAYOUT=wide"
 rem Levels on demand stays off: with it on the cell interior lit only by bounce light came out a silhouette, with it off
 rem walls, bed and posters were lit at the same frame time (runs 1128-0220 and 1128-0237, p50 31.0 and 30.1 ms,
 rem 60 fps, no frame generation). play.rs and play-foxhound.ps1 already had 0.

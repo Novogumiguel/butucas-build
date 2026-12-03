@@ -210,6 +210,14 @@ static VIEWS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::At
 /// the queue, as for a fill done on the card.
 pub(super) fn views(runs: &[&HostList]) {
     let mut views: Vec<(Arc<Viewed>, usize, usize)> = Vec::new();
+    // `VICTORY_TABLES_INPLACE`: the constant buffers the submission's draws read where they lie
+    // (a slot of the title's own shows them: nothing here can fill them instead).
+    let mut inplace: Vec<(usize, usize)> = Vec::new();
+    if crate::port_cbv::inplace_on() {
+        for list in runs {
+            inplace.extend(list.inplace_ranges());
+        }
+    }
     let mut written: Vec<(usize, usize)> = Vec::new();
     let mut declared: Vec<(usize, usize)> = Vec::new();
     let mut ran = false;
@@ -225,7 +233,7 @@ pub(super) fn views(runs: &[&HostList]) {
             }
         }
     }
-    if views.is_empty() {
+    if views.is_empty() && inplace.is_empty() {
         return;
     }
     let (mut mine, mut theirs) = (Vec::new(), Vec::new());
@@ -244,6 +252,18 @@ pub(super) fn views(runs: &[&HostList]) {
             (line.written.clone(), all)
         }
     };
+    // What stands in the way of an in place constant buffer is counted by the same tests: a
+    // write of the list is mended by translating it anew ([`crate::list::thin`]); what the
+    // other lists of the submission, the shaders' declared writes and flights in the air do
+    // is not, so the count is the proof the switch needs (it must read 0).
+    let mut way = [0u64; 4];
+    for &(from, to) in &inplace {
+        // (A step of ours that runs says nothing of what it writes here: its range is in the
+        // list's own writes, which [`HostList::note_inplace`] watches. Flights count whatever
+        // copy they write through.)
+        way[filled_why(false, [&mine, &theirs, &air], || true, from, to)] += 1;
+    }
+    crate::port_cbv::inplace_way(way);
     let mut counts = [0u64; 4];
     for (v, src, len) in views {
         let other = || !holder(&writers, src, src + len).is_ok_and(|s| Arc::ptr_eq(&s, &v.shadow));

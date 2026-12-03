@@ -65,15 +65,35 @@ pub(crate) fn using() -> bool {
     loaded() && crate::toggled!("VICTORY_STORE_MARKS_USE")
 }
 
+/// `VICTORY_STORE_MARKS_NARROW=1` (with the marks; off by default; live with `VICTORY_AB` in `ab`
+/// builds): the range a marked draw declares of a copy it stores through no view of (a unordered
+/// access view its program binds and never stores through: every store of a marked program is
+/// marked, through a view `Bound` names) is compared by the marks like the ranges of the views it
+/// does store through, and no longer whole. A piece of it that someone else writes is still read
+/// whole: an unmarked draw declares it as before. With the check it is the same test as for any
+/// marked range: the compare reads every piece and counts a change no mark said.
+pub(crate) fn narrow() -> bool {
+    loaded() && crate::asked_for!("VICTORY_STORE_MARKS_NARROW")
+}
+
 /// `VICTORY_STORE_MARKS_CHECK=1`: the compare hashes every piece as before and counts the pieces
 /// found changed that no program marked (`E-GPU-STORE-MARKS-MISS`).
 pub(crate) fn check() -> bool {
     loaded() && crate::asked_for!("VICTORY_STORE_MARKS_CHECK")
 }
 
+/// `VICTORY_STORE_MARKS_CENSUS=1`: says, a frame at a time, why the pieces the compare reads whole
+/// are read whole (the program that declared them, and the class of why it is not marked; a
+/// piece two ranges lie in; the compare's own reasons), so that the marks can be widened where it
+/// counts. Reads and counts only: the compare is as it was.
+pub(crate) fn census() -> bool {
+    loaded() && crate::asked_for!("VICTORY_STORE_MARKS_CENSUS")
+}
+
 /// A view a marked program stores through, as the draw that records it resolved it: root slot and
 /// dword of the binding, the copy (by address of its `Arc`), the title address and bytes of the
-/// view, and the two words the program is given ([`words`]).
+/// view, the two words the program is given ([`words`]) and, for a typed view, the bytes of one
+/// element ([`bound_element`]; 0 for another view).
 #[derive(Clone)]
 pub(crate) struct Bound {
     pub(crate) slot: u8,
@@ -82,6 +102,7 @@ pub(crate) struct Bound {
     pub(crate) address: u64,
     pub(crate) len: u64,
     pub(crate) words: [u32; 2],
+    pub(crate) element: u32,
 }
 
 thread_local! {
@@ -93,6 +114,16 @@ thread_local! {
     static BOUND: std::cell::RefCell<Vec<Bound>> = const { std::cell::RefCell::new(Vec::new()) };
     /// With [`check`]: the hash of that draw's program.
     static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// With [`census`]: why what this thread declares now is not a marked draw's.
+    static WHY: Cell<&'static str> = const { Cell::new(NOT_A_DRAW) };
+}
+
+/// [`WHY`] of a declaration made outside any draw (a copy, a fill, a clear, a resolve).
+const NOT_A_DRAW: &str = "not a draw (a copy, a fill, a clear)";
+
+/// With [`census`]: why the declarations this thread makes now are not a marked draw's.
+pub(crate) fn why() -> &'static str {
+    WHY.get()
 }
 
 /// Whether the draw being recorded is a marked one ([`Covered`]).
@@ -113,36 +144,46 @@ pub(crate) fn bound_words(slot: u8, dword: u32) -> [u32; 2] {
     BOUND.with(|b| b.borrow().iter().find(|v| (v.slot, v.dword) == (slot, dword)).map_or(AWAY, |v| v.words))
 }
 
-/// The marked program's hash, with [`check`].
+/// The element bytes [`Bound`] has for the binding (`slot`, `dword`) of the draw being recorded.
+pub(crate) fn bound_element(slot: u8, dword: u32) -> u32 {
+    BOUND.with(|b| b.borrow().iter().find(|v| (v.slot, v.dword) == (slot, dword)).map_or(0, |v| v.element))
+}
+
+/// The marked program's hash, with [`check`] or [`census`].
 pub(crate) fn program() -> String {
     PROGRAM.with(|p| p.borrow().clone())
 }
 
 /// Held while a draw's views are declared and bound: what is declared meanwhile is a marked
 /// draw's.
-pub(crate) struct Covered(bool);
+pub(crate) struct Covered(bool, &'static str);
 
 impl Covered {
     /// `bound`: the views of the draw's program ([`Bound`]); `on` says the draw is a covered one
     /// (the program is marked, the marks' view is in its heap and every view it stores through
-    /// was found).
-    pub(crate) fn new(on: bool, program: &str, bound: Vec<Bound>) -> Self {
+    /// was found). `why` (with [`census`]): if it is not, why.
+    pub(crate) fn new(on: bool, program: &str, bound: Vec<Bound>, why: &'static str) -> Self {
         BOUND.with(|b| *b.borrow_mut() = if on { bound } else { Vec::new() });
         let was = COVERED.replace(on);
-        if on && check() {
+        let was_why = WHY.replace(why);
+        if census() || on && check() {
             PROGRAM.with(|p| {
                 let mut p = p.borrow_mut();
                 p.clear();
                 p.push_str(program);
             });
         }
-        Self(was)
+        Self(was, was_why)
     }
 }
 
 impl Drop for Covered {
     fn drop(&mut self) {
         COVERED.set(self.0);
+        WHY.set(self.1);
+        if census() {
+            PROGRAM.with(|p| p.borrow_mut().clear());
+        }
         BOUND.with(|b| b.borrow_mut().clear());
     }
 }
@@ -150,17 +191,18 @@ impl Drop for Covered {
 /// Held where a covered draw declares or does what no mark vouches for (title memory by address,
 /// whose copies are written by programs that are not marked): what is declared meanwhile is
 /// not a marked draw's.
-pub(crate) struct Outside(bool);
+pub(crate) struct Outside(bool, &'static str);
 
 impl Outside {
     pub(crate) fn new() -> Self {
-        Self(COVERED.replace(false))
+        Self(COVERED.replace(false), WHY.replace("title memory by address (arena copies)"))
     }
 }
 
 impl Drop for Outside {
     fn drop(&mut self) {
         COVERED.set(self.0);
+        WHY.set(self.1);
     }
 }
 
@@ -299,12 +341,14 @@ pub(crate) fn split(
         let mut part = shadow.card_span(lo, hi)?;
         if whole {
             STATS[2].fetch_add(u64::from(part.pieces), Relaxed);
+            crate::tally!("store_marks.pieces_whole", part.pieces);
             if check() {
                 part.mark = (base + part.first) | WHOLE;
             }
         } else {
             part.mark = base + part.first;
             STATS[0].fetch_add(u64::from(part.pieces), Relaxed);
+            crate::tally!("store_marks.pieces_by_mark", part.pieces);
         }
         parts.push(part);
         Some(())
@@ -391,6 +435,41 @@ pub(crate) fn null_slot(heap: &HostHeap) -> u32 {
 /// those of them found changed, pieces it compares whole, and (with [`check`]) pieces found
 /// changed that nothing had marked.
 pub(crate) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// With [`census`]: pieces the compare reads whole since the last frame line, by why, the hash of
+/// the program that declared them ("" for none) and the copy.
+static WHOLE_BY: Mutex<Option<HashMap<(&'static str, String, u64), u64>>> = Mutex::new(None);
+
+/// With [`census`]: `pieces` of copy `copy` are read whole because of `why`, declared by `program`.
+pub(crate) fn count_whole(why: &'static str, program: &str, copy: u64, pieces: u64) {
+    let mut all = WHOLE_BY.lock().unwrap_or_else(|e| e.into_inner());
+    *all.get_or_insert_with(HashMap::new).entry((why, program.to_owned(), copy)).or_default() += pieces;
+}
+
+/// With [`census`]: the frame's second line, the pieces read whole by why and the biggest
+/// (why, program, copy) of them.
+pub(crate) fn census_line(frames: f64) -> Option<String> {
+    let all = WHOLE_BY.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let mut by_why: HashMap<&str, u64> = HashMap::new();
+    for ((why, _, _), n) in &all {
+        *by_why.entry(why).or_default() += n;
+    }
+    let mut why: Vec<_> = by_why.into_iter().collect();
+    why.sort_by_key(|&(w, n)| (std::cmp::Reverse(n), w));
+    let mut top: Vec<_> = all.into_iter().collect();
+    top.sort_by_key(|((w, p, c), n)| (std::cmp::Reverse(*n), *w, p.clone(), *c));
+    let why: Vec<String> = why.iter().map(|(w, n)| format!("{:.0} {w}", *n as f64 / frames)).collect();
+    let top: Vec<String> = top
+        .iter()
+        .take(12)
+        .map(|((w, p, c), n)| format!("{:.0} [{w}] program {} copy {c}", *n as f64 / frames, if p.is_empty() { "-" } else { p }))
+        .collect();
+    Some(format!(
+        "store marks census, pieces a frame compared whole, by why: {}. Biggest: {}",
+        why.join("; "),
+        top.join("; ")
+    ))
+}
 
 /// With the check: pieces our own writes changed (a send, a copy of a card step), by copy and
 /// piece, and the frame; a change found in them is not a shader's.

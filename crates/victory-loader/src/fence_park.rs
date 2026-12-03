@@ -129,7 +129,11 @@ fn stub_code() -> [u8; 18] {
 /// The stub in memory within a `call rel32` of `near` (a page asked for at a place next to the image, then the
 /// next, until one is given), or none.
 pub(crate) fn stub_near(near: usize) -> Option<usize> {
-    let code = stub_code();
+    code_near(near, &stub_code())
+}
+
+/// `code` in memory within a `call rel32` of `near` (see [`stub_near`]), or none.
+pub(crate) fn code_near(near: usize, code: &[u8]) -> Option<usize> {
     let start = near.saturating_sub(0x4000_0000) & !0xFFFF;
     // Past the image first (it is mapped at its base, with its sections), then back.
     for step in 0..0x4000usize {

@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use crate::shadow::Shadow;
 use crate::texture::Staging;
 
-use super::{ByCopy, HostList, PREPARING, Step, beside, copy_mapped, joins_asked, lean, sets};
+use super::{ByCopy, HostList, PREPARING, Step, beside, copy_mapped, joins_asked, lean, sets, watch_lazy};
 #[cfg(feature = "diagnostics")]
 use super::SPLIT;
 
@@ -318,6 +318,7 @@ fn told_known(look: &crate::watch::Look, shadow: &Shadow, from: usize, to: usize
         return false;
     }
     let told = shadow.nothing_new_since(look, from, to - from);
+    crate::native_r2::refresh_looked(from, told);
     #[cfg(feature = "diagnostics")]
     {
         rstat::add(if told { rstat::MEMO_YES } else { rstat::MEMO_NO }, 1);
@@ -842,6 +843,10 @@ pub(super) struct Batch {
     spans_at: ByCopy<usize>,
     /// Room for the submission's one asking's ranges.
     pub(super) ranges: Vec<(usize, usize)>,
+    /// With `VICTORY_WATCH_LAZY` ([`watch_lazy`]): per copy whose span has
+    /// holes in it, the pieces its lists read; the copy is asked about and
+    /// refreshed by these.
+    lazy: watch_lazy::Pieces,
     /// Ranges shaders write, declared to their copies since the submission
     /// last wrote title memory ([`lean::declare_across`]).
     pub(super) declared: lean::Declared,
@@ -908,6 +913,7 @@ impl Batch {
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
+        self.lazy.clear();
         self.declared.clear();
         self.sets.clear();
         self.kept.clear();
@@ -926,6 +932,9 @@ impl Batch {
         let _walk = lean::walking(lean::Walk::CopySpans);
         self.spans.clear();
         self.spans_at.clear();
+        self.lazy.clear();
+        // With `VICTORY_WATCH_LAZY`: what each copy's lists read, as well.
+        let lazy = watch_lazy::on();
         // A set that comes again adds nothing to the spans.
         let mut once = sets::Once::default();
         // (Most come several times on end.)
@@ -936,6 +945,9 @@ impl Batch {
             if let Some(sum) = list.summary() {
                 for (shadow, from, to) in &sum.spans {
                     let key = Arc::as_ptr(shadow) as usize;
+                    if lazy {
+                        self.lazy.entry(key).or_default().push((*from, *to));
+                    }
                     let at = match self.spans_at.entry(key) {
                         std::collections::hash_map::Entry::Occupied(at) => *at.get(),
                         std::collections::hash_map::Entry::Vacant(place) => {
@@ -954,6 +966,9 @@ impl Batch {
                 for (shadow, address, len) in sets::refreshes(step, &mut once) {
                     let (from, to) = (address, address + len);
                     let key = Arc::as_ptr(shadow) as usize;
+                    if lazy {
+                        self.lazy.entry(key).or_default().push((from, to));
+                    }
                     let at = if last.0 == key && key != 0 {
                         last.1
                     } else {
@@ -972,8 +987,45 @@ impl Batch {
                 }
             }
         }
+        if lazy {
+            self.lazy_plan();
+        }
     }
 
+    /// With `VICTORY_WATCH_LAZY`: keeps, of what the lists read ([`Batch::lazy`]
+    /// as [`Batch::copy_spans`] left it, raw), the pieces of the copies whose
+    /// span has holes; the others are dropped from it.
+    fn lazy_plan(&mut self) {
+        let raw = std::mem::take(&mut self.lazy);
+        for (key, reads) in raw {
+            let Some(&at) = self.spans_at.get(&key) else {
+                continue;
+            };
+            let (shadow, from, to) = &self.spans[at];
+            if shadow.unwatched() {
+                continue;
+            }
+            if let Some(pieces) = watch_lazy::plan(reads, *from, *to) {
+                self.lazy.insert(key, pieces);
+            }
+        }
+    }
+
+    /// Whether this submission asks and refreshes by pieces: the switch, with
+    /// nothing that stamps or refreshes a copy by its span ahead of the
+    /// asking ([`watch_lazy`]).
+    fn lazy_active(&self) -> bool {
+        !self.lazy.is_empty()
+            && watch_lazy::on()
+            && self.marks.1 == 0
+            && !super::front_ahead::early_on()
+            && !super::ask_line::on()
+    }
+
+    /// The pieces for [`Batch::execute_refresh_batch`], if this submission goes by them.
+    fn lazy_table(&self) -> Option<Arc<watch_lazy::Pieces>> {
+        self.lazy_active().then(|| Arc::new(self.lazy.clone()))
+    }
 
     /// [`super::stale_under_flights`] from the spans [`Batch::copy_spans`]
     /// made in this submission (`VICTORY_STALE_FROM_SPANS`, off by default;
@@ -1057,6 +1109,15 @@ impl Batch {
     pub(super) fn add(&mut self, shadow: &Arc<Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = Arc::as_ptr(shadow) as usize;
+        // By pieces ([`watch_lazy`]): a range the pieces do not hold (the
+        // steps made one the lists' summaries did not show) is added to them,
+        // and what was refreshed ahead by them is not taken as done for it.
+        if !self.lazy.is_empty()
+            && let Some(pieces) = self.lazy.get_mut(&key)
+            && watch_lazy::add_cover(pieces, address, end)
+        {
+            self.ahead.remove(&key);
+        }
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
@@ -1168,7 +1229,7 @@ impl Batch {
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
-    fn update(shadow: &Shadow, from: usize, to: usize) {
+    fn update(shadow: &Shadow, from: usize, to: usize) -> usize {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         #[cfg(feature = "diagnostics")]
@@ -1198,6 +1259,19 @@ impl Batch {
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        copied
+    }
+
+    /// [`Batch::update`] of a span, by the pieces of its copy if the submission
+    /// goes by them ([`watch_lazy::refresh`]).
+    fn refresh_one(lazy: &Option<Arc<watch_lazy::Pieces>>, shadow: &Shadow, from: usize, to: usize) {
+        let key = shadow as *const Shadow as usize;
+        match lazy.as_ref().and_then(|l| l.get(&key)) {
+            Some(pieces) => watch_lazy::refresh(key, pieces, from, to, |a, b| Self::update(shadow, a, b)),
+            None => {
+                Self::update(shadow, from, to);
+            }
+        }
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -1340,17 +1414,43 @@ impl Batch {
     /// The ranges of the submission's one asking: those of its spans the
     /// kernel knows and that were not brought up to date already.
     pub(super) fn gather_ranges(&mut self) {
-        let Batch { spans, ranges, ahead, planned, .. } = self;
+        let lazy = self.lazy_active();
+        let Batch { spans, ranges, ahead, planned, lazy: pieces, .. } = self;
         ranges.clear();
         let known = |key: usize, from: usize, to: usize| {
             planned.is_some() && ahead.get(&key).is_some_and(|&(a, b)| a <= from && to <= b)
         };
-        ranges.extend(
-            spans
-                .iter()
-                .filter(|s| s.0.asked_ahead() && !known(Arc::as_ptr(&s.0) as usize, s.1, s.2))
-                .map(|s| (s.1, s.2)),
-        );
+        // A span of the title's heap that crosses a card-memory arena is asked in the parts outside it: the
+        // kernel refuses a range that holds the arena (it is not write-watched), and the asking then halves
+        // the range until the parts answer, many refused calls for each span.
+        let push_outside = |ranges: &mut Vec<(usize, usize)>, from: usize, to: usize| {
+            for (at, len) in crate::native_r2::outside(from, to.saturating_sub(from)) {
+                if len > 0 {
+                    ranges.push((at, at + len));
+                }
+            }
+        };
+        let mut split = false;
+        for s in spans.iter() {
+            let key = Arc::as_ptr(&s.0) as usize;
+            // (By pieces, the holes of a copy's span are not asked about: the
+            // lists of this submission read none of them.)
+            let mine = if lazy { pieces.get(&key) } else { None };
+            if let Some(mine) = mine {
+                watch_lazy::asked(key, mine, s.1, s.2);
+                split = true;
+                if s.0.asked_ahead() && !known(key, s.1, s.2) {
+                    for (from, to) in watch_lazy::clip(mine, s.1, s.2) {
+                        push_outside(ranges, from, to);
+                    }
+                }
+            } else if s.0.asked_ahead() && !known(key, s.1, s.2) {
+                push_outside(ranges, s.1, s.2);
+            }
+        }
+        if split {
+            watch_lazy::submission();
+        }
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -1438,7 +1538,8 @@ impl Batch {
         for (shadow, from, to) in &spans {
             self.ahead.insert(Arc::as_ptr(shadow) as usize, (*from, *to));
         }
-        Self::execute_refresh_batch(spans, due, Vec::new(), true);
+        let lazy = self.lazy_table();
+        Self::execute_refresh_batch(spans, due, Vec::new(), true, lazy);
         if beside::writes_on() {
             let todo = beside::post_write_refreshes(runs, &self.ahead);
             self.beside.hand_writes(todo);
@@ -1456,6 +1557,7 @@ impl Batch {
         due: Vec<Arc<Staging>>,
         fills: Vec<(usize, usize, usize)>,
         front_mode: bool,
+        lazy: Option<Arc<watch_lazy::Pieces>>,
     ) {
         if spans.is_empty() && due.is_empty() {
             fill_now(fills);
@@ -1555,7 +1657,7 @@ impl Batch {
                         }
                         for (k, (shadow, from, to)) in run.iter().enumerate() {
                             if copies[k] {
-                                Self::update(shadow, *from, *to);
+                                Self::refresh_one(&lazy, shadow, *from, *to);
                             } else {
                                 #[cfg(feature = "diagnostics")]
                                 FLUSHES.known_clean.fetch_add(1, Ordering::Relaxed);
@@ -1590,7 +1692,7 @@ impl Batch {
                             FLUSHES.known_clean.fetch_add(1, Ordering::Relaxed);
                             return;
                         }
-                        Self::update(shadow, *from, *to);
+                        Self::refresh_one(&lazy, shadow, *from, *to);
                     });
                 }
             } else {
@@ -1599,7 +1701,8 @@ impl Batch {
                     jobs.push(Box::new(move || staging.refresh()));
                 }
                 for (shadow, from, to) in spans {
-                    jobs.push(Box::new(move || Self::update(&shadow, from, to)));
+                    let lazy = lazy.clone();
+                    jobs.push(Box::new(move || Self::refresh_one(&lazy, &shadow, from, to)));
                 }
                 for k in 0..fill_jobs {
                     let fills = fills.clone();
@@ -1612,7 +1715,7 @@ impl Batch {
                 staging.refresh();
             }
             for (shadow, from, to) in spans {
-                Self::update(&shadow, from, to);
+                Self::refresh_one(&lazy, &shadow, from, to);
             }
             (0..fill_jobs).for_each(|k| fill_job(&fills, k));
         }
@@ -1776,7 +1879,7 @@ impl Batch {
                 fill_now(fills);
             } else {
                 let due = std::mem::take(&mut self.due);
-                Self::execute_refresh_batch(Vec::new(), due, fills, false);
+                Self::execute_refresh_batch(Vec::new(), due, fills, false, None);
             }
             return;
         }
@@ -1788,7 +1891,8 @@ impl Batch {
             self.refresh_textures();
             Vec::new()
         };
-        Self::execute_refresh_batch(spans, due, fills, false);
+        let lazy = self.lazy_table();
+        Self::execute_refresh_batch(spans, due, fills, false, lazy);
     }
 }
 

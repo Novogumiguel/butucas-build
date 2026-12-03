@@ -42,6 +42,7 @@ use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
 pub(crate) mod merge;
+pub(crate) mod straight;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod trace;
 #[cfg(feature = "diagnostics")]
@@ -82,6 +83,16 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+// CENSUS (a diagnostics build with VICTORY_CLAMP_CENSUS=1): what each bound
+// of this pass cuts, counted in the budget buffer's words 5 to 15 (see
+// `census`). Records of a window clamped ahead are not counted: the title
+// may never run them.
+#if CENSUS
+void note(uint what) {
+    uint told;
+    budget.InterlockedAdd(20 + 4 * what, 1, told);
+}
+#endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -106,6 +117,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = src_args.Load2(src_at);
+#if CENSUS
+        if (!ahead) {
+            note(0);
+            if (want.x == 0xFFFFFFFFu) note(10);
+            if (want.x >= MOST_DRAW) note(1);
+            else if (want.y > (1u << 26) / max(want.x, 1u)) note(2);
+        }
+#endif
         if (ahead && (want.x > (1u << 24) || want.y > (1u << 24))) {
             want = uint2(0, 0);
         }
@@ -122,6 +141,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
         uint3 g = src_args.Load3(src_at);
+#if CENSUS
+        if (!ahead) {
+            note(3);
+            if (g.x == 0xFFFFFFFFu) note(10);
+            if (any(g > uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u))) note(4);
+            else if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) note(5);
+        }
+#endif
         // Up to WIDEST groups in x run as asked (`widest`).
         g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
         // x * y fits 32 bits where it is looked at; the whole count may not.
@@ -133,6 +160,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = src_args.Load3(src_at);
+#if CENSUS
+        if (!ahead) {
+            note(6);
+            if (g.x == 0xFFFFFFFFu) note(10);
+            if (g.x > 65535u) note(7);
+            else if (g.y > 1u || g.z > 1u) note(8);
+        }
+#endif
         // A record over the most a dispatch runs is a slot the title has
         // not filled (the title leaves all ones there): empty,
         // and not counted below either. (65,535 groups of meshlets read
@@ -305,10 +340,82 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// Whether the clamps count what each of their bounds cuts
+/// (`VICTORY_CLAMP_CENSUS=1`, diagnostics builds only; off otherwise, read
+/// once). The counts are in the words 5 to 15 of each list's budget buffer:
+/// 5 draw records, 6 draws emptied for a count of 2^23 or more, 7 draws with
+/// their instances cut, 8 dispatch records, 9 dispatches cut in a dimension,
+/// 10 dispatches over 2^20 groups in all, 11 mesh dispatch records, 12 mesh
+/// dispatches over 65,535 groups (emptied), 13 mesh dispatches cut in y or
+/// z, 14 unused, 15 records whose first word is all ones (any kind). The
+/// budget's own refusals are word 3 as before. Taken at each list's next
+/// submission and told in the frame line `argument clamps cut`.
+pub(crate) fn census() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_CENSUS").is_some_and(|v| v == "1"))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// The words of a list's budget buffer the clamps note into: 5, with the
+/// census 16.
+pub(crate) fn noted() -> u32 {
+    if census() { 16 } else { 5 }
+}
+
+/// The bytes of the budget words after the first, which the list reads back.
+pub(crate) fn noted_bytes() -> u64 {
+    u64::from(noted() - 1) * 4
+}
+
+/// Writes of zero to the budget buffer's words at `at`.
+pub(crate) fn zero_words(at: u64) -> Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> {
+    (0..u64::from(noted())).map(|word| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + word * 4, Value: 0 }).collect()
+}
+
+/// What the clamps cut since the last frame line (the census's words 5 to 15).
+static CENSUS: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+
+/// Takes the census words of a list's mapped budget (`words`), and zeroes the
+/// words the clamps note into.
+///
+/// # Safety
+/// `words` is the list's mapped budget, [`noted`] words.
+pub(crate) unsafe fn take_census(words: *mut u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if census() {
+        for (k, total) in CENSUS.iter().enumerate() {
+            // SAFETY: inside the words, the caller's.
+            total.fetch_add(u64::from(unsafe { words.add(5 + k).read_volatile() }), Relaxed);
+        }
+    }
+    for k in 0..noted() as usize {
+        // SAFETY: inside the words, the caller's.
+        unsafe { words.add(k).write_volatile(0) };
+    }
+}
+
+/// The frame line of the census: what the bounds cut, per frame.
+pub(crate) fn census_line(frames: f64, refused: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    straight::line(frames);
+    if !census() {
+        return;
+    }
+    let c: Vec<f64> = CENSUS.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "argument clamps cut, a frame (a record is counted once for each pass that reads it; windows ahead left out): draws {:.1}, emptied for 2^23 vertices or more {:.2}, instances cut {:.2}; dispatches {:.1}, cut in a dimension {:.2}, over 2^20 groups {:.2}; mesh dispatches {:.1}, over 65,535 groups {:.2}, cut in y or z {:.2}; first word all ones {:.2}; refused by the list's budget {refused:.2}",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[10]
+    );
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n#define CENSUS {}\n{source}", widest(amd(device)), rest(), u32::from(census()));
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.

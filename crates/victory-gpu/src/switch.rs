@@ -33,8 +33,15 @@ macro_rules! toggled {
         {
             static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
             match BIT.get_or_init(|| match $crate::ab::bit($name) {
-                Some(bit) => Err(bit),
-                None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
+                Some(bit) => {
+                    $crate::flight::read($name, "ab");
+                    Err(bit)
+                }
+                None => {
+                    let on = std::env::var_os($name).is_none_or(|v| v != "0");
+                    $crate::flight::read($name, if on { "on" } else { "off" });
+                    Ok(on)
+                }
             }) {
                 Ok(on) => *on,
                 Err(bit) => $crate::ab::on(*bit),
@@ -43,7 +50,11 @@ macro_rules! toggled {
         #[cfg(not(feature = "ab"))]
         {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| std::env::var_os($name).is_none_or(|v| v != "0"))
+            *ON.get_or_init(|| {
+                let on = std::env::var_os($name).is_none_or(|v| v != "0");
+                $crate::flight::read($name, if on { "on" } else { "off" });
+                on
+            })
         }
     }};
 }
@@ -60,8 +71,15 @@ macro_rules! toggled_off {
         {
             static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
             match BIT.get_or_init(|| match $crate::ab::bit($name) {
-                Some(bit) => Err(bit),
-                None => Ok($crate::switch::on($name)),
+                Some(bit) => {
+                    $crate::flight::read($name, "ab");
+                    Err(bit)
+                }
+                None => {
+                    let on = $crate::switch::on($name);
+                    $crate::flight::read($name, if on { "on" } else { "off" });
+                    Ok(on)
+                }
             }) {
                 Ok(on) => *on,
                 Err(bit) => $crate::ab::on(*bit),
@@ -70,7 +88,11 @@ macro_rules! toggled_off {
         #[cfg(not(feature = "ab"))]
         {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| $crate::switch::on($name))
+            *ON.get_or_init(|| {
+                let on = $crate::switch::on($name);
+                $crate::flight::read($name, if on { "on" } else { "off" });
+                on
+            })
         }
     }};
 }
@@ -87,9 +109,12 @@ macro_rules! asked_for {
         let asked = ASKED.get_or_init(|| {
             #[cfg(feature = "ab")]
             if let Some(bit) = $crate::ab::bit($name) {
+                $crate::flight::read($name, "ab");
                 return Err(bit);
             }
-            Ok(std::env::var_os($name).is_some_and(|v| v == "1"))
+            let on = std::env::var_os($name).is_some_and(|v| v == "1");
+            $crate::flight::read($name, if on { "on" } else { "off" });
+            Ok(on)
         });
         match *asked {
             Ok(on) => on,

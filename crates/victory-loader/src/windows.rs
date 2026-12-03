@@ -100,6 +100,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         tracing::warn!(applied = ring, id = "E-LOADER-WINDOWS-NATIVE-RING", "title allocator hooks ({})", crate::hooks::NATIVE_RING_ENV);
     }
     // SAFETY: just mapped, and no title code has run.
+    let tables = unsafe { crate::hooks::r2_tables(loaded.base(), &prepared.original_hash) };
+    if tables > 0 {
+        tracing::info!(applied = tables, "title hooks of VICTORY_NATIVE_R2=2 (the two table allocations and the chunk records)");
+    }
+    // SAFETY: just mapped, and no title code has run.
     let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
     if levers > 0 {
         tracing::warn!(

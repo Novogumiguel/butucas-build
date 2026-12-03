@@ -171,6 +171,8 @@ pub struct Span {
     name: &'static str,
     /// When it began (0: nothing is recorded).
     began: u64,
+    /// The same moment for the flight recorder ([`crate::flight::now`]).
+    flight: u64,
     /// The thread's phase for the freeze catcher, put back when it ends.
     phase: crate::freeze::Held,
 }
@@ -181,6 +183,7 @@ pub fn span(name: &'static str) -> Span {
     Span {
         name,
         began: if on() { ticks() } else { 0 },
+        flight: crate::flight::span_begin(),
         phase: crate::freeze::enter(name),
     }
 }
@@ -190,7 +193,7 @@ impl Span {
     #[inline(always)]
     pub fn next(&mut self, name: &'static str) {
         self.close();
-        (self.name, self.began) = (name, if on() { ticks() } else { 0 });
+        (self.name, self.began, self.flight) = (name, if on() { ticks() } else { 0 }, crate::flight::span_begin());
         self.phase.next(name);
     }
 
@@ -199,6 +202,7 @@ impl Span {
     pub fn end(self) {}
 
     fn close(&mut self) {
+        crate::flight::span_end(self.name, std::mem::take(&mut self.flight));
         let began = std::mem::take(&mut self.began);
         if began != 0 {
             let now = ticks();
@@ -212,7 +216,7 @@ impl Span {
 impl Drop for Span {
     #[inline(always)]
     fn drop(&mut self) {
-        if self.began != 0 {
+        if self.began != 0 || self.flight != 0 {
             self.close();
         }
     }
@@ -298,6 +302,9 @@ pub(super) fn kernel(name: &'static str, bytes: u64, t0: u64) {
 /// `fence` signalled behind them, with the timestamps at `stamp`;
 /// `compute`: a submission of a compute queue of the title's ([`COMPUTE`]).
 pub(crate) fn sent(t0: u64, fence: u64, stamp: Option<usize>, compute: bool) {
+    if let Some(s) = stamp {
+        crate::flight::note_sent(s);
+    }
     if on() {
         let b = stamp.map_or(0, |s| s as u64 + 1) | if compute { COMPUTE } else { 0 };
         put(Kind::Sent, "ExecuteCommandLists", (t0, ticks()), fence, b, 0);

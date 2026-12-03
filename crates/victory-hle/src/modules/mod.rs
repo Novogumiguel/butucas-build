@@ -90,6 +90,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     // The live switch of the loader's hook of the title's fence wait (`VICTORY_FENCE_PARK`).
     #[cfg(windows)]
     victory_loader::set_fence_park_gate(victory_gpu::fence_park);
+    // The flight recorder's rings go beside the crash files.
+    #[cfg(windows)]
+    victory_loader::also_on_crash(victory_gpu::flight::dump_crash);
     // The title's `Sleep`, timed by caller, only when asked for (the import
     // is bound once, so this is a load-time switch).
     #[cfg(all(windows, feature = "diagnostics"))]

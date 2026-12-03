@@ -362,7 +362,7 @@ pub(crate) fn constant_made(address: u64, size: u32, words: [u32; 2]) -> [u32; 5
 /// was taken when its view was made.
 fn constant_index(handle: u64, host: &crate::descriptor::host::HostHeap, words: [u32; 2]) -> Option<u32> {
     // SAFETY: the record of a buffer view, 32 bytes of title memory.
-    let [index, mark, run, at, frame] = unsafe { ((handle + 12) as *const [u32; 5]).read_unaligned() };
+    let [index, mark, run, at, frame] = unsafe { (crate::native_r2::seen(handle + 12) as *const [u32; 5]).read_unaligned() };
     if mark == 0 || mark != constant_mark(host.id(), words, index) || (crate::frame::current() as u32).wrapping_sub(frame) > RING_GOOD {
         return None;
     }
@@ -473,7 +473,7 @@ impl State {
                 }
                 for k in (0..n).filter(|&k| k >= 64 || wanted >> k & 1 != 0) {
                     // SAFETY: a descriptor slot in title memory.
-                    let w = unsafe { ((table + u64::from(k) * 32) as *const [u32; 4]).read_unaligned() };
+                    let w = unsafe { (crate::native_r2::seen(table + u64::from(k) * 32) as *const [u32; 4]).read_unaligned() };
                     // (Of constants, which window: [`constant_made`].)
                     let window = if crate::descriptor::is_constant(w[2]) { w[3].wrapping_mul(0x9e37_79b1) } else { 0 };
                     h.add([w[0], w[1], w[2] ^ window]);

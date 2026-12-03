@@ -78,6 +78,10 @@ struct Tally {
     gs_emitted: usize,
     gs_validated: usize,
     gs_pipelines: usize,
+    /// With store marks: why a program with stores is left unmarked (`emit::marks_why`) → programs.
+    marks_why: BTreeMap<&'static str, usize>,
+    /// The same by the set of classes a program has.
+    marks_why_sets: BTreeMap<String, usize>,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -101,6 +105,12 @@ impl Tally {
 
     fn merge(&mut self, other: Tally) {
         self.containers += other.containers;
+        for (why, n) in other.marks_why_sets {
+            *self.marks_why_sets.entry(why).or_default() += n;
+        }
+        for (why, n) in other.marks_why {
+            *self.marks_why.entry(why).or_default() += n;
+        }
         for (a, b) in self.marks.iter_mut().flatten().zip(other.marks.iter().flatten()) {
             *a += b;
         }
@@ -427,6 +437,14 @@ pub fn run(
             );
         }
     }
+    let mut why: Vec<_> = t.marks_why.iter().collect();
+    why.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+    for (why, n) in why {
+        println!("store marks  unmarked programs with a store of this class (a program may have several): {n:>6}  {why}");
+    }
+    for (set, n) in &t.marks_why_sets {
+        println!("store marks  unmarked programs by the set of classes: {n:>6}  {set}");
+    }
     let (gs_pipelines, gs_lines) = if pipelines {
         geometry_pairs(&lock(&kept_geometry))
     } else {
@@ -696,6 +714,18 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                         });
                         if made.is_ok() {
                             t.marks[usize::from(!compute)][if marked { 0 } else if complete { 2 } else { 1 }] += 1;
+                            if !complete {
+                                if t.list {
+                                    t.lines.push(format!("{}  store marks: unmarked ({})", label(), emit::marks_why_all().join(" + ")));
+                                }
+                                for why in emit::marks_why_all() {
+                                    *t.marks_why.entry(why).or_default() += 1;
+                                }
+                                // (And the set as a whole: which classes come together.)
+                                let mut all = emit::marks_why_all();
+                                all.sort_unstable();
+                                *t.marks_why_sets.entry(all.join(" + ")).or_default() += 1;
+                            }
                         }
                         // (A marked program whose code is the plain one is a mark that is not there.)
                         if marked && let (Ok(m), Ok(plain)) = (&made, emit::emit_with_retries(container, &p, &program, &s, &i, &r)) && m.dxil == plain.dxil {

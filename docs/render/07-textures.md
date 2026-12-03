@@ -399,6 +399,7 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
 | VICTORY_SWEEP / VICTORY_TEXTURE_SWEEP | not set (on) | the once-a-second sweep / the host copy sweep; TEXTURE_SWEEP=whole looks at all each time | once |
 | VICTORY_TEXTURE_KEEP | not set (on) | 0 = old 5 s rule, 1 = old rule with two longer times | once |
 | VICTORY_SWEEP_SPREAD / SWEEP_SLOT_SHOWN | not set (off) | spread the six sweep parts; let go of free dynamic slots' textures | toggled_off! / once |
+| VICTORY_SWEEP_WORKER | not set (off) | the whole once-a-second sweep on the `victory-sweep` thread, off the submitting thread (`host/sweep_worker.rs`) | toggled_off! |
 | VICTORY_BURY_LAG | not set (64, 16 limited RAM) | submissions to wait after the last that could read | once |
 | VICTORY_RETIRE_BATCH / LT_RETIRE_COARSE | 1 / not set | batch the retirements of descriptor slots | toggled_off! / asked_for! |
 | VICTORY_TEXTURE_ROOM_PERCENT | 80 (code default 90) | the card line for new host copies and blocks | once |

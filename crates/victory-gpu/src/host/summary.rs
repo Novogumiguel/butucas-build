@@ -264,8 +264,14 @@ impl HostList {
         // this; the summary is then made on first use.
         if list_summary() && crate::list::thin::wanted() && !self.has_coming() {
             let mut d = self.deferred();
-            d.summary = Some(Arc::new(Summary::of(&d)));
+            let made = Arc::new(Summary::of(&d));
+            d.summary = Some(made.clone());
+            drop(d);
             MADE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            front_ahead::warm_post(made);
+            if super::fills_early::on() {
+                self.fills_at_close();
+            }
         }
     }
 

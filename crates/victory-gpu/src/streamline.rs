@@ -1599,7 +1599,12 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    // (Two timestamps of the card around it, one frame in four: what DLSS costs live, told in the flight line.)
+    let mut timed = crate::host::stamps::probe(&host.list);
+    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    crate::host::stamps::mark(&mut timed, &host.list, crate::flight::P_DLSS);
+    crate::host::stamps::finish(timed, &host.list);
+    let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };

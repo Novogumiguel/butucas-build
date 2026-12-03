@@ -161,6 +161,8 @@ mod tdr;
 mod texture;
 pub mod timeline;
 #[cfg(windows)]
+pub mod flight;
+#[cfg(windows)]
 pub mod fast_wait;
 #[cfg(windows)]
 pub mod titlewrite;
@@ -194,7 +196,11 @@ pub fn frame_phase() -> u32 {
 /// wait parks on the fence's value while it is.
 #[cfg(windows)]
 pub fn fence_park() -> bool {
-    crate::asked_for!("VICTORY_FENCE_PARK")
+    let on = crate::asked_for!("VICTORY_FENCE_PARK");
+    if on {
+        crate::tally!("fence_park.waits_asked");
+    }
+    on
 }
 
 /// Frames the title has begun (its frame waits that ended), for logs.

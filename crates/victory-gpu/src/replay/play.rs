@@ -107,6 +107,9 @@ pub struct Options {
     /// Only the one-group dispatches of the hash and compare passes left out:
     /// the share of those passes a table of runs could save at most.
     pub skip_small_compares: bool,
+    /// Leave out all title draws and dispatches, keeping only the layer's own
+    /// passes, copies, clears and barriers (measures the layer's card overhead).
+    pub skip_title_work: bool,
     /// The compare's results of an earlier run (one dword a piece): the
     /// compare passes are cut to the pieces it found changed. An oracle for
     /// what a perfect predictor of shader writes could save; the replay only.
@@ -161,6 +164,7 @@ impl Default for Options {
             batch_clamps: 0,
             skip_hash_passes: false,
             skip_small_compares: false,
+            skip_title_work: false,
             compare_oracle: None,
             one_submit: false,
             merge: true,
@@ -190,6 +194,7 @@ impl Options {
             || native_cfg().is_some()
             || census_cuts().is_some()
             || self.skip_small_compares
+            || self.skip_title_work
             || self.compare_oracle.is_some()
             || self.one_submit
             || self.wait_all
@@ -207,6 +212,7 @@ impl Options {
             batch_clamps: 0,
             skip_hash_passes: false,
             skip_small_compares: false,
+            skip_title_work: false,
             compare_oracle: None,
             one_submit: false,
             wait_all: false,
@@ -2293,6 +2299,13 @@ impl Player {
         }
         let hash = self.pipelines_named(COMPARE);
         let clamp = self.pipelines_named(CLAMP);
+        let ours: HashSet<u32> = self
+            .frame
+            .pipelines
+            .iter()
+            .filter(|p| p.name.starts_with("victory:"))
+            .map(|p| p.id)
+            .collect();
         let compute: HashSet<u32> = self
             .frame
             .pipelines
@@ -2303,10 +2316,13 @@ impl Player {
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
-        let (mut skipped, mut hashed, mut small, mut oracle, mut uavs, mut merged) = (0, 0, 0, 0, 0, 0);
+        let (mut skipped, mut title_skipped, mut hashed, mut small, mut oracle, mut uavs, mut merged) = (0, 0, 0, 0, 0, 0, 0);
+        let mut bar_counts = [0u32; 5];
         let mut dropped = (0u32, 0u64);
         let census = census_cuts();
         let mut table: BTreeMap<String, (u32, u64)> = BTreeMap::new();
+        // Executions of a clamp's scratch buffer: sent to the kept results, and left reading it.
+        let mut clamp_reads = (0u32, 0u32);
         let mut place = 0;
         let mut out = Vec::new();
         for s in &self.frame.submits {
@@ -2329,7 +2345,10 @@ impl Player {
                 if o.skip_clamps
                     && let Some(c) = clamps.get(here as usize)
                 {
-                    cmds = edit::skip_clamps(cmds, c);
+                    let (edited, redirected, missed) = edit::skip_clamps(cmds, c);
+                    cmds = edited;
+                    clamp_reads.0 += redirected;
+                    clamp_reads.1 += missed;
                 }
                 if o.batch_clamps > 0 {
                     let scratch = edit::BATCH_SCRATCH - here;
@@ -2350,6 +2369,16 @@ impl Player {
                     }
                 }
                 let mut n;
+                if o.no_barriers || o.skip_title_work {
+                    let bc = edit::count_barriers(&cmds);
+                    for i in 0..5 {
+                        bar_counts[i] += bc[i];
+                    }
+                }
+                if o.skip_title_work {
+                    (cmds, n) = edit::skip_other_pipelines(cmds, &ours);
+                    title_skipped += n;
+                }
                 if !skip.is_empty() {
                     (cmds, n) = edit::skip_pipelines(cmds, &skip);
                     skipped += n;
@@ -2408,6 +2437,12 @@ impl Player {
                 report.notes.push(format!("--batch-clamps failed: {e:#}"));
             }
         }
+        if o.skip_clamps {
+            report.notes.push(format!(
+                "--skip-clamps: {} indirect executions read the kept results, {} still read their scratch buffer",
+                clamp_reads.0, clamp_reads.1
+            ));
+        }
         if !skip.is_empty() {
             report
                 .notes
@@ -2427,6 +2462,18 @@ impl Player {
             report
                 .notes
                 .push(format!("--compare-oracle took {oracle} pieces out of the compare passes"));
+        }
+        if o.skip_title_work {
+            report.notes.push(format!(
+                "--skip-title-work left out {title_skipped} title commands (kept {} victory: pipelines)",
+                ours.len()
+            ));
+        }
+        if o.no_barriers || o.skip_title_work {
+            report.notes.push(format!(
+                "barriers before edit: {} global UAV, {} per-resource UAV, {} transitions, {} aliases, {} enhanced calls",
+                bar_counts[0], bar_counts[1], bar_counts[2], bar_counts[3], bar_counts[4]
+            ));
         }
         if o.no_barriers {
             report.notes.push(format!(

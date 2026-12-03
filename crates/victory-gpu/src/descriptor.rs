@@ -221,6 +221,45 @@ fn mirror(handle: u64) {
     }
 }
 
+/// `VICTORY_HEAP_WATCH=1` (off; live with `VICTORY_AB=<s>,VICTORY_HEAP_WATCH`): [`sync_heaps`] reads of a
+/// changed page only the records it then looks at, and not a page that holds none of them.
+///
+/// Where the bytes are: title memory (the heap's records, written by the title), read once into the
+/// thread's page buffer and compared with the records last seen. Before, the whole 64 KiB page was
+/// copied and the compare looked only at the slots that have host counterparts
+/// ([`changed_slots`]: a capped host heap has none for the title's reserved slots), so the rest of the
+/// page was a copy nobody read (run memcen3-1203-0631, diagnostics: 16.3 MB read a frame at
+/// `descriptor.rs` `read_into` for 146,591 slots, 4.7 MB, looked at). With the switch the read is
+/// `[first slot, first slot + count)` and a page with no such slot is not read at all. The bytes that
+/// are compared, and what is mirrored, are the same ones; a page that fails to read still fails only
+/// for the bytes the compare needs. Nothing is written, no state of the watch changes. The stats line
+/// "heap watch" counts what was not read.
+#[cfg(windows)]
+fn heap_watch() -> bool {
+    crate::toggled_off!("VICTORY_HEAP_WATCH")
+}
+
+/// `VICTORY_HEAP_WATCH_ASK=1` (off, with `VICTORY_HEAP_WATCH`): [`sync_heaps`] asks the watch only about the
+/// heap's slots that have host counterparts (to the end of the 64 KiB page that holds the last), not the
+/// reserved slots the title's frame allocator writes for per-draw tables, which nothing here reads.
+///
+/// Rule 1 and the journal: the pages left out are asked by nobody here, and what any copy or table that
+/// reads them needs is asked by its own refresh or by the submission's verify, which note writes in the
+/// journal by their own askings; a write found by an asking is in the journal for every reader, and
+/// `Tracked::take` keeps its own record of the pages it saw, which the narrower range leaves alone.
+/// What moves: a guarded block of the left-out part is re-guarded by the next asking that names it
+/// (a refresh, on the lane) and not by this thread's round; the line counts the bytes not asked and the
+/// protect and fault counts of the census (`VICTORY_MEM_CENSUS`) show whether that moved work onto the lane.
+#[cfg(windows)]
+fn heap_watch_ask() -> bool {
+    heap_watch() && crate::toggled_off!("VICTORY_HEAP_WATCH_ASK")
+}
+
+/// Per frame line of [`heap_watch`]: bytes of the changed pages not read, pages with no host slot not read,
+/// bytes of the heaps not asked.
+#[cfg(windows)]
+static HEAP_WATCH_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
 fn sync_on() -> bool {
@@ -549,6 +588,9 @@ pub(crate) fn sync_heaps() {
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
     let mut kinds = [0u64; 5];
     let mut short = 0u64;
+    let (mut unread, mut skipped, mut unasked) = (0u64, 0u64, 0u64);
+    let narrow = heap_watch();
+    let narrow_ask = heap_watch_ask();
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
     let (pages_a_job, records_a_job) = sync_jobs();
@@ -565,6 +607,16 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
+        // Where the watch is asked to (`heap_watch_ask`): the end of the page that holds the last slot
+        // with a host counterpart, so that a page the take looks at is whole (a partial page stays
+        // changed and would be read at every round).
+        let ask_end = if narrow_ask {
+            let used = (start as usize).saturating_add(mirrored_count as usize * step as usize);
+            used.next_multiple_of(crate::watch::PAGE).min(end as usize)
+        } else {
+            end as usize
+        };
+        unasked += (end as usize - ask_end) as u64;
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
@@ -599,7 +651,7 @@ pub(crate) fn sync_heaps() {
             if crate::port_descriptors::ask_due(frame) {
                 let began = std::time::Instant::now();
                 let phase = crate::timeline::span("the heaps' records: asking (renderer port 2's fallback)");
-                let taken = written.take(start as usize, end as usize);
+                let taken = written.take(start as usize, ask_end);
                 phase.end();
                 spent[0] += since(began);
                 crate::port_descriptors::asked(&taken);
@@ -627,7 +679,7 @@ pub(crate) fn sync_heaps() {
             }
         } else {
             let began = std::time::Instant::now();
-            let taken = written.take(start as usize, end as usize);
+            let taken = written.take(start as usize, ask_end);
             spent[0] += since(began);
             for (range_from, range_end) in taken {
                 let mut page = range_from & !(crate::watch::PAGE - 1);
@@ -684,13 +736,27 @@ pub(crate) fn sync_heaps() {
                     // The page's records are read through the kernel, into a
                     // copy: a page the title unmaps meanwhile fails the read
                     // where 2,048 reads in place would fault.
-                    page_bytes.resize(to - from, 0);
+                    let (from, whole) = if narrow {
+                        // Only the records the compare looks at (`heap_watch`).
+                        let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                        let want = (count * step) as usize;
+                        out.unread += ((to - from) - want) as u64;
+                        if want == 0 {
+                            out.pages += 1;
+                            out.skipped += 1;
+                            continue;
+                        }
+                        (lead, want)
+                    } else {
+                        (from, to - from)
+                    };
+                    page_bytes.resize(whole, 0);
                     if !crate::host::read_into(from as *const u8, &mut page_bytes) {
                         continue;
                     }
                     out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
-                    out.bytes += (to - from) as u64;
+                    out.views += u64::from(crate::watch::guarded(from, from + whole));
+                    out.bytes += whole as u64;
                     let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
                         continue;
                     };
@@ -765,6 +831,8 @@ pub(crate) fn sync_heaps() {
             bytes += part.bytes;
             looked += part.looked;
             short += part.short;
+            unread += part.unread;
+            skipped += part.skipped;
             tabled += part.tabled;
             kinds[0] += part.nothing;
             later += part.wait.len() as u64;
@@ -801,6 +869,9 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     SYNC_SHORT.fetch_add(short, Relaxed);
+    for (count, n) in HEAP_WATCH_STATS.iter().zip([unread, skipped, unasked]) {
+        count.fetch_add(n, Relaxed);
+    }
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read
@@ -847,6 +918,9 @@ struct SyncPart {
     kinds: [u64; 5],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
+    /// [`heap_watch`]: bytes of the page not read, pages with no host slot not read.
+    unread: u64,
+    skipped: u64,
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.
@@ -906,13 +980,17 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     crate::port_descriptors::line(frames);
-    let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    host::view_line(frames);
+    crate::shadow::find_line(frames);
+    let [twins, moved, lost, copied] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
-            "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
+            "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null); \
+             {:.0} copied from the raw view they repeat instead of made again (VICTORY_TWIN_COPY)",
             twins as f64 / frames,
             moved as f64 / frames,
-            lost as f64 / frames
+            lost as f64 / frames,
+            copied as f64 / frames
         );
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
@@ -921,6 +999,18 @@ pub(crate) fn sync_line(frames: f64) {
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
     if pages == 0 {
         return;
+    }
+    let [unread, no_slot, unasked] = [0, 1, 2].map(|i| HEAP_WATCH_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if heap_watch() {
+        tracing::info!(
+            "heap watch (VICTORY_HEAP_WATCH=1, VICTORY_HEAP_WATCH_ASK={}) per frame: {:.2} MB of the {:.2} MB the changed pages held not read, \
+             {:.1} pages with no host slot not read; {:.2} MB of the heaps not asked",
+            u8::from(heap_watch_ask()),
+            unread as f64 / (1 << 20) as f64 / frames,
+            split[1] / (1 << 20) as f64 / frames + unread as f64 / (1 << 20) as f64 / frames,
+            no_slot as f64 / frames,
+            unasked as f64 / (1 << 20) as f64 / frames
+        );
     }
     if sync_in_place() {
         tracing::info!(
@@ -1147,6 +1237,10 @@ pub(crate) fn constant_slots(buffer: &windows::Win32::Graphics::Direct3D12::ID3D
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        if self.memory.is_none() {
+            crate::origin::heap_gone(self.start as usize);
+        }
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         // The host heap's address is the key of its run in `memory::HEAPS`
         // (idea from the RAZDA4A-XEN fork, its issue 2234).
@@ -1941,7 +2035,7 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let words = unsafe { (crate::native_r2::seen(handle) as *const [u32; 3]).read_unaligned() };
     (words[0] == VIEW_TAG).then_some(words)
 }
 
@@ -1951,7 +2045,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = unsafe { (crate::native_r2::seen(handle) as *const [u32; 3]).read_unaligned() };
     crate::list::thin::looked_at(handle, [tag, i, generation]);
     if tag != VIEW_TAG {
         return None;
@@ -1969,6 +2063,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
+        crate::port_cbv::cbv_made(address, size);
         record(handle, View::Constant(address, size));
     } else {
         // A null description makes a null view: the slot keeps no record of
@@ -2210,7 +2305,7 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let record = unsafe { (handle as *const RtvRecord).read_unaligned() };
+    let record = unsafe { (crate::native_r2::seen(handle) as *const RtvRecord).read_unaligned() };
     (record.tag == tag).then_some(record)
 }
 
@@ -2264,6 +2359,10 @@ pub(crate) extern "system" fn create_heap(
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if placed {
+        crate::origin::heap(start as usize, size as usize, visible);
+    }
     // Renderer port #2: the title's own stores tell this heap's slots.
     #[cfg(windows)]
     if placed && visible && desc.kind == VIEWS_KIND {

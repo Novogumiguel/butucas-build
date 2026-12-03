@@ -89,6 +89,65 @@ pub(crate) unsafe fn fence_park(base: usize, hash: &blake3::Hash) -> usize {
     usize::from(unsafe { apply(base, &patch) })
 }
 
+/// `VICTORY_NATIVE_R2=2`: the title's table allocation draws from a ring in the gap in front of R2, and its chunk records of
+/// the gap are kept taken (`victory_core::r2gap`). Two places of the title: the entry of the table allocation (replaced by a
+/// jump to `r2gap::tables`: all its instructions are replaced, none displaced) and the call that builds the chunk records
+/// (a call to a stub that makes that call and then `r2gap::trimmed`). Both are checked byte for byte; the table hook goes first
+/// so that a refusal of the second leaves it passing every call to the title's own allocator. Returns how many applied.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+pub(crate) unsafe fn r2_tables(base: usize, hash: &blake3::Hash) -> usize {
+    if !std::env::var_os("VICTORY_NATIVE_R2").is_some_and(|v| v == "2") || !crate::prepare::known_build(hash) {
+        return 0;
+    }
+    if !victory_core::r2gap::set_image(base) {
+        return 0;
+    }
+    let Some(mut entry) = patch_at("r2 tables: the table allocation draws from the gap", "r2.tables", vec![]) else { return 0 };
+    let Some(mut call) = patch_at("r2 chunks: the gap's chunk records are kept taken", "r2.init_call", vec![0; 5]) else { return 0 };
+    let Some(init) = title::number("r2.init.rva").and_then(|n| usize::try_from(n).ok()) else { return 0 };
+    if entry.expect.len() < 14 || call.expect.len() != 5 || call.expect[0] != 0xE8 {
+        return 0;
+    }
+    let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
+    jump.extend((victory_core::r2gap::tables as *const () as usize as u64).to_le_bytes());
+    jump.resize(entry.expect.len(), 0x90);
+    entry.new = jump;
+    // sub rsp, 0x28; mov rax, init; call rax; mov rax, trimmed; call rax; add rsp, 0x28; ret
+    let mut code = vec![0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8];
+    code.extend(((base + init) as u64).to_le_bytes());
+    code.extend([0xFF, 0xD0, 0x48, 0xB8]);
+    code.extend((victory_core::r2gap::trimmed as *const () as usize as u64).to_le_bytes());
+    code.extend([0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    let at = base + call.rva;
+    let Some(stub) = crate::fence_park::code_near(at, &code) else {
+        tracing::warn!("r2 chunks: no page within reach of the title's code");
+        return 0;
+    };
+    let rel = (stub as i64 - (at as i64 + 5)) as i32;
+    call.new = [&[0xE8][..], &rel.to_le_bytes()].concat();
+    // SAFETY: forwarded from this function's contract.
+    if !unsafe { apply(base, &entry) } {
+        return 0;
+    }
+    // The compute context has a table allocation of its own with the same shape (its tables were left in card memory).
+    let second = patch_at("r2 tables: the compute context's table allocation draws from the gap", "r2.tables2", vec![]).filter(|p| p.expect.len() >= 14).map(|mut p| {
+        let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
+        jump.extend((victory_core::r2gap::tables2 as *const () as usize as u64).to_le_bytes());
+        jump.resize(p.expect.len(), 0x90);
+        p.new = jump;
+        p
+    });
+    // SAFETY: as above.
+    let mut applied = 1 + usize::from(unsafe { apply(base, &call) });
+    if let Some(second) = second {
+        // SAFETY: as above.
+        applied += usize::from(unsafe { apply(base, &second) });
+    }
+    applied
+}
+
 /// Environment variable that pins the title's internal render scale
 /// (`0.2..=1.0` of the output size). Testing lever, off by default.
 pub(crate) const RENDER_SCALE_ENV: &str = "VICTORY_RENDER_SCALE";

@@ -200,6 +200,12 @@ pub(crate) fn descriptor_fast() -> bool {
     crate::asked_for!("VICTORY_DESCRIPTOR_FAST")
 }
 
+/// `VICTORY_TABLE_PREFETCH=1` (off by default; live with `VICTORY_AB` in an `ab` build): see
+/// [`HostHeap::warm_run`].
+pub(crate) fn table_prefetch() -> bool {
+    crate::asked_for!("VICTORY_TABLE_PREFETCH")
+}
+
 /// Whether the slots' resources are held without locks ([`FreeSlot`]).
 ///
 /// Off by default; `VICTORY_HEAP_KEEP_FREE=1`, read when a heap is made (a
@@ -1041,7 +1047,7 @@ pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::syn
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
 fn record_key(handle: u64) -> u64 {
     // SAFETY: the handle is a descriptor slot in title memory.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = unsafe { (crate::native_r2::seen(handle) as *const [u32; 3]).read_unaligned() };
     if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
 }
 
@@ -2263,6 +2269,13 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         0
     };
     (Some(bytes), kind)
+}
+
+/// The bytes of one element of a buffer view (the store marks' typed stores): the size of the
+/// format of a typed view, the stride of a structured one, 1 for a raw one; 0 if `view` is no
+/// buffer view or its format has no size.
+pub(crate) fn view_element_bytes(view: &View) -> u32 {
+    view_stride_and_kind(view).0.unwrap_or(0)
 }
 
 /// Whether the views' title addresses are entered beside their strides
@@ -3590,7 +3603,7 @@ impl HostHeap {
             return false;
         }
         // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = unsafe { (crate::native_r2::seen(handle) as *const [u32; 3]).read_unaligned() };
         let key = u64::from(generation) << 32 | u64::from(i);
         if tag != VIEW_TAG {
             return false;
@@ -4685,7 +4698,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let kept = make_twinned(view, self.at(index), self.twin(index), false);
         if kept.is_none() {
             null_for(view, self.at(index));
         }
@@ -4753,6 +4766,7 @@ impl HostHeap {
                         views.made.insert(words, made);
                     }
                     Persisted::Absent => {
+                        view_tally(3);
                         let at = views.alloc(recording)?;
                         let Some(made) = views.build(&words, at, recording, stamp, true) else {
                             views.release(at);
@@ -4767,9 +4781,13 @@ impl HostHeap {
             if listed_lean()
                 && let Some(made) = views.made.get(&words)
             {
+                view_tally(0);
                 return Some(self.listed_write(views, made, index, batch, holds));
             }
-            if !views.made.contains_key(&words) {
+            if views.made.contains_key(&words) {
+                view_tally(0);
+            } else {
+                view_tally(3);
                 let at = views.alloc(recording)?;
                 let Some(made) = views.build(&words, at, recording, (0, 0), false) else {
                     views.release(at);
@@ -4996,6 +5014,13 @@ impl HostHeap {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
     }
 
+    /// Whether slot `index` shows a raw twin that was made (a constant buffer's, by
+    /// [`constant_twinned`]): what a table kept in place needs of a constant buffer's slot
+    /// (`VICTORY_TABLES_INPLACE`), since translated shaders read it there.
+    pub(crate) fn twin_shown(&self, index: u32) -> bool {
+        self.twins.get(index as usize).is_some_and(|made| made.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// The raw twin of slot `index` was made by this thread ([`make_twinned`]),
     /// or is a null view if it was not.
     fn twin_made(&self, index: u32, made: bool) {
@@ -5037,6 +5062,43 @@ impl HostHeap {
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
         if let Some(old) = self.keep_swap(index, resource) {
             crate::host::retire_resource_batched(old);
+        }
+    }
+
+    /// `VICTORY_TABLE_PREFETCH`: the cache lines that hold the per-slot state of the run of dynamic slots
+    /// `first..first + n` a list thread is about to fill (the slot mutexes or, with
+    /// `VICTORY_HEAP_KEEP_FREE`, the slot words; the `owns` flags) are asked for before the loop that writes
+    /// them, so the misses of a table's slots overlap and do not come one by one inside the loop. The
+    /// run is the thread's own (taken by `dynamic_waiting`), last written by whichever thread held it a
+    /// frame ago, so each first touch is a transfer from another core; the sampled profile of the list
+    /// threads has the slot mutex's lock at 4 % of all samples in `keep_swap`, which does no waiting
+    /// (contended waits are separate rows). Moves no byte and changes no value; a prefetch cannot fault.
+    /// At most 256 slots a call. Where the bytes are: none, this is the heap's own bookkeeping in PC memory.
+    pub(crate) fn warm_run(&self, first: u32, n: u32) {
+        fn lines<T>(run: &[T]) {
+            let step = (64 / size_of::<T>().max(1)).max(1);
+            for item in run.iter().step_by(step) {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: a prefetch is a hint; it reads nothing the program sees and cannot fault. The
+                // pointer is to a live element anyway.
+                unsafe {
+                    core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(std::ptr::from_ref(item).cast());
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = item;
+            }
+        }
+        let (first, n) = (first as usize, n.min(256) as usize);
+        if !self.kept_free.is_empty() {
+            let end = (first + n).min(self.kept_free.len());
+            lines(self.kept_free.get(first..end).unwrap_or(&[]));
+        } else {
+            let end = (first + n).min(self.kept.len());
+            lines(self.kept.get(first..end).unwrap_or(&[]));
+        }
+        if let Some(k) = first.checked_sub(self.count as usize) {
+            let end = (k + n).min(self.owns.len());
+            lines(self.owns.get(k..end).unwrap_or(&[]));
         }
     }
 
@@ -5564,7 +5626,7 @@ impl HostHeap {
     /// words at `handle` are a view's.
     pub(crate) fn record_key(handle: u64) -> Option<u64> {
         // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = unsafe { (crate::native_r2::seen(handle) as *const [u32; 3]).read_unaligned() };
         (tag == VIEW_TAG).then(|| u64::from(generation) << 32 | u64::from(i))
     }
 
@@ -5599,7 +5661,7 @@ impl HostHeap {
             return None;
         }
         // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = unsafe { (crate::native_r2::seen(handle) as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         // Made from this record, and nothing has changed it: most of the
@@ -5727,7 +5789,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                crate::slowmake::timed(crate::slowmake::MAKE, || make_twinned(&view, self.at(index), self.twin(index)))
+                crate::slowmake::timed(crate::slowmake::MAKE, || make_twinned(&view, self.at(index), self.twin(index), false))
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
@@ -6199,10 +6261,74 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .is_some_and(|end| end <= width)
 }
 
+/// How the views of lists' tables were found since the last frame line: in
+/// the recording already, carried from an earlier recording (`VICTORY_VIEWS_PERSIST`),
+/// stale and made again, made new. Summed per thread and put in the shared
+/// counts now and then.
+static VIEW_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+thread_local! {
+    static VIEW_TALLY: std::cell::Cell<[u32; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+fn view_tally(kind: usize) {
+    VIEW_TALLY.with(|t| {
+        let mut n = t.get();
+        n[kind] += 1;
+        if n.iter().sum::<u32>() >= 1024 {
+            for (i, c) in n.iter().enumerate() {
+                VIEW_STATS[i].fetch_add(u64::from(*c), std::sync::atomic::Ordering::Relaxed);
+            }
+            n = [0; 4];
+        }
+        t.set(n);
+    });
+}
+
+/// With the frame line: how the views of lists' tables were found, per frame
+/// over `frames`. Each one a record names is looked for once for each slot of
+/// a table that holds it; a made view is a driver call (two with its raw twin).
+pub(crate) fn view_line(frames: f64) {
+    let [same, carried, stale, made] = [0, 1, 2, 3].map(|i| VIEW_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if same + carried + stale + made == 0 {
+        return;
+    }
+    tracing::info!(
+        "views of lists' tables per frame (VICTORY_VIEWS_PERSIST={}): {:.0} found made for the recording, {:.0} carried over from an earlier one, {:.0} stale and made again, {:.0} made new",
+        u8::from(views_persist()),
+        same as f64 / frames,
+        carried as f64 / frames,
+        stale as f64 / frames,
+        made as f64 / frames
+    );
+}
+
 /// Raw twins ([`raw_twins`]) made since the last frame line, and those of them that
 /// do not begin on 16 bytes, as a raw view must ([`move_raw`]), and those of
 /// these that could not be moved there (null).
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether the raw twin of a buffer view `(first, count, stride, raw)` made
+/// in `format` is that view's own descriptor, so that it can be copied from
+/// the slot the view was just made in instead of made again
+/// (`VICTORY_TWIN_COPY=1`, off by default, live with `VICTORY_AB`): the view
+/// is raw already (R32 typeless, no stride, the raw flag) and the twin's window
+/// ([`twin_window`]) is its range exactly, with no bytes to move. The
+/// descriptor a device makes for the same resource and the same view
+/// description is the same, so the card reads the same bytes either way; what
+/// it saves is a view-making call into the driver (a buffer view costs some
+/// 62 ns hot against 3 ns for a copy, example `driver_call_bench`; the list
+/// threads made 12,000 twins a frame, 4 % of their samples under `buffer_srv`).
+/// `private`: the slot the view went to is in a heap the card does not see
+/// (a shader-visible heap is not read by the CPU: write-combined memory).
+fn twin_is_view(private: bool, format: DXGI_FORMAT, (first, count, stride, raw): (u64, u32, u32, bool), window: Option<(u64, u32, u32)>) -> bool {
+    private
+        && crate::toggled_off!("VICTORY_TWIN_COPY")
+        && raw
+        && stride == 0
+        && format == DXGI_FORMAT_R32_TYPELESS
+        && window == Some((first, count, 0))
+}
 
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
@@ -6269,6 +6395,7 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    private: bool,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
@@ -6353,7 +6480,14 @@ fn buffer_srv(
     };
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
+        if twin_is_view(private, desc.Format, (first, count, stride, raw), window) {
+            // The twin of a view that is raw already is that view again (same
+            // bytes, same range): its descriptor is copied from the slot just
+            // made, not made by a second driver call.
+            // SAFETY: two slots of our heaps, the source one the card does not see.
+            unsafe { host.device.CopyDescriptorsSimple(1, twin, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            TWINS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if let Some((first, count, by)) = window {
             desc.Format = DXGI_FORMAT_R32_TYPELESS;
             desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
                 FirstElement: first,
@@ -6389,6 +6523,7 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    private: bool,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
@@ -6481,7 +6616,12 @@ fn buffer_uav(
     };
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
+        if twin_is_view(private, desc.Format, (first, count, stride, raw), window) {
+            // As for [`buffer_srv`]: the raw twin of a raw view is its descriptor again.
+            // SAFETY: two slots of our heaps, the source one the card does not see.
+            unsafe { host.device.CopyDescriptorsSimple(1, twin, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            TWINS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if let Some((first, count, by)) = window {
             desc.Format = DXGI_FORMAT_R32_TYPELESS;
             desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
                 FirstElement: first,
@@ -6715,7 +6855,7 @@ const LOWEST_MAPPED: u64 = 0x1_0000;
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    make_twinned(view, at, None)
+    make_twinned(view, at, None, false)
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
@@ -6725,6 +6865,7 @@ fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    private: bool,
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
@@ -6872,7 +7013,7 @@ fn make_twinned(
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv(data as u64, len, srv_desc(desc), at, twin, private)
             } else {
                 None
             }
@@ -6882,7 +7023,7 @@ fn make_twinned(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, private)
                     }
                     _ => None,
                 };
@@ -6990,9 +7131,9 @@ fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav(address, len, uav_desc(words), at, twin, private)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv(address, len, srv_desc(words), at, twin, private)
             }
         }
     }
@@ -9592,12 +9733,15 @@ impl ListViews {
             return Persisted::Absent;
         };
         if e.rec == recording {
+            view_tally(0);
             return Persisted::Hit;
         }
         let good = e.lasting && e.mark == mark && (e.gone == gone || super::view_at(words[1], words[2]).is_some());
         if !good {
+            view_tally(2);
             return Persisted::Stale(e.at);
         }
+        view_tally(1);
         e.gone = gone;
         e.rec = recording;
         e.used = recording;
@@ -9617,7 +9761,7 @@ impl ListViews {
             return None;
         }
         let twin = twinned(&view);
-        let kept = make_twinned(&view, self.slot(at), Some(self.slot(at + 1)))?;
+        let kept = make_twinned(&view, self.slot(at), Some(self.slot(at + 1)), true)?;
         let stride_word = view_stride_word(&view);
         let listed = Listed {
             kind: crate::draw::view_kind(&view),

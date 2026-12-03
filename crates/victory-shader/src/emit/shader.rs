@@ -133,6 +133,12 @@ pub const USER_MARK_ORIGIN: u32 = 0x107;
 /// has it marks every store it makes to a buffer view (and no program that
 /// lacks it does).
 pub const USER_MARK_SLOT: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host computes, only for a program translated
+/// with `VICTORY_STORE_MARKS_TYPED=1` that stores through a typed buffer view: the bytes of one
+/// element of the view at dword `dword` of the table of root parameter `slot` (the size of its
+/// format). A typed store at element `i` is at byte `i * element` of the view, which the
+/// program's marks need ([`USER_MARK_ORIGIN`]).
+pub const USER_MARK_ELEMENT: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

@@ -430,9 +430,13 @@ pub(crate) fn hold_present(deadline: Option<Instant>, card: Option<&dyn Fn(Durat
         // time-critical and gives the priority back at its end.
         let _boost = Boost::new();
         let hold = at.saturating_duration_since(Instant::now());
+        crate::tally!("present_deadline.held_us", hold.as_micros());
         if let Some(card) = card {
             let done = card(hold.saturating_sub(spin()));
             CARD[usize::from(done)].fetch_add(1, Ordering::Relaxed);
+            if !done {
+                crate::tally!("present_deadline.card_not_done");
+            }
         }
         let hold = at.saturating_duration_since(Instant::now());
         let early = hold.saturating_sub(spin());
@@ -442,6 +446,10 @@ pub(crate) fn hold_present(deadline: Option<Instant>, card: Option<&dyn Fn(Durat
         while Instant::now() < at {
             std::hint::spin_loop();
         }
+    }
+    if on && arrived >= 0 {
+        // Already past the tick when the hold was asked: nothing to hold.
+        crate::tally!("present_deadline.late_us", arrived as u64);
     }
     let called = signed_us(Instant::now(), at);
     HIST[usize::from(on)][0][bucket(arrived)].fetch_add(1, Ordering::Relaxed);

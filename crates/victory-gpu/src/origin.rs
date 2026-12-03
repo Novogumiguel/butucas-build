@@ -1,4 +1,5 @@
-//! A census of title memory by origin (`VICTORY_ORIGIN_CENSUS=1`; off without it).
+//! A census of title memory by origin (`VICTORY_ORIGIN_CENSUS=1`; off without it), and by class
+//! (`VICTORY_MEM_CENSUS=1`, below).
 //!
 //! Every address range the title gets from `XMemVirtualAlloc`, `XMemAlloc` or
 //! `XMemMapPhysicalPages` is tagged with the title's code that asked: the three
@@ -20,15 +21,45 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::Mutex;
 
-/// Whether the census is on, read once.
-pub(crate) fn on() -> bool {
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    match STATE.load(Relaxed) {
+/// Whether `name` is set to 1, read once into `cell`.
+fn flag(cell: &AtomicU8, name: &str) -> bool {
+    match cell.load(Relaxed) {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("VICTORY_ORIGIN_CENSUS").is_some_and(|v| v == "1");
-            STATE.store(if on { 2 } else { 1 }, Relaxed);
+            let on = std::env::var_os(name).is_some_and(|v| v == "1");
+            cell.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+/// Whether the per-origin lines are on (`VICTORY_ORIGIN_CENSUS=1`), read once.
+fn detail() -> bool {
+    static CELL: AtomicU8 = AtomicU8::new(0);
+    flag(&CELL, "VICTORY_ORIGIN_CENSUS")
+}
+
+/// Whether the census by class is on (`VICTORY_MEM_CENSUS=1`, off by default, read once). It adds up what the
+/// origin tags hold, by what the memory is for, and adds the readers of ours by call site (`read`), the ranges
+/// shaders are bound to (`bound`) and the title's placed descriptor heaps (`heap`). It changes no byte and no
+/// order: it only counts, under one lock a call, so it belongs to a diagnostics run. The line it writes is
+/// "memory census by class".
+pub(crate) fn classes() -> bool {
+    static CELL: AtomicU8 = AtomicU8::new(0);
+    flag(&CELL, "VICTORY_MEM_CENSUS")
+}
+
+/// Whether any census is on: the tags are kept, the counters added to.
+pub(crate) fn on() -> bool {
+    static CELL: AtomicU8 = AtomicU8::new(0);
+    // (Either switch; the first call reads both.)
+    match CELL.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = detail() || classes();
+            CELL.store(if on { 2 } else { 1 }, Relaxed);
             on
         }
     }
@@ -78,6 +109,13 @@ struct Origin {
     other_calls: u64,
     other_bytes: u64,
     other_ns: u64,
+    /// Sticky, for the class: a fetch or a landing (the card wrote here), a send or a refresh (the CPU wrote here).
+    card_wrote: bool,
+    cpu_wrote: bool,
+    /// Ranges shaders were bound to here (draws and dispatches), and of them as unordered access.
+    bound_calls: u64,
+    bound: u64,
+    bound_uav: u64,
 }
 
 thread_local! {
@@ -116,6 +154,12 @@ struct State {
     unknown: Origin,
     /// Bytes in R2's bump chunks ([`CHUNKS`]).
     bump: Origin,
+    /// The title's descriptor heaps that live in its own memory (placed): start -> (length, shader visible).
+    heaps: BTreeMap<usize, (usize, bool)>,
+    /// What lies in those heaps (they are inside the chunk area, or elsewhere).
+    heap: Origin,
+    /// Readers of ours by class and call site: calls, bytes, ns.
+    readers: BTreeMap<(usize, &'static str, u32), [u64; 3]>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -175,19 +219,115 @@ pub fn freed(at: usize, len: usize) {
     }
 }
 
-fn with(at: usize, add: impl FnOnce(&mut Origin)) {
-    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(state) = guard.as_mut() else { return };
+/// Where an address lies: a placed descriptor heap, R2's chunk area, a region some call of the title made, or none.
+#[derive(Clone, Copy)]
+enum Where {
+    Heap,
+    Bump,
+    Id(usize),
+    Unknown,
+}
+
+fn locate(state: &State, at: usize) -> Where {
     let find = |m: &BTreeMap<usize, (usize, usize, u64)>| {
         m.range(..=at).next_back().filter(|&(&b, &(l, _, _))| at < b + l).map(|(_, &(_, id, _))| id)
     };
+    if state.heaps.range(..=at).next_back().is_some_and(|(&b, &(l, _))| at < b + l) {
+        return Where::Heap;
+    }
     let (lo, hi) = (CHUNKS.0.load(std::sync::atomic::Ordering::Relaxed), CHUNKS.1.load(std::sync::atomic::Ordering::Relaxed));
     if at >= lo && at < hi {
-        return add(&mut state.bump);
+        return Where::Bump;
     }
     match find(&state.views).or_else(|| find(&state.regions)) {
-        Some(id) => add(&mut state.origins[id]),
-        None => add(&mut state.unknown),
+        Some(id) => Where::Id(id),
+        None => Where::Unknown,
+    }
+}
+
+fn origin_of(state: &mut State, w: Where) -> &mut Origin {
+    match w {
+        Where::Heap => &mut state.heap,
+        Where::Bump => &mut state.bump,
+        Where::Id(id) => &mut state.origins[id],
+        Where::Unknown => &mut state.unknown,
+    }
+}
+
+fn with(at: usize, add: impl FnOnce(&mut Origin)) {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = guard.as_mut() else { return };
+    let w = locate(state, at);
+    add(origin_of(state, w));
+}
+
+/// The classes of memory, by what it is for (see [`class`]).
+const CLASS_NAMES: [&str; 5] = [
+    "descriptor heaps the title keeps in its own memory (placed)",
+    "R2 chunk area outside those heaps (constants, list nodes, tables)",
+    "regions the card wrote into (a fetch or a landing seen): rings, pools",
+    "regions only the CPU wrote and the card read (a send or a refresh, no fetch)",
+    "regions the write watch asked about and nothing was copied from or sent",
+];
+
+/// The class of an origin's counters. Sticky flags: a region is "card-written" from its first fetch or landing
+/// on, so the first lines of a run may place a region in a later class than it ends in.
+fn class(w: Where, o: &Origin) -> usize {
+    match w {
+        Where::Heap => 0,
+        Where::Bump => 1,
+        _ if o.card_wrote => 2,
+        _ if o.cpu_wrote => 3,
+        _ => 4,
+    }
+}
+
+/// The layer's CPU read `len` bytes of title memory at `at` (a refresh, a fill, a step's copy, a descriptor
+/// record, a texture or a program), in `ns`, at call site `site`: the readers of ours, by class. Every one of them
+/// is a stall of 0.5 to 1.6 microseconds a scalar load if the memory were the card's.
+pub(crate) fn read(at: usize, len: usize, ns: u64, site: &'static std::panic::Location<'static>) {
+    if !classes() {
+        return;
+    }
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = guard.as_mut() else { return };
+    let w = locate(state, at);
+    let c = class(w, origin_of(state, w));
+    let e = state.readers.entry((c, site.file(), site.line())).or_default();
+    e[0] += 1;
+    e[1] += len as u64;
+    e[2] += ns;
+}
+
+/// Shaders are bound to `[at, at + len)` of title memory (a draw's or a dispatch's view of a buffer, brought up
+/// to date; `uav` for unordered access): the card's readers, and its possible writers, by class.
+pub(crate) fn bound(at: usize, len: usize, uav: bool) {
+    if classes() {
+        with(at, |o| {
+            o.bound_calls += 1;
+            o.bound += len as u64;
+            if uav {
+                o.bound_uav += len as u64;
+            }
+        });
+    }
+}
+
+/// The title made a descriptor heap in its own memory (placed) at `at`.
+pub(crate) fn heap(at: usize, len: usize, visible: bool) {
+    if classes() && len != 0 {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get_or_insert_with(State::default).heaps.insert(at, (len, visible));
+    }
+}
+
+/// The descriptor heap at `at` is gone.
+pub(crate) fn heap_gone(at: usize) {
+    if classes() {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            state.heaps.remove(&at);
+        }
     }
 }
 
@@ -212,7 +352,10 @@ pub(crate) fn refreshed(at: usize, len: usize, ns: u64) {
 /// Bytes at title address `at` of a copy went up to the card.
 pub(crate) fn sent(at: usize, len: usize) {
     if on() {
-        with(at, |o| o.sent += len as u64);
+        with(at, |o| {
+            o.sent += len as u64;
+            o.cpu_wrote = true;
+        });
     }
 }
 
@@ -226,14 +369,20 @@ pub(crate) fn compared(yes: bool, at: usize, pieces: usize) {
 /// Bytes at `at` came down from the card as changed by shaders.
 pub(crate) fn fetched(at: usize, len: usize) {
     if on() {
-        with(at, |o| o.fetched += len as u64);
+        with(at, |o| {
+            o.fetched += len as u64;
+            o.card_wrote = true;
+        });
     }
 }
 
 /// Bytes at `at` were written into title memory (what shaders wrote).
 pub(crate) fn landed(at: usize, len: usize) {
     if on() {
-        with(at, |o| o.landed += len as u64);
+        with(at, |o| {
+            o.landed += len as u64;
+            o.card_wrote = true;
+        });
     }
 }
 
@@ -383,8 +532,9 @@ pub(crate) fn log(frames: f64) {
     }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = guard.as_mut() else { return };
-    chunk_globals(true);
-    if victory_core::ring::area().is_some() {
+    let detail = detail();
+    chunk_globals(detail);
+    if detail && victory_core::ring::area().is_some() {
         tracing::info!("origin: {}", victory_core::ring::line(frames));
     }
     let mb = |v: u64| v as f64 / 1e6 / frames;
@@ -392,7 +542,7 @@ pub(crate) fn log(frames: f64) {
         let mut m = SITES.lock().unwrap_or_else(|e| e.into_inner());
         let mut v: Vec<_> = m.iter().map(|(k, v)| (*k, *v)).collect();
         v.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
-        for ((state, rip), (n, st)) in v.iter().take(12) {
+        for ((state, rip), (n, st)) in v.iter().take(if detail { 12 } else { 0 }) {
             tracing::info!(
                 "origin: chunk-area write faults by instruction: {:.1} a frame, oracle state {} (0 none, 1 free, 2 below top, 3 allocated, 4 free but was current, 5 free tail node, 6 free with references, 255 busy), instruction at image offset {:#x}, stack words {:#x} {:#x} {:#x}",
                 *n as f64 / frames, state, rip, st[0], st[1], st[2]
@@ -403,7 +553,9 @@ pub(crate) fn log(frames: f64) {
     {
         let mut m = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
         let all: Vec<String> = m.iter().map(|(k, (n, ns))| format!("{k} {:.1} faults {:.3} ms ({:.1} us each)", *n as f64 / frames, *ns as f64 / 1e6 / frames, if *n > 0 { *ns as f64 / 1e3 / *n as f64 } else { 0.0 })).collect();
-        tracing::info!("origin: write faults opened per frame by thread: {}", all.join("; "));
+        if detail || classes() {
+            tracing::info!("origin: write faults opened per frame by thread: {}", all.join("; "));
+        }
         m.clear();
     }
     let mut live: HashMap<usize, (u64, u64)> = HashMap::new();
@@ -417,8 +569,13 @@ pub(crate) fn log(frames: f64) {
     rows.push((usize::MAX, state.unknown.clone()));
     rows.push((usize::MAX - 1, state.bump.clone()));
     rows.sort_by_key(|(_, o)| std::cmp::Reverse(o.refresh_ns + o.refresh_bytes / 4));
-    tracing::info!("origin census: title memory by the title's code that asked for it, per frame since the last line");
-    for (id, o) in rows.iter().take(40) {
+    if detail {
+        tracing::info!("origin census: title memory by the title's code that asked for it, per frame since the last line");
+    }
+    if classes() {
+        class_lines(state, &live, frames);
+    }
+    for (id, o) in rows.iter().take(if detail { 40 } else { 0 }) {
         if o.refresh_bytes + o.sent + o.compared + o.fetched + o.landed + o.declared + o.guard_calls.iter().sum::<u64>() + o.copy_bytes + o.args + o.watch_bytes + o.watch_found + o.fill_bytes + o.updates + o.other_bytes == 0 {
             continue;
         }
@@ -508,5 +665,137 @@ pub(crate) fn log(frames: f64) {
         o.other_calls = 0;
         o.other_bytes = 0;
         o.other_ns = 0;
+        o.bound_calls = 0;
+        o.bound = 0;
+        o.bound_uav = 0;
+    }
+    state.heap = Origin { card_wrote: state.heap.card_wrote, cpu_wrote: state.heap.cpu_wrote, ..Origin::default() };
+    state.readers.clear();
+}
+
+/// The class line group, per frame since the last line. Thread milliseconds are summed over threads, so they
+/// exceed the frame; in a diagnostics build they are inflated (2.4 times on 2/12): the shares hold, the
+/// absolute figures of the chain are the release log's `prep model sections`. Asks and compares are attributed to
+/// the first address of the range asked (a 182 MB ask counts under the region it starts in); refreshes, fills,
+/// reads, guards, sends, fetches and landings are exact.
+fn class_lines(state: &State, live: &HashMap<usize, (u64, u64)>, frames: f64) {
+    let mb = |v: u64| v as f64 / 1e6 / frames;
+    let ms = |v: u64| v as f64 / 1e6 / frames;
+    let per = |v: u64| v as f64 / frames;
+    let mut members: Vec<(usize, Where, &Origin)> = vec![(0, Where::Heap, &state.heap), (1, Where::Bump, &state.bump)];
+    for (i, o) in state.origins.iter().enumerate() {
+        members.push((i, Where::Id(i), o));
+    }
+    members.push((0, Where::Unknown, &state.unknown));
+    let (mut live_bytes, mut live_n) = ([0u64; 6], [0u64; 6]);
+    let mut sums: Vec<Origin> = vec![Origin::default(); 6];
+    let mut top: Vec<Vec<(u64, String)>> = vec![Vec::new(); 6];
+    for &(i, w, o) in &members {
+        let c = if matches!(w, Where::Unknown) { 5 } else { class(w, o) };
+        let (n, b) = live.get(&i).copied().unwrap_or_default();
+        if let Where::Id(_) = w {
+            live_n[c] += n;
+            live_bytes[c] += b;
+        } else if let Where::Bump = w {
+            let (lo, hi) = (CHUNKS.0.load(Relaxed), CHUNKS.1.load(Relaxed));
+            live_bytes[c] += hi.saturating_sub(lo) as u64;
+            live_n[c] += 1;
+        } else if let Where::Heap = w {
+            live_n[c] += state.heaps.len() as u64;
+            live_bytes[c] += state.heaps.values().map(|&(l, _)| l as u64).sum::<u64>();
+        }
+        let t = &mut sums[c];
+        t.refresh_calls += o.refresh_calls;
+        t.refresh_bytes += o.refresh_bytes;
+        t.refresh_ns += o.refresh_ns;
+        t.updates += o.updates;
+        t.empties += o.empties;
+        t.update_ns += o.update_ns;
+        t.watch_calls += o.watch_calls;
+        t.watch_bytes += o.watch_bytes;
+        t.watch_ns += o.watch_ns;
+        t.watch_found += o.watch_found;
+        t.fill_calls += o.fill_calls;
+        t.fill_bytes += o.fill_bytes;
+        t.other_calls += o.other_calls;
+        t.other_bytes += o.other_bytes;
+        t.other_ns += o.other_ns;
+        for k in 0..3 {
+            t.guard_calls[k] += o.guard_calls[k];
+            t.guard_bytes[k] += o.guard_bytes[k];
+            t.guard_ns[k] += o.guard_ns[k];
+        }
+        t.sent += o.sent;
+        t.compared += o.compared;
+        t.fetched += o.fetched;
+        t.landed += o.landed;
+        t.declared += o.declared;
+        t.narrow_bytes += o.narrow_bytes;
+        t.args += o.args;
+        t.args_calls += o.args_calls;
+        t.copy_bytes += o.copy_bytes;
+        t.bound_calls += o.bound_calls;
+        t.bound += o.bound;
+        t.bound_uav += o.bound_uav;
+        let weight = o.refresh_ns + o.watch_ns + o.other_ns + o.guard_ns.iter().sum::<u64>() + o.sent;
+        if weight > 0 {
+            let name = match w {
+                Where::Heap => "placed descriptor heaps".to_string(),
+                Where::Bump => "R2 chunk area".to_string(),
+                Where::Unknown => "no region".to_string(),
+                Where::Id(_) => format!("{} {:#x} live {:.1} MB", KINDS[o.kind], o.sites[0], b as f64 / 1e6),
+            };
+            top[c].push((weight, format!("{name} (refresh {:.2} MB {:.2} ms, asks {:.0} / {:.0} MB {:.2} ms, sent {:.2} MB, fetched {:.2} MB)", mb(o.refresh_bytes), ms(o.refresh_ns), per(o.watch_calls), mb(o.watch_bytes), ms(o.watch_ns), mb(o.sent), mb(o.fetched))));
+        }
+    }
+    tracing::info!("memory census by class (VICTORY_MEM_CENSUS), per frame since the last line; thread ms, summed over threads, inflated in a diagnostics build (shares hold); asks and compares by the first address of the range:");
+    for c in 0..6 {
+        let t = &sums[c];
+        let name = CLASS_NAMES.get(c).copied().unwrap_or("addresses no region of the title holds");
+        let guard_ms = ms(t.guard_ns[0] + t.guard_ns[1]);
+        tracing::info!(
+            "  class {c} {name}: live {} regions {:.1} MB; write watch {:.1} asks {:.0} MB asked, {:.3} MB found written, {:.2} ms; refreshes {:.1} spans ({:.1} empty, {:.2} ms), {:.1} copies {:.3} MB {:.2} ms; fills {:.0} calls {:.2} MB; other reads {:.0} calls {:.2} MB {:.2} ms; guards protect {:.1} unguard {:.1} calls {:.2} ms, write faults {:.1} {:.2} ms; sent {:.2} MB, compared {:.1} MB, fetched {:.2} MB, landed {:.3} MB; card readers: bound {:.1} ranges {:.1} MB ({:.1} MB unordered), indirect arguments {:.1} uses, shader writes declared {:.1} MB, copy destinations {:.3} MB",
+            live_n[c],
+            live_bytes[c] as f64 / 1e6,
+            per(t.watch_calls),
+            mb(t.watch_bytes),
+            mb(t.watch_found),
+            ms(t.watch_ns),
+            per(t.updates),
+            per(t.empties),
+            ms(t.update_ns),
+            per(t.refresh_calls),
+            mb(t.refresh_bytes),
+            ms(t.refresh_ns),
+            per(t.fill_calls),
+            mb(t.fill_bytes),
+            per(t.other_calls),
+            mb(t.other_bytes),
+            ms(t.other_ns),
+            per(t.guard_calls[0]),
+            per(t.guard_calls[1]),
+            guard_ms,
+            per(t.guard_calls[2]),
+            ms(t.guard_ns[2]),
+            mb(t.sent),
+            mb(t.compared),
+            mb(t.fetched),
+            mb(t.landed),
+            per(t.bound_calls),
+            mb(t.bound),
+            mb(t.bound_uav),
+            per(t.args_calls),
+            mb(t.declared),
+            mb(t.copy_bytes),
+        );
+        top[c].sort_by_key(|(w, _)| std::cmp::Reverse(*w));
+        for (_, line) in top[c].iter().take(4) {
+            tracing::info!("    member: {line}");
+        }
+        let mut sites: Vec<_> = state.readers.iter().filter(|((k, _, _), _)| *k == c).collect();
+        sites.sort_by_key(|(_, v)| std::cmp::Reverse(v[2]));
+        for ((_, file, line), v) in sites.into_iter().take(6) {
+            tracing::info!("    read by the layer at {file}:{line}: {:.1} calls {:.3} MB {:.2} ms ({:.1} us a call)", per(v[0]), mb(v[1]), ms(v[2]), if v[0] > 0 { v[2] as f64 / 1e3 / v[0] as f64 } else { 0.0 });
+        }
     }
 }

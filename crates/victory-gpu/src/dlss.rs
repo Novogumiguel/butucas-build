@@ -471,7 +471,12 @@ mod sdk {
                 f(c"DLSS.Pre.Exposure", v.pre_exposure);
                 f(c"DLSS.Exposure.Scale", 1.0);
                 f(c"FrameTimeDeltaInMsec", v.frame_ms);
-                NVSDK_NGX_D3D12_EvaluateFeature_C(list.as_raw(), self.handle, parameters, std::ptr::null())
+                // (Two timestamps of the card around it, a frame in four: the flight line's DLSS figure.)
+                let mut timed = crate::host::stamps::probe(list);
+                let code = NVSDK_NGX_D3D12_EvaluateFeature_C(list.as_raw(), self.handle, parameters, std::ptr::null());
+                crate::host::stamps::mark(&mut timed, list, crate::flight::P_DLSS);
+                crate::host::stamps::finish(timed, list);
+                code
             };
             drop(guard);
             if code == SUCCESS { Ok(()) } else { Err(format!("DLSS evaluation failed (code {code:#x})")) }

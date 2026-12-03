@@ -200,7 +200,25 @@ fn XMemVirtualAllocWork(base: *mut c_void, size: usize, kind: u32, flags: u64, p
         .flatten()
         .and_then(|(front, len)| {
             // SAFETY: a reservation at the address `block` named, nothing committed.
-            let at = unsafe { VirtualAlloc2(GetCurrentProcess(), front as *mut c_void, len, kind, protect, std::ptr::null_mut(), 0) };
+            let mut at = unsafe { VirtualAlloc2(GetCurrentProcess(), front as *mut c_void, len, kind, protect, std::ptr::null_mut(), 0) };
+            // The card holds R2 only: R3 and R4 are ordinary memory after the mapping, reserved the same way (their own
+            // placeholder, which the title splits and maps as it does the rest).
+            if !at.is_null() {
+                let mut made: Vec<*mut c_void> = vec![at];
+                for (part, part_len) in victory_gpu::native_r2::block_holds() {
+                    // SAFETY: a reservation at the address `block_holds` named, nothing committed.
+                    let after = unsafe { VirtualAlloc2(GetCurrentProcess(), part as *mut c_void, part_len, kind, protect, std::ptr::null_mut(), 0) };
+                    if after.is_null() {
+                        for done in made.drain(..) {
+                            // SAFETY: the reservations made just above, whole.
+                            unsafe { VirtualFree(done, 0, MEM_RELEASE) };
+                        }
+                        at = std::ptr::null_mut();
+                        break;
+                    }
+                    made.push(after);
+                }
+            }
             if at.is_null() {
                 victory_gpu::native_r2::block_refused();
             } else {

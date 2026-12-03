@@ -346,13 +346,14 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         {
             tally(10, u64::from(failed));
             tally(11, started.elapsed().as_nanos() as u64);
-            if IN_ONCE.get() {
-                once_count(1, 1);
-                once_count(2, u64::from(failed));
-                if !failed {
-                    once_count(3, ((last - first) * (PAGE >> 10)) as u64);
-                }
+        }
+        if IN_ONCE.get() {
+            once_count(1, 1);
+            once_count(2, u64::from(failed));
+            if !failed {
+                once_count(3, ((last - first) * (PAGE >> 10)) as u64);
             }
+            crate::native_r2::kernel_asked(first * PAGE, (last - first) * PAGE);
         }
         if failed {
             return None;
@@ -447,6 +448,40 @@ fn joins(last: usize, next: usize, gap: usize, tight: bool) -> bool {
     next <= last + gap || tight && next / KERNEL_TABLE <= last.saturating_sub(1) / KERNEL_TABLE
 }
 
+/// `VICTORY_ASK_REGION=<MB>` (off by default; `1` is 32 MB; A/B-able with `VICTORY_AB=<s>,VICTORY_ASK_REGION`, then the
+/// variable's MB or 32): the ranges of a submission that lie less than this far apart are asked in one call, whatever
+/// the page table, so a submission makes a call for each stretch of the title's memory it works in and not for each
+/// cluster of ranges (276 kernel askings a frame, 24 for a submission, 8 us each, for 906 MB of ranges, wd4-1203).
+/// The pages the call walks between the ranges cost 2-4.5 ns each (a 32 MB gap is 8,192 pages, 16 to 37 us, which
+/// is the call it saves), and a page it finds written between them is noted in the journal under the asking's number
+/// like the ones in the ranges: the same superset the 512 KiB gap of [`tight`] makes, only wider. A run that holds
+/// two reservations is refused by the kernel and split by halves ([`ask_run`]), counted as refused in the line of
+/// the submissions' askings. Nothing is seen later than without it: every range given lies in a run asked.
+/// Returns the gap in pages.
+fn region_gap() -> Option<usize> {
+    static MB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let mb = *MB.get_or_init(|| {
+        let v = std::env::var("VICTORY_ASK_REGION").ok()?;
+        let v = v.trim();
+        if v == "0" || v.is_empty() { None } else { Some(v.parse::<usize>().map_or(32, |n| if n == 1 { 32 } else { n })) }
+    });
+    #[cfg(feature = "ab")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_REGION") {
+        return on.then(|| (mb.unwrap_or(32) << 20) / PAGE);
+    }
+    mb.map(|mb| (mb << 20) / PAGE)
+}
+
+/// The gap that joins pieces of one asking, in pages, and whether the ones in one page table join too
+/// ([`region_gap`], else [`tight`], else [`AHEAD_GAP`]).
+fn join_gap() -> (usize, bool) {
+    if let Some(gap) = region_gap() {
+        return (gap, false);
+    }
+    let tight = tight();
+    (tight.unwrap_or(AHEAD_GAP), tight.is_some())
+}
+
 /// With [`tight`]: the ranges of `ranges` that are asked about at all, cut
 /// to whole pages, those that share pages as one, in order.
 fn tight_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
@@ -469,22 +504,18 @@ fn tight_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
 /// Since the last frame line, of the submissions' own askings
 /// ([`ask_once`]): submissions, kernel askings, of them refused, KiB walked,
 /// KiB of the ranges given, nanoseconds.
-#[cfg(feature = "diagnostics")]
 static ONCE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
-#[cfg(feature = "diagnostics")]
 thread_local! {
     /// Whether this thread is in [`ask_once`]: its kernel askings count in [`ONCE`].
     static IN_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(feature = "diagnostics")]
 fn once_count(what: usize, n: u64) {
     ONCE[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// [`ONCE`], taken, for the frame line.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn once_line(frames: f64) {
     let n: Vec<f64> = ONCE.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
     let tight = match tight() {
@@ -548,15 +579,14 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     }
     let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let tight = tight();
-    let gap = tight.unwrap_or(AHEAD_GAP);
+    let (gap, tight) = join_gap();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && joins(last, pieces[k].0, gap, tight.is_some())
+            && joins(last, pieces[k].0, gap, tight)
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -838,23 +868,16 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
-    #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     if union_on() {
-        #[cfg(feature = "diagnostics")]
-        {
-            once_count(0, 1);
-            let given: usize = ranges.iter().map(|r| r.1.saturating_sub(r.0)).sum();
-            once_count(4, (given >> 10) as u64);
-            IN_ONCE.set(true);
-        }
+        once_count(0, 1);
+        let given: usize = ranges.iter().map(|r| r.1.saturating_sub(r.0)).sum();
+        once_count(4, (given >> 10) as u64);
+        IN_ONCE.set(true);
         let _all = Asking::hold_all();
         ask_union(ranges);
-        #[cfg(feature = "diagnostics")]
-        {
-            IN_ONCE.set(false);
-            once_count(5, started.elapsed().as_nanos() as u64);
-        }
+        IN_ONCE.set(false);
+        once_count(5, started.elapsed().as_nanos() as u64);
         return;
     }
     // ([`tight`]: those that share pages as one, in order.)
@@ -865,24 +888,18 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     } else {
         ranges
     };
-    #[cfg(feature = "diagnostics")]
-    {
-        once_count(0, 1);
-        let given: usize = ranges.iter().map(|r| r.1.saturating_sub(r.0)).sum();
-        once_count(4, (given >> 10) as u64);
-        IN_ONCE.set(true);
-    }
+    once_count(0, 1);
+    let given: usize = ranges.iter().map(|r| r.1.saturating_sub(r.0)).sum();
+    once_count(4, (given >> 10) as u64);
+    IN_ONCE.set(true);
     // Both parts under one hold of everything: a second hold waited for the
     // other threads' askings again, and no other asking comes between the
     // two parts.
     let _all = Asking::hold_all();
     ask_ahead_held(ranges, true);
     ask_rest(ranges, true);
-    #[cfg(feature = "diagnostics")]
-    {
-        IN_ONCE.set(false);
-        once_count(5, started.elapsed().as_nanos() as u64);
-    }
+    IN_ONCE.set(false);
+    once_count(5, started.elapsed().as_nanos() as u64);
 }
 
 /// Whether [`ask_once`] makes its asking in one pass over the union of the
@@ -991,15 +1008,14 @@ fn ask_run_union(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, wri
 fn ask_union(ranges: &[(usize, usize)]) {
     let pieces = union_pieces(ranges);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let tight = tight();
-    let gap = tight.unwrap_or(AHEAD_GAP);
+    let (gap, tight) = join_gap();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && joins(last, pieces[k].0, gap, tight.is_some())
+            && joins(last, pieces[k].0, gap, tight)
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -1080,7 +1096,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
-    let merged = runs_merged();
+    let merged = runs_merged() || region_gap().is_some();
     let mut lone: Vec<(usize, usize)> = Vec::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) || refused_as_view(start, end) {
@@ -1110,14 +1126,16 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             }
             shares
         });
-        let tight = tight();
-        let gap = tight.unwrap_or(RUNS_MERGED_GAP);
+        let (gap, tight) = match region_gap() {
+            Some(gap) => (gap, false),
+            None => (tight().unwrap_or(RUNS_MERGED_GAP), tight().is_some()),
+        };
         let mut i = 0;
         while i < lone.len() {
             let first = lone[i].0;
             let mut last = lone[i].1;
             let mut k = i + 1;
-            while k < lone.len() && joins(last, lone[k].0, gap, tight.is_some()) && last.max(lone[k].1) - first <= AHEAD_MAX {
+            while k < lone.len() && joins(last, lone[k].0, gap, tight) && last.max(lone[k].1) - first <= AHEAD_MAX {
                 last = last.max(lone[k].1);
                 k += 1;
             }
@@ -1251,15 +1269,14 @@ fn standing_in(ranges: &[(usize, usize)]) -> u64 {
         .collect();
     if pieces.len() >= 2 {
         pieces.sort_unstable();
-        let tight = tight();
-        let gap = tight.unwrap_or(AHEAD_GAP);
+        let (gap, tight) = join_gap();
         let mut i = 0;
         while i < pieces.len() {
             let first = pieces[i].0;
             let mut last = pieces[i].1;
             let mut k = i + 1;
             while k < pieces.len()
-                && joins(last, pieces[k].0, gap, tight.is_some())
+                && joins(last, pieces[k].0, gap, tight)
                 && last.max(pieces[k].1) - first <= AHEAD_MAX
             {
                 last = last.max(pieces[k].1);
@@ -1319,6 +1336,106 @@ fn end_standing(handle: u64) {
         return;
     }
     journal_mut().standings.retain(|s| s.handle != handle);
+}
+
+/// Standing askings made by [`carry_ask`] and not yet ended (0 or 1: the
+/// submitting thread keeps one). While one stands, the places that tell of
+/// title memory written without a fault the journal can hear ([`carry_told`])
+/// note the pages, as [`wrote`] does.
+static CARRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Raised when title memory is mapped, unmapped or remapped: a carried asking
+/// made before that is not used again ([`carry_use`]).
+static CARRY_BREAKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// [`CARRY_BREAKS`] as it was before the carried asking was made.
+static CARRY_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_ASK_LINE` (`crate::host::ask_line`): [`ask_once`] for the ranges
+/// of a submission and of the lists behind it in the line, made as an asking
+/// that stands beside the journal's own ([`standing_in`], under a number of its
+/// own) and that the caller keeps until it ends it ([`carry_end`]), so that the
+/// next submission, whose lists were all in the line before this asking began,
+/// is answered from the journal ([`carry_use`]) and asks the kernel nothing.
+/// Returns the asking's handle, 0 if the kernel was asked about nothing.
+///
+/// Why a later submission may use it: the title wrote what a list reads before
+/// it submitted the list, and may not write it again until it is told the list
+/// has run, so every write that submission needs is behind this asking; what is
+/// written after it is for lists submitted later, which are not covered and
+/// ask the kernel as before, or lies in a page the title shares with other
+/// data, which a later asking finds still marked (nothing here resets a bit
+/// after the one asking). The number the answers are given under stays that of
+/// the asking, never newer, so a copy taken on them is stamped as old as the
+/// asking that was made: a page noted after it is taken again, never missed.
+pub(crate) fn carry_ask(ranges: &[(usize, usize)]) -> u64 {
+    ask_once_end();
+    let at = CARRY_BREAKS.load(std::sync::atomic::Ordering::Acquire);
+    let handle = standing_in(ranges);
+    if handle == 0 {
+        return 0;
+    }
+    CARRY_AT.store(at, std::sync::atomic::Ordering::Release);
+    CARRIES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    carry_use(handle);
+    handle
+}
+
+/// The submission about to be prepared is answered by the carried asking
+/// `handle`: the journal's one asking is set to what that asking holds, under
+/// its number, as after an [`ask_once`], and ends with [`ask_once_end`] as
+/// that does. False if the asking is gone or title memory was mapped or
+/// unmapped since it was made: then the caller asks anew.
+pub(crate) fn carry_use(handle: u64) -> bool {
+    if CARRY_BREAKS.load(std::sync::atomic::Ordering::Acquire) != CARRY_AT.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let mut j = journal_mut();
+    let Some(s) = j.standings.iter().find(|s| s.handle == handle) else {
+        return false;
+    };
+    let (number, ranges) = (s.number, s.ahead.ranges().to_vec());
+    j.ahead.set(ranges);
+    j.ahead_asked = number;
+    j.kept = true;
+    true
+}
+
+/// The carried asking `handle` stands no longer.
+pub(crate) fn carry_end(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    end_standing(handle);
+    CARRIES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Title memory `[at, at + len)` is about to be written, or was, by someone
+/// the kernel's bits would tell of at the next asking, which a carried asking
+/// leaves out: its pages are noted written, as [`wrote`] notes ours, under a
+/// number above the carried asking's. A copy taken on the carried asking's
+/// answers is stamped with that older number, so it takes these pages again.
+fn carry_told(at: usize, len: usize) {
+    if len == 0 || CARRIES.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut j = journal_mut();
+    if j.standings.is_empty() {
+        return;
+    }
+    let now = next_asking();
+    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+        j.notes.note(page, WHOLE, now);
+    }
+    for (_, others) in elsewhere(at, len) {
+        for other in others {
+            j.notes.note(other / PAGE, WHOLE, now);
+        }
+    }
+}
+
+/// Title memory was mapped, unmapped or remapped: no carried asking made
+/// before now is used again.
+fn carry_break() {
+    CARRY_BREAKS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// We wrote title memory `[at, at + len)` while a submission's one asking
@@ -1491,12 +1608,25 @@ pub(crate) fn writes_line(frames: f64) {
 }
 
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_above(start, end, guarded, 0)
+}
+
+/// The journal's notes of pages `[start, end)` as they stand, no asking made.
+pub(crate) fn noted(start: usize, end: usize) -> Vec<(usize, u64)> {
+    journal().notes.range(start / PAGE, end.div_ceil(PAGE))
+}
+
+/// [`writes`] with only the notes above `floor` in the answer (`VICTORY_ASK_PRUNE`):
+/// the caller knows every page of the range it will look at was taken after
+/// `floor`, so a note at or below it changes nothing there. Notes are made
+/// as before; 0 answers as [`writes`] always did.
+pub(crate) fn writes_above(start: usize, end: usize, guarded: bool, floor: u64) -> Option<(u64, Vec<(usize, u64)>)> {
     #[cfg(feature = "diagnostics")]
     let whole = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     WR[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _phase = crate::freeze::enter("write watch: asking (journal, kernel, guards)");
-    let r = writes_in(start, end, guarded);
+    let r = writes_in(start, end, guarded, floor);
     #[cfg(feature = "diagnostics")]
     crate::origin::watched(
         start,
@@ -1509,7 +1639,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     r
 }
 
-fn writes_in(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+fn writes_in(start: usize, end: usize, guarded: bool, floor: u64) -> Option<(u64, Vec<(usize, u64)>)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -1520,14 +1650,14 @@ fn writes_in(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
-    let ahead = |j: &Journal| j.holder(first, last).map(|number| (number, j.notes.range(first, last)));
+    let ahead = |j: &Journal| j.holder(first, last).map(|number| (number, j.notes.range_above(first, last, floor)));
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
     // holding the parts it notes in).
     let fresh = || {
         let j = journal();
         let held = j.notes.hold(shards_of(first, last), false);
-        (next_asking(), held.range(first, last))
+        (next_asking(), held.range_above(first, last, floor))
     };
     if let Some(known) = ahead(&journal()) {
         #[cfg(feature = "diagnostics")]
@@ -1626,14 +1756,14 @@ fn writes_in(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize
             held.note(page, parts, now);
         }
         PORT7.shared_notes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        (now, held.range(first, last))
+        (now, held.range_above(first, last, floor))
     } else {
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
             j.notes.note(page, parts, now);
         }
-        (now, j.notes.range(first, last))
+        (now, j.notes.range_above(first, last, floor))
     };
     #[cfg(feature = "diagnostics")]
     wr(3, noting);
@@ -1730,6 +1860,15 @@ impl Tracked {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from >= to {
             return Vec::new();
+        }
+        // `VICTORY_NATIVE_R2`: the card's heap is not asked (the kernel cannot say what the title wrote there, and nothing of
+        // ours reads it): only the parts outside it.
+        if crate::native_r2::owns_range(from, to - from) {
+            return crate::native_r2::outside(from, to - from)
+                .into_iter()
+                .filter(|&(_, len)| len != 0)
+                .flat_map(|(at, len)| self.take(at, at + len))
+                .collect();
         }
         let Some((_, pages)) = writes(from, to, true) else {
             return Vec::new();
@@ -2025,7 +2164,7 @@ pub(crate) fn ring_noted(ranges: &[(usize, usize)]) {
         let parts = if crate::native_r2::owns_range(from, to.saturating_sub(from)) {
             crate::native_r2::outside(from, to.saturating_sub(from)).map(|(at, len)| (at, at + len))
         } else {
-            [(from, to), (0, 0)]
+            [(from, to), (0, 0), (0, 0)]
         };
         for (from, to) in parts {
             for block in from / BLOCK..to.div_ceil(BLOCK) {
@@ -3590,6 +3729,7 @@ fn writing_as(who: writers::Writer, at: usize, len: usize) {
         }
         let _ = opened;
     }
+    carry_told(at, len);
     // A placed texture there changes with no descriptor written.
     writers::told(who, at, len);
     crate::descriptor::host::remapped(at, len);
@@ -3622,6 +3762,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
+    carry_told(at, len);
     writers::told(writers::Writer::Kernel, at, len);
     crate::descriptor::host::remapped(at, len);
     // (The blocks it opens are events of their own; this is for the ones it
@@ -3709,6 +3850,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         WRITTEN[3].fetch_add(1, Relaxed);
         if mode & 4 == 0 {
             // Not acted on, but a writer all the same.
+            carry_told(at, len);
             writers::told(writers::Writer::Plain, at, len);
             return;
         }
@@ -3723,6 +3865,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             open(&g, at, end);
         }
     }
+    carry_told(at, len);
     // A placed texture there changed with no descriptor written.
     writers::told(if pages { writers::Writer::Pages } else { writers::Writer::Plain }, at, len);
     crate::descriptor::host::page_written(at, len);
@@ -4285,6 +4428,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::dirty::event_span(at, len);
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
+    carry_break();
     writers::told(writers::Writer::Mapping, at, len);
     crate::descriptor::host::remapped(at, len);
     // The views the runtime told us of there are no longer what it shows.
@@ -5307,6 +5451,148 @@ mod tests {
         let last = journal().notes.range(p / PAGE + 1, p / PAGE + 2).first().map(|n| n.1);
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A carried asking (`VICTORY_ASK_LINE`) answers a later submission whose
+    /// ranges it holds, under its own number: what was written before it is in
+    /// the notes, what a told landing writes after it is noted above that
+    /// number, and what the title writes after it is found by the asking that
+    /// follows it (no bit was reset), above every number a copy could have been
+    /// stamped with on the carried answers.
+    #[test]
+    fn a_carried_asking_leaves_no_write_unnoticed() {
+        let _guard = ASK_ONCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 16 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let page = |n: usize| p + n * PAGE;
+        let (a, b) = ((page(0), page(4)), (page(4), page(8)));
+        let write = |n: usize| {
+            // SAFETY: a committed page of ours.
+            unsafe { (page(n) as *mut u8).write_volatile(1) };
+        };
+        // Written before the asking, in both lists' ranges.
+        write(1);
+        write(5);
+        let handle = carry_ask(&[a, b]);
+        assert_ne!(handle, 0);
+        // The first submission: answered under the carried asking's number.
+        let (n1, found) = writes(a.0, a.1, false).expect("watched");
+        assert!(found.iter().any(|&(pg, at)| pg == page(1) / PAGE && at <= n1 && at > 0), "page 1 is noted: {found:?}");
+        ask_once_end();
+        assert!(!journal().kept);
+        // After the asking: a told landing in the first range, a write of the
+        // title in the second (the kernel's bit for it stays set).
+        writing_as(writers::Writer::Landed, page(2), 8);
+        write(6);
+        // The second submission is answered from the journal, under the same
+        // number, and does not ask the kernel.
+        assert!(carry_use(handle));
+        let asked = ASKED.load(std::sync::atomic::Ordering::Relaxed);
+        let (n2, found_b) = writes(b.0, b.1, false).expect("watched");
+        assert_eq!(n2, n1, "the same number as the asking made");
+        assert_eq!(ASKED.load(std::sync::atomic::Ordering::Relaxed), asked, "the carried asking asked the kernel again");
+        assert!(found_b.iter().any(|&(pg, _)| pg == page(5) / PAGE), "page 5 was written before the asking: {found_b:?}");
+        let (_, found_a) = writes(a.0, a.1, false).expect("watched");
+        assert!(
+            found_a.iter().any(|&(pg, at)| pg == page(2) / PAGE && at > n1),
+            "a told landing is noted above the carried number: {found_a:?}"
+        );
+        ask_once_end();
+        carry_end(handle);
+        // Nothing stands: the kernel is asked and finds the late write, above
+        // every number a copy taken on the carried answers carries.
+        let (n3, found_late) = writes(b.0, b.1, false).expect("watched");
+        assert!(n3 > n1);
+        assert!(found_late.iter().any(|&(pg, at)| pg == page(6) / PAGE && at > n1), "page 6 is found: {found_late:?}");
+        assert!(!carry_use(handle), "an ended asking is not used");
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// What the carried asking saves, in kernel time: 9 submissions a frame
+    /// over a 192 MiB heap write-watched with the title's threads running (6
+    /// spinning, so that a flush of the page tables reaches their cores) and
+    /// 1,500 pages written a frame, spread; each submission asked alone, or
+    /// three at a time as the line allows. Run by hand: `cargo test --profile
+    /// quick -p victory-gpu --lib carried_asking_microbench -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn carried_asking_microbench() {
+        let _guard = ASK_ONCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const HEAP: usize = 192 << 20;
+        const GROUPS: usize = 9;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), HEAP, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let pages = HEAP / PAGE;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut seed = 12345u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        // Each group's ranges: 24 pieces of 64 KiB to 2 MiB in the heap, as a
+        // submission's spans are.
+        let groups: Vec<Vec<(usize, usize)>> = (0..GROUPS)
+            .map(|_| {
+                (0..24)
+                    .map(|_| {
+                        let at = next(pages - 600);
+                        (p + at * PAGE, p + (at + 16 + next(500)) * PAGE)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut run = |carry: usize| -> (f64, u64) {
+            let mut total = std::time::Duration::ZERO;
+            let mut kernel = 0;
+            for _ in 0..40 {
+                let mut g = 0;
+                while g < GROUPS {
+                    // The title writes between submissions: ~170 pages.
+                    for _ in 0..170 {
+                        // SAFETY: committed memory of ours.
+                        unsafe { ((p + next(pages) * PAGE) as *mut u8).write_volatile(1) };
+                    }
+                    let before = ASKED.load(std::sync::atomic::Ordering::Relaxed);
+                    let began = std::time::Instant::now();
+                    let upto = (g + carry).min(GROUPS);
+                    let all: Vec<(usize, usize)> = groups[g..upto].iter().flatten().copied().collect();
+                    if carry == 1 {
+                        ask_once(&all);
+                        ask_once_end();
+                    } else {
+                        let handle = carry_ask(&all);
+                        ask_once_end();
+                        carry_end(handle);
+                    }
+                    total += began.elapsed();
+                    kernel += ASKED.load(std::sync::atomic::Ordering::Relaxed) - before;
+                    g = upto;
+                }
+            }
+            (total.as_secs_f64() * 1e3 / 40.0, kernel / 40)
+        };
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                });
+            }
+            for carry in [1, 2, 3, 4, 1] {
+                let (ms, kernel) = run(carry);
+                eprintln!("{carry} submissions to an asking: {ms:.2} ms a frame, {kernel} kernel askings a frame");
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
@@ -6816,6 +7102,11 @@ mod port7_tests {
             let expected: Vec<(usize, u64)> = want.range(first..last).map(|(&p, &w)| (p, w)).collect();
             assert_eq!(notes.range(first, last), expected, "{first}..{last} a part at a time");
             assert_eq!(notes.hold(shards_of(first, last), false).range(first, last), expected, "{first}..{last} held");
+            // With a floor (`VICTORY_ASK_PRUNE`): the notes above it, no more, no fewer.
+            let floor = rng(&mut seed, 4200) as u64;
+            let above: Vec<(usize, u64)> = expected.iter().copied().filter(|n| n.1 > floor).collect();
+            assert_eq!(notes.range_above(first, last, floor), above, "{first}..{last} above {floor}");
+            assert_eq!(notes.hold(shards_of(first, last), false).range_above(first, last, floor), above, "{first}..{last} held above {floor}");
         }
         // The whole space: each part once.
         assert_eq!(notes.range(0, usize::MAX / 2), want.iter().map(|(&p, &w)| (p, w)).collect::<Vec<_>>());

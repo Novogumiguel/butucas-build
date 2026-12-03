@@ -50,6 +50,16 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
     let _ = SAVE.set(ranges);
 }
 
+/// What writes one more file beside the crash files, given the path to write
+/// (the flight recorder's rings, registered by the program).
+static ALSO: std::sync::OnceLock<fn(&std::path::Path)> = std::sync::OnceLock::new();
+
+/// A function the crash report calls with `crash-<run>.flight.json` (in the
+/// folder of the other crash files): it leaves its own file there.
+pub fn also_on_crash(f: fn(&std::path::Path)) {
+    let _ = ALSO.set(f);
+}
+
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -194,6 +204,9 @@ fn leave_crash_files(text: &str, info: *const EXCEPTION_POINTERS) {
     }
     if let Err(e) = write_minidump(&dump, info) {
         eprintln!("  could not write {}: {e}", dump.display());
+    }
+    if let Some(also) = ALSO.get() {
+        also(&dir.join(format!("{stem}.flight.json")));
     }
 }
 

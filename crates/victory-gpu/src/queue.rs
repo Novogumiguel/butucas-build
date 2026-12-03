@@ -11,6 +11,7 @@ use crate::resource::PAGEABLE_IIDS;
 mod behind;
 #[cfg(all(windows, feature = "ab", not(feature = "diagnostics")))]
 pub(crate) use behind::since_start as lane_since_start;
+pub(crate) use behind::with_line_lists;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -1026,6 +1027,8 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    crate::native_r2::present(crate::host::submissions().0);
     // the colour space of each plane, for the host's HDR10 composition; with
     // `VICTORY_HDR` off nothing is read and the host sees unknown spaces
     #[cfg(windows)]

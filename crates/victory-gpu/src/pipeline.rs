@@ -222,6 +222,9 @@ pub(crate) struct Translated {
     pub(crate) stores_by_address: bool,
     /// Whether every store it can make is marked (`VICTORY_STORE_MARKS`, `crate::marks`).
     pub(crate) marked: bool,
+    /// With the marks' census (`VICTORY_STORE_MARKS_CENSUS`): for an unmarked program, why (the class
+    /// of its first store without a mark); empty otherwise.
+    pub(crate) why: &'static str,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
@@ -515,6 +518,14 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .user_data
         .iter()
         .any(|u| u.root == victory_shader::native::RootType::Other(victory_shader::emit::USER_MARK_SLOT));
+    // (The translation is made again, here, on this thread, for the class it says: the one in the
+    // cache has no memory of it. A census run only.)
+    let why = if marked || !stores || !crate::marks::census() {
+        ""
+    } else {
+        let _ = victory_shader::emit::translate(container);
+        victory_shader::emit::marks_why().unwrap_or("not marked (the program with no class: a failed marked translation)")
+    };
     Ok(Translated {
         host,
         threads,
@@ -523,6 +534,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores,
         stores_by_address,
         marked,
+        why,
         picks: Default::default(),
     })
 }

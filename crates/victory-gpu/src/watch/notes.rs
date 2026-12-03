@@ -164,6 +164,27 @@ impl Shard {
         before
     }
 
+    /// Appends the notes of pages `[from, to)` of this part that are above
+    /// `floor`, in page order (`VICTORY_ASK_PRUNE`). A part, and a group of
+    /// `1 << GROUP_SHIFT` pages in it, whose highest note is at or below the
+    /// floor holds none and is not walked: those two numbers are raised by
+    /// every note ([`Shard::note`]), under the part's lock that the caller holds,
+    /// and never lowered, so each is at or above any note it covers.
+    fn push_above(&self, from: usize, to: usize, floor: u64, out: &mut Vec<(usize, u64)>) {
+        if self.max_written <= floor {
+            return;
+        }
+        let mut at = from;
+        while at < to {
+            let group = at >> GROUP_SHIFT;
+            let end = to.min((group + 1) << GROUP_SHIFT);
+            if RECENT_GROUPS[group % RECENT_GROUPS.len()].load(Ordering::SeqCst) > floor {
+                out.extend(self.written.range(at..end).filter(|&(_, &w)| w > floor).map(|(&p, &w)| (p, w)));
+            }
+            at = end;
+        }
+    }
+
     /// The parts of `page` written by an asking after `taken`.
     pub(super) fn parts_since(&self, page: usize, taken: u64) -> u16 {
         match self.parts.get(&page) {
@@ -256,6 +277,23 @@ impl Notes {
         out
     }
 
+    /// [`Notes::range`] with only the notes above `floor` (all of them for 0).
+    pub(super) fn range_above(&self, first: usize, last: usize, floor: u64) -> Vec<(usize, u64)> {
+        if floor == 0 {
+            return self.range(first, last);
+        }
+        let Some(pieces) = pieces(first, last) else {
+            let mut all = self.range(first, last);
+            all.retain(|n| n.1 > floor);
+            return all;
+        };
+        let mut out = Vec::new();
+        for (from, to) in pieces {
+            self.read(shard_of(from)).push_above(from, to, floor, &mut out);
+        }
+        out
+    }
+
     /// The parts `shards` (a bit each), held until dropped: for writing
     /// (`write`) or reading. Taken in ascending shard order to prevent deadlock.
     pub(super) fn hold(&self, shards: u64, write: bool) -> Held<'_> {
@@ -322,6 +360,23 @@ impl Held<'_> {
         self.write[at].note(page, parts, now)
     }
 
+    /// [`Notes::range_above`] of parts held.
+    pub(super) fn range_above(&self, first: usize, last: usize, floor: u64) -> Vec<(usize, u64)> {
+        if floor == 0 {
+            return self.range(first, last);
+        }
+        let Some(pieces) = pieces(first, last) else {
+            let mut all = self.range(first, last);
+            all.retain(|n| n.1 > floor);
+            return all;
+        };
+        let mut out = Vec::new();
+        for (from, to) in pieces {
+            self.shard(from).push_above(from, to, floor, &mut out);
+        }
+        out
+    }
+
     /// The notes of pages `[first, last)` in page order; their parts held.
     pub(super) fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         match pieces(first, last) {
@@ -378,6 +433,11 @@ impl Ahead {
 
     pub(super) fn is_empty(&self) -> bool {
         self.ranges.is_empty()
+    }
+
+    /// The ranges, by their starts.
+    pub(super) fn ranges(&self) -> &[(usize, usize)] {
+        &self.ranges
     }
 
     /// Whether one of the ranges holds pages `[first, last)`.

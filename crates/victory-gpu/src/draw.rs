@@ -66,6 +66,27 @@ fn key_wanted() -> bool {
     crate::toggled_off!("VICTORY_TABLE_KEY_WANTED")
 }
 
+thread_local! {
+    /// Set by the list thread while it translates a recording anew because a write after a
+    /// draw touched a constant buffer that draw reads in place: the tables are made afresh then
+    /// ([`tables_inplace`]).
+    static INPLACE_VETO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A constant buffer's slot made and brought up to date in a list at an epoch: nothing to do
+    /// again for the same record while the stamp holds ([`State::constant_inplace`]).
+    static INPLACE_SEEN: std::cell::RefCell<(ReadyStamp, ReadyMap<()>)> = std::cell::RefCell::new(((0, 0, 0, 0), Default::default()));
+}
+
+/// The translation that follows on this thread makes no table in place (see [`INPLACE_VETO`]).
+pub(crate) fn set_inplace_veto(on: bool) {
+    INPLACE_VETO.set(on);
+}
+
+/// `VICTORY_TABLES_INPLACE=1` (see [`crate::port_cbv::inplace_on`]): the tables that hold constant
+/// buffers are the title's own, like those that hold none, where each constant buffer can be.
+fn tables_inplace() -> bool {
+    crate::port_cbv::inplace_on() && !INPLACE_VETO.get()
+}
+
 impl TablePlan {
     pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView], reads: &[TableRead]) -> Self {
         let mut slots: Vec<_> = used
@@ -606,6 +627,20 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// The copy whose arguments the last execution that read them where they
+    /// lie waited for (`indirect::straight`), until shaders may write again.
+    straight: Option<u64>,
+    /// The copies (by `Shadow::id`) a barrier of the title's made visible to
+    /// indirect reads in this list, and nothing of ours has written since
+    /// (`VICTORY_CLAMP_GONE`, `indirect::straight`).
+    named: std::collections::HashSet<u64>,
+    /// The copies of `named` that a copy into them ended the note of, in this list.
+    cleared: std::collections::HashSet<u64>,
+    /// Title address ranges `[from, to)` a barrier of the title's made visible to indirect reads in this list
+    /// where no single copy could be told (`VICTORY_CLAMP_RANGE`, `indirect::straight::range_on`).
+    named_ranges: Vec<(u64, u64)>,
+    /// Whether a title barrier of this list named indirect reads on all of memory (a global group); counted only.
+    global_named: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -1784,7 +1819,10 @@ fn heap_buffer_pass_with(
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         #[cfg(feature = "diagnostics")]
-        crate::census::heap_view(view_kind(&view), &shadow, len);
+        {
+            crate::census::heap_view(view_kind(&view), &shadow, len);
+            crate::origin::bound(address as usize, len as usize, view_kind(&view) == Some(ResourceType::Uav));
+        }
         Some(((shadow, address, address + len), written))
     };
     // With `VICTORY_HEAP_INCREMENTAL`: a slot whose record is the one its
@@ -2452,7 +2490,7 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use victory_shader::emit::{
-            USER_MARK_ORIGIN, USER_MARK_SLOT, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_MARK_ELEMENT, USER_MARK_ORIGIN, USER_MARK_SLOT, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
         };
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
@@ -2461,6 +2499,10 @@ impl State {
             // (Resolved once for the draw, [`Self::resolve_marks`]; a draw that is not a covered one
             // has no words, and its program's marks go to the null view.)
             return crate::marks::bound_words(slot, dword)[(kind - USER_MARK_ORIGIN) as usize];
+        }
+        if kind == USER_MARK_ELEMENT {
+            // (Resolved with the words, [`Self::resolve_marks`].)
+            return crate::marks::bound_element(slot, dword);
         }
         if kind == USER_MARK_SLOT {
             return self.mark_slot();
@@ -2544,8 +2586,15 @@ impl State {
     /// `crate::marks::words` gives it. `None` if one is not found, or has no place in the marks'
     /// space: the draw is then no covered one (its program's marks go nowhere, and what it
     /// declares is compared whole), which is the only way a store is never left unmarked.
-    fn resolve_marks(&self, compute: bool, t: &crate::pipeline::Translated) -> Option<Vec<crate::marks::Bound>> {
-        use victory_shader::emit::USER_MARK_ORIGIN;
+    ///
+    /// A binding through which nothing is declared (the title's view there is null, or names no copy:
+    /// `descriptor::host::buffer_copy` and `shadow::find`, which `readable_now` asks too) is bound
+    /// with the words that send a program's marks past the marks' buffer: a store through it reaches
+    /// no compared copy, so no piece is left unmarked by it. A copy that has no place in the marks'
+    /// space (not compared, or no room) is bound the same way: what is declared of it is compared
+    /// whole or not at all (`marks_plan::declared`). Err: the binding, and why it is not resolved.
+    fn resolve_marks(&self, compute: bool, t: &crate::pipeline::Translated) -> Result<Vec<crate::marks::Bound>, (u8, u32, &'static str)> {
+        use victory_shader::emit::{USER_MARK_ELEMENT, USER_MARK_ORIGIN};
         let mut out: Vec<crate::marks::Bound> = Vec::new();
         for u in &t.host.user_data {
             if u.root != RootType::Other(USER_MARK_ORIGIN) {
@@ -2554,11 +2603,52 @@ impl State {
             if out.iter().any(|b| (b.slot, b.dword) == (u.slot, u.dword)) {
                 continue;
             }
-            let (shadow, at, address, len, _) = self.mark_view(compute, u.slot, u.dword)?;
+            let typed = t.host.user_data.iter().any(|e| e.root == RootType::Other(USER_MARK_ELEMENT) && (e.slot, e.dword) == (u.slot, u.dword));
+            let Some((shadow, at, address, len, _)) = self.mark_view(compute, u.slot, u.dword) else {
+                match self.mark_nothing(compute, u.slot, u.dword) {
+                    None => return Err((u.slot, u.dword, "the view is found but its place in the copy is not")),
+                    Some(_) => {
+                        out.push(crate::marks::Bound {
+                            slot: u.slot,
+                            dword: u.dword,
+                            shadow: 0,
+                            address: 0,
+                            len: 0,
+                            words: crate::marks::AWAY,
+                            element: u32::from(typed),
+                        });
+                        continue;
+                    }
+                }
+            };
             let words = crate::marks::words(&shadow, at);
             if words == crate::marks::AWAY {
-                return None;
+                if crate::marks::base_of(&shadow).is_some() {
+                    return Err((u.slot, u.dword, "the view's place in the copy is outside the marks' space"));
+                }
+                // (No base: not compared, or no room; its ranges are whole or not read, see above.)
+                out.push(crate::marks::Bound {
+                    slot: u.slot,
+                    dword: u.dword,
+                    shadow: std::sync::Arc::as_ptr(&shadow) as usize,
+                    address,
+                    len,
+                    words,
+                    element: u32::from(typed),
+                });
+                continue;
             }
+            // A typed store of the program is at element * the format's size of the view: asked
+            // for only by a program that has one (`VICTORY_STORE_MARKS_TYPED=1`); a view with no
+            // element size leaves the draw unmarked.
+            let element = if typed {
+                match self.mark_element(compute, u.slot, u.dword) {
+                    0 => return Err((u.slot, u.dword, "the typed view has no element size")),
+                    n => n,
+                }
+            } else {
+                0
+            };
             if crate::marks::check() {
                 // The host view of a table entry begins at the title address (`view_own`, `raw_window`:
                 // its first element is `shadow.offset(address)` bytes into the buffer, and a raw twin
@@ -2578,9 +2668,34 @@ impl State {
                 address,
                 len,
                 words,
+                element,
             });
         }
-        Some(out)
+        Ok(out)
+    }
+
+    /// Why a binding of a marked program names no copy, when it names none: `Some` if the table
+    /// entry holds no buffer view or one `buffer_copy` finds no copy for, or the root view finds
+    /// none (what a draw declares through it is nothing then); `None` if it does name one.
+    fn mark_nothing(&self, compute: bool, slot: u8, dword: u32) -> Option<&'static str> {
+        match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::Table(table)) => match crate::descriptor::view(table + u64::from(dword) * 4) {
+                None => Some("no view in the table entry"),
+                Some(view) => crate::descriptor::host::buffer_copy(&view).is_none().then_some("the view names no copy"),
+            },
+            Some(&Root::View(address)) => crate::shadow::find(address, 1).is_none().then_some("the root view names no copy"),
+            _ => None,
+        }
+    }
+
+    /// The bytes of one element of the typed view at dword `dword` of the table in root slot
+    /// `slot`, 0 if there is none (a root view is never typed).
+    fn mark_element(&self, compute: bool, slot: u8, dword: u32) -> u32 {
+        match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
+                .map_or(0, |view| crate::descriptor::host::view_element_bytes(&view)),
+            _ => 0,
+        }
     }
 
     /// The copy, the byte of its title memory the host's raw view starts at (an offset in the copy,
@@ -2955,17 +3070,29 @@ impl State {
             // With the store marks: what this draw declares is declared by a marked program,
             // and the program has its marks' words (`host_word`).
             let bound = (t.marked && crate::marks::loaded() && self.marks_ready()).then(|| self.resolve_marks(compute, t));
-            if matches!(bound, Some(None)) {
+            if let Some(Err((slot, dword, why))) = &bound {
                 crate::marks::STATS[4].fetch_add(1, Ordering::Relaxed);
+                // (Said once for a binding: the next run need not guess which one it is.)
+                if crate::marks::census() && crate::marks::trace_once(&stage.shader.hash.to_string(), *slot, *dword, why.len() as u64) {
+                    tracing::info!(program = %stage.shader.hash, slot, dword, why, id = "E-GPU-STORE-MARKS-UNRESOLVED", "a marked program's binding is not resolved: the draw is not a covered one");
+                }
             }
-            let bound = bound.flatten();
+            // (With the census: why this draw is not a covered one, if it is not.)
+            let why = match &bound {
+                Some(Ok(_)) => "",
+                Some(Err((_, _, why))) => *why,
+                None if !t.marked => if t.why.is_empty() { "unmarked program (no class kept: swapped by VICTORY_NATIVE_PASSES, or not translated here)" } else { t.why },
+                None => "the marks' view is not in the draw's heap",
+            };
+            let bound = bound.and_then(Result::ok);
             if let Some(views) = bound.as_ref().filter(|_| crate::marks::check()) {
                 list.note_marked_views(views);
             }
             let _marked = crate::marks::Covered::new(
                 bound.is_some(),
-                &if crate::marks::check() { stage.shader.hash.to_string() } else { String::new() },
+                &if crate::marks::check() || crate::marks::census() { stage.shader.hash.to_string() } else { String::new() },
                 bound.unwrap_or_default(),
+                why,
             );
             if crate::marks::covered() && crate::marks::check() {
                 self.mark_trace(compute, t, &stage.shader.hash.to_string());
@@ -5787,6 +5914,140 @@ impl State {
         }
     }
 
+    /// `VICTORY_TABLES_INPLACE`: whether the table of `group` at `table`, which holds constant
+    /// buffers, is the title's own like a table without any, and its constant buffers are
+    /// looked after (see [`State::constant_inplace`]). `false` (the table is made afresh as
+    /// before): a shader that picks slots by a computed number, a table past the host heap's
+    /// slots, or one of its constant buffers cannot be read where it lies.
+    ///
+    /// Bytes: a constant buffer stays where the title wrote it (title memory read in place,
+    /// or the host copy in the card's memory, brought up to date at submission): no fill, no
+    /// scratch, no copy of the slots' descriptors. Threads: a list thread, as `tables`.
+    fn constants_inplace(&self, list: &HostList, group: &TableGroup, table: u64) -> bool {
+        use crate::port_cbv::{count, inplace_count};
+        // (Each way out is counted once: the census of what the tables made afresh were refused for.)
+        let Some(heap) = self.heap_of(table) else {
+            inplace_count(count::NO_HEAP);
+            return false;
+        };
+        let Some(host) = heap.host() else {
+            inplace_count(count::NO_HEAP);
+            return false;
+        };
+        crate::port_cbv::slot_seen((table - heap.start) / 32, host.count());
+        if heap.samplers() || !(table - heap.start).is_multiple_of(32) {
+            inplace_count(count::SAMPLERS);
+            return false;
+        }
+        if !group.indexed.is_empty() {
+            inplace_count(count::INDEXED);
+            return false;
+        }
+        if group.named.is_none() {
+            inplace_count(count::UNNAMED);
+            return false;
+        }
+        if group.needs_snapshot(heap, host.count(), table) {
+            inplace_count(count::PAST_HOST);
+            return false;
+        }
+        let kept = group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            heap.index(handle).is_some_and(|index| Self::constant_inplace(list, host, index, handle))
+        });
+        if !kept {
+            inplace_count(count::ENTRY);
+        }
+        kept
+    }
+
+    /// One constant buffer of a table kept in place: the title's slot `index` (its record at
+    /// `handle`) is made as the raw twin of the buffer's bytes in their host copy (once per
+    /// record: `HostHeap::mirror`), and the list brings those bytes up to date when it is
+    /// submitted, as it does for the range of any buffer view. Where the bytes are, who reads
+    /// them: title memory in place or the host copy's card side (written at submission, before
+    /// the list runs), read by the shaders of the draw through the twin; one hop, as a buffer
+    /// view's. The list notes the range ([`HostList::note_inplace`]): a later write of its own
+    /// to it has the recording made anew without the switch.
+    fn constant_inplace(list: &HostList, host: &crate::descriptor::host::HostHeap, index: u32, handle: u64) -> bool {
+        use crate::port_cbv::{count, inplace_count};
+        // SAFETY: a descriptor slot in title memory.
+        let words = unsafe { (crate::native_r2::seen(handle) as *const [u32; 3]).read_unaligned() };
+        // (`descriptor::view` below tells `thin` the record was read.)
+        let key = {
+            let mut h = RecordHash(std::ptr::from_ref(host) as u64);
+            h.add([words[0], words[1], words[2] ^ index.rotate_left(20)]);
+            h.0
+        };
+        let stamp = ready_stamp(list);
+        if INPLACE_SEEN.with(|m| {
+            let m = m.borrow();
+            m.0 == stamp && m.1.contains_key(&key)
+        }) {
+            inplace_count(count::MEMO);
+            inplace_count(count::CONSTANTS);
+            return true;
+        }
+        // The record's view, looked at before the slot is made from it: a constant that cannot be
+        // in place must not get the slot's own copy of its bytes ([`make`]'s `exact`).
+        let Some(View::Constant(address, size)) = crate::descriptor::view(handle).filter(|v| matches!(v, View::Constant(_, s) if *s > 0)) else {
+            inplace_count(count::NOT_VIEW);
+            return false;
+        };
+        let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
+            inplace_count(count::NOT_CARD);
+            return false;
+        };
+        // What is read without a fill: title memory in place, or a copy in the card's memory
+        // (not one in the PC's memory, which a view would read over the bus).
+        if !(shadow.in_place() || shadow.carded()) {
+            inplace_count(count::NOT_CARD);
+            return false;
+        }
+        // What the shaders read: the slot's raw twin where the host has twins (made on 16 bytes
+        // inside the copy), else the slot's constant buffer view, which starts on 256 bytes of
+        // the copy and is read in whole 256s up to the copy's end.
+        let raw = crate::port_cbv::on() && victory_shader::emit::raw_views() != 0;
+        if !raw {
+            if !shadow.gpu(address).is_multiple_of(256) || shadow.left(address) < u64::from(size).next_multiple_of(256) {
+                inplace_count(count::UNALIGNED);
+                return false;
+            }
+            inplace_count(count::ALIGNED_SEEN);
+        }
+        if host.mirror(index, handle, true).is_none() {
+            inplace_count(count::NOT_VIEW);
+            return false;
+        }
+        if raw && !host.twin_shown(index) {
+            inplace_count(count::NO_TWIN);
+            return false;
+        }
+        if !list.note_inplace(address as usize, size as usize) {
+            inplace_count(count::WRITTEN);
+            return false;
+        }
+        if !shadow.in_place() {
+            crate::declare::constants_read(address as usize);
+            shadow.refresh(list, address, u64::from(size));
+        }
+        host.slot_tabled(index);
+        // (The stamp as it is now: what the refresh changed itself need not be done again.)
+        let stamp = ready_stamp(list);
+        INPLACE_SEEN.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.0 != stamp {
+                m.0 = stamp;
+                m.1.clear();
+            }
+            if m.1.len() < READY_MOST {
+                m.1.insert(key, ());
+            }
+        });
+        inplace_count(count::CONSTANTS);
+        true
+    }
+
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -5806,7 +6067,7 @@ impl State {
         let mut spot = None;
         if once {
             // SAFETY: a descriptor slot in title memory.
-            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            let words = unsafe { (crate::native_r2::seen(handle) as *const [u32; 3]).read_unaligned() };
             crate::list::thin::looked_at(handle, words);
             let spot_now = (std::ptr::from_ref(host) as usize, index, u.kind, words, tested.0);
             let stamp = ready_stamp(list);
@@ -5880,10 +6141,25 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
+        // `VICTORY_TABLES_INPLACE`: the tables with constant buffers that are the title's own.
+        let mut inplace = [0u64; 4];
+        let inplace_on = tables_inplace();
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
+            let kept = inplace_on
+                && group.has_cbv
+                && match self.roots_ref(compute).get(usize::from(slot)) {
+                    Some(&Root::Table(table)) => self.constants_inplace(list, group, table),
+                    _ => false,
+                };
+            if kept {
+                inplace[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                crate::port_cbv::inplace_count(crate::port_cbv::count::TABLES);
+            } else if inplace_on && group.has_cbv {
+                crate::port_cbv::inplace_count(crate::port_cbv::count::REFUSED_TABLES);
+            }
+            let needs_snapshot = (group.has_cbv && !kept)
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -5898,6 +6174,10 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
+                // (The constant buffers of a table kept in place were looked after already.)
+                if group.entries[e].kind == ResourceType::Cbv && selected_slot(&inplace, group.slot) {
+                    continue;
+                }
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
@@ -5965,7 +6245,7 @@ impl State {
                 for k in (0..n).filter(|&k| key_slots >> k & 1 != 0) {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    let words = unsafe { (crate::native_r2::seen(at) as *const [u32; 3]).read_unaligned() };
                     if wanted >> k.min(63) & 1 != 0 {
                         crate::list::thin::looked_at(at, words);
                     }
@@ -6081,7 +6361,7 @@ impl State {
                         }
                         let at = table + u64::from(k) * 32;
                         // SAFETY: a descriptor slot in title memory.
-                        h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                        h.add(unsafe { (crate::native_r2::seen(at) as *const [u32; 3]).read_unaligned() });
                     }
                     #[cfg(not(feature = "diagnostics"))]
                     table_seen(h.0 ^ u64::from(n), constants, !group.indexed.is_empty());
@@ -6104,6 +6384,10 @@ impl State {
                     first
                 }
             };
+            // `VICTORY_TABLE_PREFETCH`: the state of the slots this table fills, asked for ahead.
+            if crate::descriptor::host::table_prefetch() {
+                host.warm_run(first, n);
+            }
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -6164,7 +6448,7 @@ impl State {
                 h.add([group.cbv_bits as u32, (group.cbv_bits >> 32) as u32, 0]);
                 for k in (0..n).filter(|&k| fill >> k & 1 != 0 && group.cbv_bits >> k & 1 == 0) {
                     // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() });
+                    h.add(unsafe { (crate::native_r2::seen(table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() });
                 }
                 h.0
             });
@@ -7068,6 +7352,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.straight = None;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -7080,13 +7365,130 @@ impl State {
         self.synced();
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
+            self.straight = None;
         }
     }
 
-    /// A buffer was copied to: what was clamped of it ahead is clamped anew.
-    pub(crate) fn copied(&mut self) {
+    /// A copy into title memory `[address, address + len)` was recorded: what
+    /// was clamped of it ahead is clamped anew, and of the copies noted as
+    /// made visible to indirect reads (`VICTORY_CLAMP_GONE`) only the one
+    /// copied into is forgotten.
+    pub(crate) fn copied_into(&mut self, address: u64, len: u64) {
         self.window = None;
         self.batch = None;
+        self.straight = None;
+        // A note by range ends where something is copied into it.
+        let end = address.saturating_add(len.max(1));
+        self.named_ranges.retain(|&(from, to)| to <= address || end <= from);
+        if self.named.is_empty() {
+            return;
+        }
+        match crate::shadow::find_any(address, len.max(1)) {
+            Some(copy) if self.named.remove(&copy.id()) => {
+                self.cleared.insert(copy.id());
+            }
+            Some(_) => {}
+            // Not told which: all are forgotten.
+            None => self.cleared.extend(self.named.drain()),
+        }
+    }
+
+    /// A barrier of the title's on the copy `id` was recorded as a buffer
+    /// barrier: it is now (`indirect`) or no longer visible to indirect reads
+    /// without a barrier of ours (`VICTORY_CLAMP_GONE`).
+    pub(crate) fn name_indirect(&mut self, list: &HostList, id: u64, indirect: bool) {
+        // Another host list, or this one after its reset ([`windows`]).
+        if list.first_use(usize::MAX - 0x7a) {
+            self.named.clear();
+            self.named_ranges.clear();
+        }
+        if indirect {
+            self.named.insert(id);
+            self.cleared.remove(&id);
+            crate::indirect::straight::ever_named(id, true);
+        } else if self.named.remove(&id) {
+            self.cleared.insert(id);
+        }
+    }
+
+    /// A barrier of the title's on the title buffer `[from, to)`, which no single host copy covers, was
+    /// made one global barrier for the front end: it is now (`indirect`) or no longer visible to indirect
+    /// reads for the records that lie in it (`VICTORY_CLAMP_RANGE`).
+    pub(crate) fn name_range(&mut self, list: &HostList, from: u64, to: u64, indirect: bool) {
+        // Another host list, or this one after its reset ([`windows`]).
+        if list.first_use(usize::MAX - 0x7a) {
+            self.named.clear();
+            self.named_ranges.clear();
+            self.global_named = false;
+        }
+        if indirect {
+            if !self.named_ranges.iter().any(|&(f, t)| f <= from && to <= t) {
+                self.named_ranges.push((from, to));
+            }
+            crate::indirect::straight::ever_range(from, to, true);
+        } else {
+            self.named_ranges.retain(|&(f, t)| t <= from || to <= f);
+        }
+    }
+
+    /// Whether the copy `id` was made visible to indirect reads by a barrier
+    /// of the title's earlier in this list ([`State::name_indirect`]), or
+    /// the `len` bytes at the title address `at` lie in a range one made
+    /// visible ([`State::name_range`]).
+    /// If not, why (`indirect::straight::NEVER` and the others).
+    fn indirect_named(&mut self, list: &HostList, id: u64, at: u64, len: u64) -> Option<usize> {
+        use crate::indirect::straight::{CLEARED, NEVER, OTHER_LIST};
+        if list.first_use(usize::MAX - 0x7a) {
+            self.named.clear();
+            self.cleared.clear();
+            self.named_ranges.clear();
+            self.global_named = false;
+        }
+        if self.named.contains(&id) {
+            None
+        } else if crate::indirect::straight::range_on() && {
+            let to = at.saturating_add(len.max(1));
+            self.named_ranges.iter().any(|&(f, t)| f <= at && to <= t)
+        } {
+            crate::indirect::straight::ranged();
+            None
+        } else if self.cleared.contains(&id) {
+            Some(CLEARED)
+        } else if crate::indirect::straight::carry()
+            && (crate::indirect::straight::ever_named(id, false)
+                || (crate::indirect::straight::range_on()
+                    && crate::indirect::straight::ever_range(at, at.saturating_add(len.max(1)), false)))
+        {
+            // The title names this copy for indirect reads somewhere (another
+            // list, an earlier frame): where it wrote it by a shader, a barrier
+            // of its own sits between the write and the read in the queue's
+            // order, and was made a barrier that publishes (`list::gone_words`);
+            // a write in an earlier submission was finished and flushed by
+            // its ExecuteCommandLists (D3D12EnhancedBarriers.md: "D3D12
+            // requires a full finish and flush of all GPU work at
+            // ExecuteCommandLists completion"). Not for a list of the compute
+            // queue, whose order with the direct queue's is by fences.
+            if list.engine == crate::host::two_queues::Engine::Direct {
+                crate::indirect::straight::carried();
+                None
+            } else {
+                Some(OTHER_LIST)
+            }
+        } else {
+            if self.global_named {
+                crate::indirect::straight::after_global();
+            }
+            Some(NEVER)
+        }
+    }
+
+    /// A global group of the title's names indirect reads in this list (counted: [`crate::indirect::straight::after_global`]).
+    pub(crate) fn name_global(&mut self, list: &HostList) {
+        if list.first_use(usize::MAX - 0x7a) {
+            self.named.clear();
+            self.named_ranges.clear();
+        }
+        self.global_named = true;
     }
 
     /// Earlier writes cross a wait or draw boundary: arguments from before
@@ -7150,6 +7552,47 @@ impl State {
     ) -> Option<(ID3D12Resource, u64, u32, bool)> {
         const DISPATCH: u32 = 2;
         let len = u64::from(stride) * u64::from(max.max(1));
+        // VICTORY_CLAMP_SKIP: the record is read where it lies (`indirect::straight`).
+        if crate::indirect::straight::on() {
+            let at = args.offset(arguments);
+            let gone = crate::indirect::straight::gone();
+            let mut unnamed = if gone { self.indirect_named(list, args.id(), arguments, len) } else { None };
+            // A copy no shader can write holds what the title's CPU wrote: the
+            // clamp guards nothing there, and nothing of a producer is to be
+            // waited for (`Shadow::shaders_cannot_write`).
+            let mut clean = false;
+            if unnamed.is_some() {
+                if args.shaders_cannot_write() && crate::host::copies_arrive_fenced() {
+                    unnamed = None;
+                    clean = true;
+                } else if !args.shaders_cannot_write() {
+                    crate::indirect::straight::writable(args.shaders_wrote());
+                }
+            }
+            if crate::indirect::straight::take((kind, stride, max), at, counter.is_some(), args.carded(), unnamed) {
+                if clean {
+                    crate::indirect::straight::unwritable();
+                }
+                args.refresh(list, arguments, len);
+                // What a batch or a window holds was copied before this call: left behind.
+                self.batch = None;
+                self.window = None;
+                if gone {
+                    // The title's own barrier made it visible: nothing of ours to record.
+                    return Some((args.buffer.clone(), at, stride, false));
+                }
+                // Another list, or this one after its reset, knows nothing of what was waited for.
+                if list.first_use(usize::MAX - 0x79) {
+                    self.straight = None;
+                }
+                if self.straight != Some(args.id()) {
+                    unsettle_indirect(list);
+                    crate::indirect::straight::wait(list, &args.buffer);
+                    self.straight = Some(args.id());
+                }
+                return Some((args.buffer.clone(), at, stride, false));
+            }
+        }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && counter.is_none() {
             args.refresh(list, arguments, len);
@@ -8024,7 +8467,10 @@ fn readable_now(list: &HostList, kind: ResourceType, view: &View) {
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         #[cfg(feature = "diagnostics")]
-        crate::census::view(kind, &shadow, len);
+        {
+            crate::census::view(kind, &shadow, len);
+            crate::origin::bound(address as usize, len as usize, kind == ResourceType::Uav);
+        }
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
@@ -8377,7 +8823,7 @@ mod tests {
 #[cfg(all(test, windows))]
 mod batch_tests;
 
-#[cfg(all(test, windows, feature = "diagnostics"))]
+#[cfg(all(test, windows, feature = "ab"))]
 mod cbv_tests;
 
 #[cfg(test)]

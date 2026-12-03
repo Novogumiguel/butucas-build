@@ -1328,7 +1328,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
         return;
     }
     if list.place_copy(to as usize, from as usize, len) {
-        with_state(this, |_, state| state.copied());
+        with_state(this, |_, state| state.copied_into(to as u64, len as u64));
     } else {
         list.defer_copy(to, from, len);
     }
@@ -1994,7 +1994,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     {
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
-            with_state(this, |_, state| state.copied());
+            with_state(this, |_, state| state.copied_into(dst, len as u64));
             return;
         }
         list.defer(dst as usize, len, move || {
@@ -2717,8 +2717,38 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
         return;
     }
+    // `VICTORY_CLAMP_GONE`: the groups that make buffers visible to indirect
+    // reads become the buffer barriers the title asked for ([`gone_words`]).
+    if let Some(words) = gone_words(count, groups) {
+        barrier_groups_replayed(this, &words);
+        return;
+    }
     let wait = groups_wait(count, groups);
     barrier_groups_waited(this, count, wait, groups_past(count, groups, wait));
+}
+
+/// With `VICTORY_CLAMP_GONE`: the words of a call (as [`groups_words`]) if a
+/// buffer barrier in it makes its buffer visible to indirect reads; else none
+/// (the call is as it was without the switch). A call whose waiting barriers
+/// are all buffer barriers is made precise, as [`groups_words`] does; in any
+/// other (textures or globals wait too) the global wait stays, and the
+/// buffer barriers that name indirect reads are made beside it
+/// (`[count, 3, a global group names indirect reads, three words each]`).
+pub(crate) fn gone_words(count: u32, groups: *const u8) -> Option<Vec<u64>> {
+    if !crate::indirect::straight::gone() {
+        return None;
+    }
+    // SAFETY: the title passes `count` groups with their barriers.
+    let (naming, global) = unsafe { (enhanced::naming(count, groups), enhanced::naming_global(count, groups)) };
+    if naming.is_empty() && !global {
+        return None;
+    }
+    if !global && matches!(groups_plan(count, groups), enhanced::Plan::Buffers(_)) {
+        return Some(groups_words(count, groups));
+    }
+    let mut words = vec![u64::from(count), 3, u64::from(global)];
+    words.extend(naming.iter().flat_map(|s| s.to_words()));
+    Some(words)
 }
 
 /// The groups `(count, groups)` as [`enhanced::plan`] reads them, with
@@ -2765,6 +2795,22 @@ pub(crate) fn groups_words(count: u32, groups: *const u8) -> Vec<u64> {
 pub(crate) fn barrier_groups_replayed(this: This, words: &[u64]) {
     let count = words.first().map_or(0, |&n| n as u32);
     match words.get(1) {
+        Some(3) => {
+            barrier_groups_waited(this, count, true, false);
+            let global = words.get(2).is_some_and(|&g| g != 0);
+            let named = words.get(3..).and_then(|w| w.chunks(3).map(enhanced::Scoped::from_words).collect::<Option<Vec<_>>>());
+            let resolved = named.as_deref().is_some_and(|named| name_buffers(this, named));
+            // A global group names no buffer, and a buffer not told is as good: one global barrier carries it.
+            if global {
+                with_state(this, |list, state| state.name_global(list));
+            }
+            if global || !resolved {
+                global_indirect(this);
+                if !resolved && crate::indirect::straight::range_on() {
+                    name_ranges(this, named.as_deref().unwrap_or_default());
+                }
+            }
+        }
         Some(2) => {
             let scoped: Option<Vec<enhanced::Scoped>> =
                 words[2..].chunks(3).map(enhanced::Scoped::from_words).collect();
@@ -2806,13 +2852,23 @@ pub(crate) fn barrier_groups_scoped(this: This, count: u32, scoped: &[enhanced::
         for s in scoped {
             let resource = s.resource as usize as This;
             let Some((data, size)) = crate::resource::buffer_bytes(resource) else {
+                if s.names_indirect() {
+                    crate::indirect::straight::unresolved(0);
+                }
                 known = false;
                 break;
             };
             match crate::shadow::title_cover(s.resource as usize, data as u64, size) {
                 crate::shadow::Cover::Copy(shadow) => copies.push((shadow, s)),
-                crate::shadow::Cover::Untouched => {}
+                crate::shadow::Cover::Untouched => {
+                    if s.names_indirect() {
+                        crate::indirect::straight::unresolved(2);
+                    }
+                }
                 crate::shadow::Cover::Unknown => {
+                    if s.names_indirect() {
+                        crate::indirect::straight::unresolved(1);
+                    }
                     known = false;
                     break;
                 }
@@ -2831,14 +2887,117 @@ pub(crate) fn barrier_groups_scoped(this: This, count: u32, scoped: &[enhanced::
             }
             // SAFETY: an open list; the copies are alive (held above).
             unsafe { list.list.buffer_barriers(&barriers) };
+            if crate::indirect::straight::gone() {
+                let mut named = false;
+                with_state(this, |list, state| {
+                    for (shadow, s) in &copies {
+                        named |= s.names_indirect();
+                        state.name_indirect(list, shadow.id(), s.names_indirect());
+                    }
+                });
+                if named {
+                    crate::indirect::straight::named_group();
+                }
+            }
         } else {
             crate::host::rec::PRECISE[crate::host::rec::KEPT_GLOBAL].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             record_shader_wait(list);
+            if crate::indirect::straight::gone() && scoped.iter().any(enhanced::Scoped::names_indirect) {
+                global_indirect(this);
+            }
+            // (A barrier that names no indirect read ends a note by range, as one by copy.)
+            if crate::indirect::straight::range_on() {
+                name_ranges(this, scoped);
+            }
         }
     }
     #[cfg(not(windows))]
     let _ = (this, count, scoped);
 }
+
+/// `VICTORY_CLAMP_GONE`, a call that also waits for textures or globals (the
+/// global wait was recorded): the buffer barriers `named` make their buffers
+/// visible to indirect reads, as the title asked, and the list notes them
+/// ([`crate::draw::State::name_indirect`]). If one of the buffers cannot be
+/// told, none is noted and the executions that read them are clamped.
+#[cfg(windows)]
+fn name_buffers(this: This, named: &[enhanced::Scoped]) -> bool {
+    let Some(list) = host_list(this) else { return false };
+    let mut copies = Vec::with_capacity(named.len());
+    for s in named {
+        let resource = s.resource as usize as This;
+        let Some((data, size)) = crate::resource::buffer_bytes(resource) else {
+            crate::indirect::straight::unresolved(0);
+            return false;
+        };
+        match crate::shadow::title_cover(s.resource as usize, data as u64, size) {
+            crate::shadow::Cover::Copy(shadow) => copies.push((shadow, s)),
+            crate::shadow::Cover::Untouched => crate::indirect::straight::unresolved(2),
+            crate::shadow::Cover::Unknown => {
+                crate::indirect::straight::unresolved(1);
+                return false;
+            }
+        }
+    }
+    if copies.is_empty() {
+        return true;
+    }
+    let barriers: Vec<_> = copies
+        .iter()
+        .map(|(shadow, s)| (&shadow.buffer, [s.sync_before, s.sync_after, s.access_before, s.access_after]))
+        .collect();
+    for (shadow, _) in &copies {
+        list.keep(&shadow.buffer);
+    }
+    // SAFETY: an open list; the copies are alive (held above).
+    unsafe { list.list.buffer_barriers(&barriers) };
+    with_state(this, |list, state| {
+        for (shadow, _) in &copies {
+            state.name_indirect(list, shadow.id(), true);
+        }
+    });
+    crate::indirect::straight::named_group();
+    true
+}
+#[cfg(not(windows))]
+fn name_buffers(_: This, _: &[enhanced::Scoped]) -> bool {
+    true
+}
+
+/// `VICTORY_CLAMP_RANGE`: the title buffers `scoped` names, which no single host copy covers,
+/// are noted by address range as made visible (or no longer visible, for a barrier that names no
+/// indirect read) to the executions that read records in them; the global barrier made beside
+/// publishes the writes ([`global_indirect`]).
+#[cfg(windows)]
+fn name_ranges(this: This, scoped: &[enhanced::Scoped]) {
+    with_state(this, |list, state| {
+        for s in scoped {
+            let resource = s.resource as usize as This;
+            if let Some((data, size)) = crate::resource::buffer_bytes(resource) {
+                let from = data as u64;
+                state.name_range(list, from, from.saturating_add(size), s.names_indirect());
+            }
+        }
+    });
+}
+#[cfg(not(windows))]
+fn name_ranges(_: This, _: &[enhanced::Scoped]) {}
+
+/// `VICTORY_CLAMP_GONE`: a title barrier that names indirect reads and is no
+/// buffer barrier we could make (a global group, or a buffer not told) is made
+/// one global barrier that publishes earlier writes to the front end, which
+/// the global unordered-access barrier does not. The reads of any copy the
+/// title ever named for them go on that word ([`crate::draw::State`]).
+#[cfg(windows)]
+fn global_indirect(this: This) {
+    if let Some(list) = host_list(this) {
+        // SAFETY: an open list.
+        unsafe { list.list.global_indirect_barrier() };
+        crate::indirect::straight::global_extra();
+    }
+}
+#[cfg(not(windows))]
+fn global_indirect(_: This) {}
 
 /// Whether the groups `(count, groups)` need the wait for every earlier
 /// shader write: read where the title calls (the barriers they point to are

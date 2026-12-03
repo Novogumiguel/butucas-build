@@ -261,6 +261,9 @@ struct Inner {
     verified: bool,
     /// The descriptor records read by what was translated before the submission.
     looked: Vec<(u64, [u32; 3])>,
+    /// `VICTORY_TABLES_INPLACE`: a write of the list touched a constant buffer a draw reads in
+    /// place, so it is translated anew with every table made afresh.
+    no_inplace: bool,
 }
 
 impl Recording {
@@ -297,17 +300,24 @@ impl Recording {
     /// Translates what there is.
     fn run(&self) {
         loop {
-            let (chunk, back) = {
+            let (chunk, back, veto) = {
                 let mut guard = held(&self.inner);
                 let inner = &mut *guard;
                 if verify() {
                     if inner.submitted && !inner.verified {
                         inner.verified = true;
-                        if self.abandoned.load(Acquire) || inner.looked.iter().all(|&(at, words)| record_now(at) == words) {
+                        // (A write after a draw to a constant buffer the draw reads in place: the card
+                        // reads the last bytes, the draw wanted those of its place among the steps.)
+                        let hazard = inner.back != 0 && super::held_host(inner.back as This).is_some_and(|host| host.inplace_hazard());
+                        if self.abandoned.load(Acquire) || (!hazard && inner.looked.iter().all(|&(at, words)| record_now(at) == words)) {
                             inner.looked.clear();
                         } else {
                             inner.looked.clear();
                             VERIFIED[1].fetch_add(1, Relaxed);
+                            if hazard {
+                                inner.no_inplace = true;
+                                crate::port_cbv::inplace_count(crate::port_cbv::count::REDONE);
+                            }
                             // From its beginning: the first word of the stream resets the list of ours.
                             if inner.back != 0 && !inner.closed {
                                 super::close(inner.back as This);
@@ -342,7 +352,7 @@ impl Recording {
                 if inner.back == 0 {
                     inner.back = back_list(self.kind, self.direct) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.back as This, inner.no_inplace)
             };
             let began = std::time::Instant::now();
             let looks = verify() && !held(&self.inner).verified;
@@ -351,7 +361,9 @@ impl Recording {
             }
             let spent = crate::timeline::span("translating a list's calls");
             victory_core::ring::translating(self.closer.load(Relaxed));
+            crate::draw::set_inplace_veto(veto);
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            crate::draw::set_inplace_veto(false);
             victory_core::ring::translating(0);
             spent.end();
             STATS[0].fetch_add(calls, Relaxed);
@@ -436,7 +448,7 @@ static VERIFIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn record_now(at: u64) -> [u32; 3] {
     // SAFETY: a descriptor slot of the title's, read as the translation read
     // it; the lists that read it have not run.
-    unsafe { (at as *const [u32; 3]).read_unaligned() }
+    unsafe { (crate::native_r2::seen(at) as *const [u32; 3]).read_unaligned() }
 }
 
 /// The descriptor records the thread read since [`Looked::begin`], each once.
@@ -908,8 +920,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // Read now: the groups and the barriers they point to are the title's.
     // `VICTORY_BARRIER_PRECISE`: with it, the buffers a group names go with
     // the call (the words `groups_words` makes); without, as ever.
+    // `VICTORY_CLAMP_GONE`: the same for the groups that make buffers visible
+    // to indirect reads.
     if super::enhanced::precise() {
         front(this).put(BARRIER_GROUPS, &super::groups_words(count, groups));
+        return;
+    }
+    if let Some(words) = super::gone_words(count, groups) {
+        front(this).put(BARRIER_GROUPS, &words);
         return;
     }
     let wait = super::groups_wait(count, groups);
@@ -1180,7 +1198,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS if w.get(1) == Some(&2) => super::barrier_groups_replayed(list, w),
+            BARRIER_GROUPS if matches!(w.get(1), Some(2 | 3)) => super::barrier_groups_replayed(list, w),
             BARRIER_GROUPS => super::barrier_groups_waited(list, n as u32, w[1] & 1 != 0, w[1] & super::PAST != 0),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),

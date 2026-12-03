@@ -186,22 +186,7 @@ impl Rec {
         if self.any.load(Relaxed) {
             self.flush();
         }
-        let enhanced = self.enhanced.get_or_init(|| {
-            let supported = crate::host::host().is_some_and(|host| {
-                let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-                // SAFETY: a feature structure of its size.
-                unsafe {
-                    host.device.CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS12,
-                        (&raw mut o).cast(),
-                        size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
-                    )
-                }
-                .is_ok()
-                    && o.EnhancedBarriersSupported.as_bool()
-            });
-            if supported { self.list.cast::<ID3D12GraphicsCommandList7>().ok() } else { None }
-        });
+        let enhanced = self.enhanced_list();
         // The barrier structures hold a reference each (`ManuallyDrop`),
         // released by hand after the call.
         if let Some(list) = enhanced {
@@ -248,6 +233,57 @@ impl Rec {
             let uav = std::mem::ManuallyDrop::into_inner(unsafe { barrier.Anonymous.UAV });
             drop(std::mem::ManuallyDrop::into_inner(uav.pResource));
         }
+    }
+
+    /// The list as an enhanced barrier list, if the device has them.
+    fn enhanced_list(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        self.enhanced.get_or_init(|| {
+            let supported = crate::host::host().is_some_and(|host| {
+                let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+                // SAFETY: a feature structure of its size.
+                unsafe {
+                    host.device.CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS12,
+                        (&raw mut o).cast(),
+                        size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+                    )
+                }
+                .is_ok()
+                    && o.EnhancedBarriersSupported.as_bool()
+            });
+            if supported { self.list.cast::<ID3D12GraphicsCommandList7>().ok() } else { None }
+        })
+        .as_ref()
+    }
+
+    /// One global barrier that makes every earlier write of shaders and copies
+    /// visible to reads as indirect arguments, with every earlier work
+    /// finished (`VICTORY_CLAMP_GONE`: a title barrier that names indirect
+    /// reads and could not be made a buffer barrier). Where the device has no
+    /// enhanced barriers, nothing is recorded: the caller has checked.
+    ///
+    /// # Safety
+    /// As `ResourceBarrier`'s: an open list.
+    pub(crate) unsafe fn global_indirect_barrier(&self) {
+        self.pooled.begin();
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        let Some(list) = self.enhanced_list() else { return };
+        let barrier = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &barrier },
+        };
+        // SAFETY: an open list; the barrier lives through the call.
+        unsafe { list.Barrier(&[group]) };
+        self.quiet.store(true, Relaxed);
     }
 
     /// What is held goes to the list, in one call.

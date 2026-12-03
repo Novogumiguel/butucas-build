@@ -805,6 +805,13 @@ pub(crate) fn tile_maps_pending() -> bool {
     PENDING_TILES_ANY.load(Ordering::Acquire)
 }
 
+/// Queues the mapping of `tiles` tiles of reserved buffer `resource` from tile `start_tile` on to the first tiles of `heap`;
+/// made on the host queue at the next submission, before any list of it runs ([`flush_tile_maps`]).
+pub(crate) fn queue_tile_map(resource: ID3D12Resource, start_tile: u32, tiles: u32, heap: ID3D12Heap) {
+    PENDING_TILES.lock().unwrap_or_else(|e| e.into_inner()).push(PendingTileMap { resource, start_tile, tiles, heap });
+    PENDING_TILES_ANY.store(true, Ordering::Release);
+}
+
 pub(crate) fn flush_tile_maps(queue: &ID3D12CommandQueue) {
     if !PENDING_TILES_ANY.load(Ordering::Acquire) {
         return;

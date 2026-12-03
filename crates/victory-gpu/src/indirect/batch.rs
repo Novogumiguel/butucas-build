@@ -47,6 +47,13 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+// CENSUS: as in `super::SOURCE`, one count a record (not a job's executions).
+#if CENSUS
+void note(uint what) {
+    uint told;
+    budget.InterlockedAdd(20 + 4 * what, 1, told);
+}
+#endif
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
@@ -76,6 +83,27 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         for (uint w = 0; w < words; w++) {
             record[w] = load(job.x & 3, job.y + w * 4);
         }
+#if CENSUS
+        if (kind <= 1) {
+            note(0);
+            if (record[0] == 0xFFFFFFFFu) note(10);
+            if (record[0] >= 1u << 23) note(1);
+            else if (record[1] > (1u << 26) / max(record[0], 1u)) note(2);
+        } else if (kind == 2) {
+            note(3);
+            if (record[0] == 0xFFFFFFFFu) note(10);
+            if (any(uint3(record[0], record[1], record[2]) > uint3(record[0] <= WIDEST ? WIDEST : 65535u, 65535u, 65535u))) note(4);
+            else {
+                uint3 c = uint3(record[0], record[1], record[2]);
+                if ((c.y != 0 && c.x > GROUPS / c.y) || (c.z != 0 && c.x * c.y > GROUPS / c.z)) note(5);
+            }
+        } else {
+            note(6);
+            if (record[0] == 0xFFFFFFFFu) note(10);
+            if (record[0] > 65535u) note(7);
+            else if (record[1] > 1u || record[2] > 1u) note(8);
+        }
+#endif
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {
                 record[0] = 0;

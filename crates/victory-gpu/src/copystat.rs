@@ -169,8 +169,59 @@ pub(crate) fn add(c: C, n: u64) {
 
 /// A move of title memory `[src, src + len)` that began at `moved` ended: its time, and the origin's count of it.
 pub(crate) fn moved(src: usize, len: usize, moved: std::time::Instant) {
+    let ns = moved.elapsed().as_nanos() as u64;
+    // By size, and by side of `VICTORY_COPY_AVX` (one A/B run tells both).
+    let bucket = [4 << 10, 16 << 10, 64 << 10, 256 << 10, 1 << 20].iter().take_while(|&&limit| len >= limit).count();
+    let cell = &MOVES[crate::safecopy::wide() as usize * MOVE_BUCKETS + bucket];
+    cell[0].fetch_add(1, Relaxed);
+    cell[1].fetch_add(len as u64, Relaxed);
+    cell[2].fetch_add(ns, Relaxed);
     add(C::MoveUs, moved.elapsed().as_micros() as u64);
     crate::origin::refreshed(src, len, moved.elapsed().as_nanos() as u64);
+}
+
+/// Size classes of [`MOVES`]: under 4 KiB, 16, 64, 256 KiB, 1 MiB, and more.
+const MOVE_BUCKETS: usize = 6;
+
+/// Since the last line, of the moves of title memory (`copy_mapped`), by side
+/// of `VICTORY_COPY_AVX` (off, on) and size class: calls, bytes, nanoseconds
+/// on the thread that moved.
+static MOVES: [[AtomicU64; 3]; 2 * MOVE_BUCKETS] = [const { [const { AtomicU64::new(0) }; 3] }; 2 * MOVE_BUCKETS];
+
+/// The line of [`MOVES`]: where the time of the byte moves goes, by size of
+/// the move, so that the rate of each class (GB/s on one thread) is seen.
+fn moves_line(frames: f64) {
+    for side in 0..2 {
+        let cells: Vec<[u64; 3]> = (0..MOVE_BUCKETS).map(|b| MOVES[side * MOVE_BUCKETS + b].each_ref().map(|n| n.swap(0, Relaxed))).collect();
+        if cells.iter().all(|c| c[0] == 0) {
+            continue;
+        }
+        let names = ["<4K", "<16K", "<64K", "<256K", "<1M", ">=1M"];
+        let parts: Vec<String> = cells
+            .iter()
+            .zip(names)
+            .filter(|(c, _)| c[0] > 0)
+            .map(|(c, name)| {
+                format!(
+                    "{name} {:.0} calls {:.1} MB {:.2} ms ({:.1} GB/s a thread)",
+                    c[0] as f64 / frames,
+                    c[1] as f64 / 1e6 / frames,
+                    c[2] as f64 / 1e6 / frames,
+                    c[1] as f64 / c[2].max(1) as f64
+                )
+            })
+            .collect();
+        let (calls, bytes, ns) = cells.iter().fold((0u64, 0u64, 0u64), |s, c| (s.0 + c[0], s.1 + c[1], s.2 + c[2]));
+        tracing::info!(
+            "moves of title memory per frame, all threads (VICTORY_COPY_AVX {}): {:.0} calls {:.1} MB {:.2} ms in all ({:.1} GB/s a thread); by size: {}",
+            if side == 1 { "on" } else { "off" },
+            calls as f64 / frames,
+            bytes as f64 / 1e6 / frames,
+            ns as f64 / 1e6 / frames,
+            bytes as f64 / ns.max(1) as f64,
+            parts.join(", ")
+        );
+    }
 }
 
 /// The counter, all sets together, as it is now (it goes back to 0 with
@@ -1377,6 +1428,7 @@ pub(crate) fn log(frames: f64) {
     let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
+    moves_line(frames);
     tracing::info!(
         "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
          {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \

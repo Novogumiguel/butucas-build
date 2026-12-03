@@ -76,6 +76,8 @@ A worktree or a test reads the title folder through `VICTORY_DATA_DIR` (`title` 
 - `toggled!("X")`: on unless the variable is `0`. Read once in a `OnceLock`.
 - `toggled_off!("X")`: off unless the variable is set and not `0`. Read once.
 - `asked_for!("X")`: off unless the variable is exactly `1`. Read once.
+- All three tell the flight recorder what they read (`flight::read`): the switches line and the
+  dump name each as `on`, `off` or `ab`.
 - In a build with the `ab` feature, each of the three first asks
   `ab::bit(name)`. If `VICTORY_AB` names the switch, the static keeps the bit
   number and every call reads `ab::on(bit)` (live). The switch's own variable
@@ -252,6 +254,44 @@ ours). `target/` is git-ignored, so `cargo clean` or a fresh clone loses them.
   `warn` level hides. A diagnostics build also logs
   `where threads stand in a freeze:` (id E-GPU-FREEZE-STANDING).
   Wrap new long waits in `freeze::enter("name")`.
+- **The flight recorder** (`flight.rs`, always on in every build; `VICTORY_FLIGHT=0` off,
+  `VICTORY_FLIGHT_CARD=0` leaves out the card's timestamp lists). One run tells what each
+  part did, with no A/B and no diagnostics build:
+  - a line a second, target `victory_gpu::flight`: `flight: <fps> fps over <s> s; card <ms>
+    ms/frame (<n> submissions: ours <ms>, title compute queue <ms>), <ms> idle between ours,
+    longest <ms>, <n> stamps lost; <n> sends, <n> events kept and <n> spans too short to keep a frame; recorder
+    about <ms> ms/frame of CPU; counters/sum: name=n/sum`. The card's figures are over the frames stamped (one in
+    four: `VICTORY_FLIGHT_CARD_EVERY`, 1 for all; a stamp list costs the sending thread 7 to 15 us); a submission is
+    dated from its send or the end of the one before it, with the end stamped by one list behind it. A second
+    line, `flight pole: the slowest frame of the second took <ms>: the presenting thread '<name>' waited <ms> in
+    '<span>'; most work of its own in it: '<thread>' <ms> ('<span>', <ms>), ...`, is worked out beside the title from
+    the rings (span names, self time; the diagnostics timeline's report does it from waits and wake-ups).
+    `VICTORY_FLIGHT_DUMP_AT=<s>[,<s>]` writes the rings (reason `at`) when the run is that old; `capture.sh` and
+    `pmq.sh` set it to the middle of the measure window (`FLIGHT_DUMP_AT=0` for none).
+    `card ? ms (no stamps read yet)` is the first 120 frames (the lists are made then, on a thread
+    of their own) or `VICTORY_FLIGHT_CARD=0`. Counters are those that moved in the second.
+  - at the first present, `flight recorder on ...; VICTORY variables set in this process: ...`
+    (every `VICTORY_*` the process has, with its value): the answer to "was `X` on".
+    A switch read through `toggled!`/`toggled_off!`/`asked_for!` also comes out in `flight: switches
+    read so far` (later in the run) and in every dump, as `NAME=on|off|ab`. A switch read with a
+    plain `std::env::var` is only in the first list.
+  - `crate::tally!("switch.what", amount)` counts what a switch did at a place (not per draw: a
+    shared atomic). Give the unit in the name. Counters now: `present_deadline.held_us`,
+    `.card_not_done`, `.late_us`; `async_submit.pushes`; `async_compute.split_submissions`;
+    `fence_park.waits_asked`. A switch that does something new adds its own where it acts, and
+    says at the same place when it falls back and why (`switch.fell_back_<why>`).
+  - dumps: the rings (the last 32 K events a thread, and of those only the last 20 s, 5 us spans and longer, a mark at each
+    present, the card's submissions as two threads of their own) as a Chrome/Perfetto trace
+    `flight-<run>-<reason>-<n>.json` beside the run log (`VICTORY_LOG_FILE`) or in the folder of
+    victory.exe: on the first three freezes (`freeze`), a crash (`crash-<run>.flight.json` with
+    the other crash files), the F10 key (`key`) and at exit (`exit`). `otherData` holds the
+    switches, the variables and the second-by-second history.
+  - `python -I scripts/flight/summary.py <trace>` prints the history and the busy time of each thread;
+    `--window T0 T1` narrows it, `--diff A0 A1 B0 B1` compares two windows per frame (card, threads,
+    spans, counters). Spans are inclusive: a thread's busy time is the union of its spans.
+  - Cost: 14 ns a span too short to keep (two clock reads), about 22 ns a span that is kept; the card's
+    lists cost two more lists in each `ExecuteCommandLists` (measure with `VICTORY_AB=2,VICTORY_FLIGHT_CARD`).
+    Memory: 1 MiB a recording thread, 32 threads at most, made at a thread's first event.
 - `VICTORY_TIMELINE=<file>` or `<from s>[+<from s>..],<frames>,<file>` (diagnostics;
   `_AT` default 60, `_FRAMES` default 3): a Chrome/Perfetto JSON plus a `.txt` chain of
   work and waits for each present. capture.sh `TIMELINE=1` is `85,3,<run>\timeline.json`.
@@ -333,6 +373,7 @@ the switch can be named in `VICTORY_AB` in an `ab` build.
 | `VICTORY_FRAME_TIMES` | not set | the frame-times line in a build without diagnostics | live (`toggled_off!`) |
 | `VICTORY_FRAME_INTERVAL_MS` | 16.667 | the title's rate patched to 60 | once, loader |
 | `VICTORY_FREEZE_MS` | not set (250) | watchdog threshold, 0 off | once |
+| `VICTORY_FLIGHT`, `VICTORY_FLIGHT_CARD` | on | flight recorder; its card timestamp lists | live with `VICTORY_AB` |
 | `VICTORY_TIMELINE`, `_AT`, `_FRAMES` | not set | timeline | once |
 | `VICTORY_GPU_TIMING`, `_AT`, `_SYNC` | not set | per-list timing (diag) | once |
 | `VICTORY_GPU_TIMING_LITE`, `_LISTS` | not set | cheaper timing | live (`asked_for!`) |
@@ -534,7 +575,9 @@ of flights or a read made early; (c) `VICTORY_AB=2r,<suspects>` with video and `
    first run of `report.md` also counts freezes as boot, load and world.
 2. Read the "paging:" tail and "commit left": under about 3 GiB free the layer
    pages (AGENTS.md). Many hard page reads: memory, not code.
-3. `VICTORY_FREEZE_MS=55` finds smaller ones (memory note "mini freezes").
+3. The flight recorder writes `flight-<run>-freeze-<n>.json` at the freeze's start: what every thread
+   did in the seconds before (`scripts/flight/summary.py`, or Perfetto).
+4. `VICTORY_FREEZE_MS=55` finds smaller ones (memory note "mini freezes").
    A stall with no named phase: add `freeze::enter` there, rerun.
 
 ### 8.7 Playbook: memory

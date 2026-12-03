@@ -404,6 +404,8 @@ toggled_off! is off unless set and not "0"; asked_for! is on only for "1".
 | VICTORY_JOIN_BARRIERS | 1 | barriers held in Rec and recorded in one call at the next use | toggled_off! |
 | VICTORY_BARRIERS | not set | "full": every enhanced group waits for every shader write | once |
 | VICTORY_BARRIER_PRECISE | not set | buffer barriers in place of the global one for groups of buffers | toggled_off! |
+| VICTORY_CLAMP_SKIP | not set | an execution of one record reads the title's arguments where they lie, after a barrier of ours (`indirect/straight.rs`; tried, live +1.85 ms card) | toggled_off! |
+| VICTORY_CLAMP_GONE | not set | the same, with the wait taken from the title's own buffer barriers that name indirect reads (made buffer barriers on the host copy); a copy not so named is clamped as before (`indirect/straight.rs`, `list::gone_words`) | toggled_off! |
 | VICTORY_BATCH_PAST_WAITS, VICTORY_BATCH_PAST_TEXTURES | not set | groups that need no wait / texture-only groups leave an open clamp batch alone | toggled_off! |
 | VICTORY_CUT_WRITES | not set | also cut the host list after a bottom-of-pipe value write | once (== "1") |
 | VICTORY_CUT_WAITS, VICTORY_SPLIT_WAITS, VICTORY_QUEUE_WAIT | not set (on) | 0: lists are not cut at waits for memory values (queue::cuts) | once |
@@ -418,6 +420,8 @@ toggled_off! is off unless set and not "0"; asked_for! is on only for "1".
 | VICTORY_NULL_DRAWS, VICTORY_NULL_COMPUTE | not set | ab builds: no draw or indirect (or no dispatch) reaches a host list; the picture goes black | toggled_off! |
 | VICTORY_BARRIER_TEST | not set | diagnostics: "groups" leaves enhanced groups out | diagnostics |
 | VICTORY_LIGHT_LOCKS | not set | List.state and other Light locks become spin locks | once, never flipped |
+| VICTORY_TWIN_COPY | not set | the raw twin of a raw buffer view (the lists' own view heap) is copied from the view's slot, not made again | toggled_off! |
+| VICTORY_FOUND_BIG | not set | a thread remembers its buffer finds in 8,192 places, not 1,024 | toggled_off! |
 | VICTORY_BURN_LIST | not set | ab builds: spin burned per recording, for slope measurements | toggled_off! |
 
 Not set in the launcher and not read here: VICTORY_THIN with 0 or unset is the

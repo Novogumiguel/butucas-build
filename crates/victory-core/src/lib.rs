@@ -11,6 +11,7 @@ pub mod config;
 pub mod errid;
 pub mod logging;
 pub mod policy;
+pub mod r2gap;
 pub mod ring;
 pub mod title;
 

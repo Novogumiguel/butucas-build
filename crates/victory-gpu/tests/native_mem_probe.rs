@@ -642,3 +642,124 @@ fn native_r2_hole_below_4gib() {
     assert_eq!(data as usize, hole_at, "the mapping missed the hole");
     drop(heap);
 }
+
+/// The split mapping of native R2 v2: one hole below 4 GiB holds, in this order, a GPU_UPLOAD heap for the part of R2 the
+/// card reads (`K`), a gap of cached PC memory for what the CPU reads (`Y`, the descriptor tables), and a second
+/// GPU_UPLOAD heap for R3 and R4. Each heap is made with the address space closed around its own hole only; the gap is
+/// kept closed during both and given up after. Checks that both mappings fall on their holes, that the gap can then be
+/// committed as ordinary cached memory, and prints what a scalar read costs in each (the tables are read, so they belong
+/// in the gap).
+#[test]
+#[ignore = "talks to the real adapter and closes the address space for seconds, twice"]
+fn native_r2_split_two_holes() {
+    let mb = |name: &str, or: usize| std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(or) * MIB;
+    let (k, y, h2) = (mb("K_MB", 16), mb("Y_MB", 12), mb("H2_MB", 154));
+    let span = k + y + h2;
+    const ROOM: usize = 32 * MIB;
+    let Some((_adapter, device)) = device() else {
+        eprintln!("no hardware adapter");
+        return;
+    };
+    // SAFETY: fills `sys`.
+    let top = {
+        let mut sys: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        unsafe { GetSystemInfo(&mut sys) };
+        sys.lpMaximumApplicationAddress as usize + 1
+    };
+    let span_at = {
+        let low = free_regions(GRAIN, 4 * GIB);
+        low.iter()
+            .rev()
+            .find_map(|&(b, s)| {
+                let end = (b + s) / GRAIN * GRAIN;
+                (end >= span && end - span >= b).then_some(end - span)
+            })
+            .expect("no hole below 4 GiB")
+    };
+    let holes = [(span_at, k), (span_at + k + y, h2)];
+    eprintln!("span {span_at:#x}+{span:#x}: heap one {:#x}+{k:#x}, gap {:#x}+{y:#x}, heap two {:#x}+{h2:#x}", holes[0].0, span_at + k, holes[1].0);
+    let mut kept: Vec<(ID3D12Heap, ID3D12Resource, usize)> = Vec::new();
+    let mut order: Vec<usize> = (0..holes.len()).collect();
+    if std::env::var_os("REV").is_some() {
+        order.reverse();
+    }
+    for n in order {
+        let (at, size) = holes[n];
+        let low = free_regions(GRAIN, 4 * GIB);
+        let rest = free_regions(4 * GIB, top);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        let mut reserved = Reserved::default();
+        let started = Instant::now();
+        let mut rooms = 0;
+        // Rooms left open above 4 GiB must be smaller than the heap, or the driver may map it there.
+        let room = ROOM.min(size / 2 / GRAIN * GRAIN);
+        for (b, s) in rest {
+            let (mut from, to) = (b, b + s);
+            if rooms < 2 && to - from > 2 * room {
+                from += room;
+                rooms += 1;
+            }
+            reserved.run(from, to - from);
+        }
+        for (b, s) in low {
+            let (from, to) = (b, b + s);
+            if from <= at && at < to {
+                reserved.run(from, at - from);
+                reserved.run(at + size, to - (at + size));
+            } else {
+                reserved.run(from, to - from);
+            }
+        }
+        // SAFETY: plain creation of a heap.
+        let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+        drop(reserved);
+        eprintln!("heap {n}: closed {:.0} ms: {made:?}", started.elapsed().as_secs_f64() * 1e3);
+        made.expect("heap");
+        let heap = heap.expect("heap");
+        let mut whole: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: one buffer over the heap and its CPU pointer.
+        unsafe {
+            device
+                .CreatePlacedResource(&heap, 0, &buffer_desc(size as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
+                .expect("placed");
+            whole.as_ref().unwrap().Map(0, None, Some(&mut data)).expect("map");
+        }
+        eprintln!("heap {n}: mapped at {:#x} (hole {at:#x})", data as usize);
+        assert_eq!(data as usize, at, "the mapping of heap {n} missed its hole");
+        kept.push((heap, whole.unwrap(), data as usize));
+        kept.sort_by_key(|k| k.2);
+    }
+    // The gap between the two mappings is free again: ordinary cached memory.
+    let gap = span_at + k;
+    // SAFETY: commits address space in the gap, which nothing else owns.
+    let got = unsafe { mem::VirtualAlloc(gap as *const _, y, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) };
+    assert_eq!(got as usize, gap, "the gap could not be committed as cached memory");
+    // Scalar reads in the gap (cached) and in heap one (card memory through the BAR), 100k each, 64 B apart.
+    let scan = |base: usize, len: usize| {
+        let began = Instant::now();
+        let mut sum = 0u64;
+        let n = 100_000usize;
+        for i in 0..n {
+            // SAFETY: inside a mapping of this test.
+            sum = sum.wrapping_add(unsafe { ((base + (i * 64) % len) as *const u64).read_volatile() });
+        }
+        black_box(sum);
+        began.elapsed().as_secs_f64() * 1e9 / n as f64
+    };
+    // SAFETY: zeroes the committed gap and heap one's mapping, both ours.
+    unsafe {
+        std::ptr::write_bytes(gap as *mut u8, 1, y);
+        std::ptr::write_bytes(kept[0].2 as *mut u8, 1, k);
+    }
+    eprintln!("scalar read: gap (cached) {:.1} ns, heap one (card memory) {:.1} ns", scan(gap, y), scan(kept[0].2, k));
+    // SAFETY: the commit above.
+    unsafe { mem::VirtualFree(gap as *mut _, 0, mem::MEM_RELEASE) };
+    drop(kept);
+}

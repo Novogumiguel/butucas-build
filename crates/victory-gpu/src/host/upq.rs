@@ -298,3 +298,12 @@ pub(super) fn line(frames: f64) {
         );
     }
 }
+
+/// Whether the bytes of a title buffer reach its host copy only through
+/// copies the card's front end reads after a fence (the up queue), and no copy
+/// of ours is recorded into a list at its place (`place`): then what a copy
+/// no shader can write holds was written by the title's CPU
+/// (`VICTORY_CLAMP_GONE`, `indirect::straight`).
+pub(crate) fn copies_arrive_fenced() -> bool {
+    on() && !super::place::on()
+}

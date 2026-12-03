@@ -480,6 +480,9 @@ pub(crate) fn loop_lane_exit_mode() -> u8 {
     })
 }
 
+/// Loops that got the lane exit, in the programs translated by this process (the flight recorder says the rate).
+pub(crate) static LANE_EXIT_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// What reads a value.
 #[derive(Clone, Copy)]
 enum Reader {
@@ -4087,9 +4090,21 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
+    /// `VICTORY_LEGACY_MUL_PLAIN=1` (off by default, read once; part of the shader cache key): a
+    /// legacy multiply on a host that is not RDNA is a plain multiply, with no zero guard. NOT exact:
+    /// 0 times infinity or NaN is NaN where the console gives 0, and a product of zero keeps its sign.
+    /// Replay of the street frame: -0.9 ms on the card, the picture's bytes equal (findings, 3/12).
+    fn legacy_mul_plain() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_LEGACY_MUL_PLAIN").is_ok_and(|v| v == "1"))
+    }
+
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        if host_rdna() & super::rdna::LEGACY == 0 && Self::legacy_mul_plain() {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
@@ -12638,7 +12653,6 @@ impl<'a> Lower<'a> {
                 for x in vals {
                     args.push(self.as_float(x));
                 }
-                self.mark_missing();
                 (69, "bufferStore.f32")
             } else {
                 match index {
@@ -12673,7 +12687,9 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
-            if !typed {
+            if typed {
+                self.mark_written_typed(src, index);
+            } else {
                 self.mark_written(src, marked, 4 * count);
             }
             self.end_guarded(at, &[]);
@@ -13557,6 +13573,7 @@ impl<'a> Lower<'a> {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let mut ok = self.count_iteration(t, pred::IULT);
                 if let Some(live) = self.loop_live(t, b) {
+                    LANE_EXIT_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let i1t = self.s.t.i1;
                     let any = self.s.op(self.cur, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[live]);
                     self.s.flags |= flags::WAVE_OPS;
@@ -13869,11 +13886,11 @@ impl<'a> Lower<'a> {
         }
         Ok(())
     }
-}
+    }
 
-/// The DXIL interpolation mode of a kind of barycentrics (none for the
-/// pull model).
-fn interp_mode(kind: Barycentric) -> Option<u8> {
+    /// The DXIL interpolation mode of a kind of barycentrics (none for the
+    /// pull model).
+    fn interp_mode(kind: Barycentric) -> Option<u8> {
     Some(match kind {
         Barycentric::PerspectiveCenter => 2,
         Barycentric::PerspectiveCentroid => 3,
@@ -13883,7 +13900,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
-}
+    }
 
-#[cfg(test)]
-mod tests;
+    #[cfg(test)]
+    mod tests;

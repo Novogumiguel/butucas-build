@@ -518,6 +518,7 @@ that is read once in the shipped build (the macros say so in switch.rs).
 | VICTORY_STALE_BESIDE | not set (off) | the stale pass on a thread beside the refreshes | live |
 | VICTORY_PREP_WORKERS | not set (1) | 2 or 3: tickets in order (nothing is prepared beside anything yet) | once; ab live |
 | VICTORY_PREP_MODEL | not set (off) | times the sections and prints the model lines | live |
+| VICTORY_PREP_OTHER_QUEUE | not set (off) | the admission test of the prep model does not refuse a group for being on another queue than the one before; the model line prints that rule beside the strict one | once |
 | VICTORY_ASYNC_COMPUTE | not set (off) | the title's compute lists on a compute host queue | live |
 | VICTORY_ASYNC_QUEUE | not set | plan: counts how it would go; 1 is not built | once |
 | VICTORY_PRELUDE_UPLOADS | not set | texture uploads decided at submission, in the prelude | once |
@@ -650,6 +651,7 @@ the frame-rate line in host.rs):
   the send thread".
 - "prep model", "model:", "prep tickets a frame" (VICTORY_PREP_MODEL=1).
 - "title buffer copies at their place in the lists, per frame".
+- "waits for the copies put in lists, made to the point per frame (VICTORY_PLACED_PRECISE)": waits made and left out for the puts of copies at their place (`host/placed_wait.rs`).
 - "refreshes in front done ahead, per frame (VICTORY_FRONT_AHEAD)".
 - "two host queues, planned per frame", "async compute per frame".
 - First-use INFO lines: "a submission is given to its queue part by part",

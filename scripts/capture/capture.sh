@@ -136,6 +136,10 @@ alive() { [ -n "$(powershell -NoProfile -Command "$mine | Select-Object -First 1
 [ "${TIMING:-0}" = lite ] && extra+=(VICTORY_GPU_TIMING_LITE=1)
 [ "${TIMING:-0}" = lists ] && extra+=(VICTORY_GPU_TIMING_LISTS=1)
 [ "${TIMELINE:-0}" = 1 ] && extra+=(VICTORY_TIMELINE="85,3,$W\timeline.json")
+# The flight recorder's rings are written in the middle of the measure window (the game is ended without a
+# normal exit, which would write them): seconds of the run, FLIGHT_DUMP_AT=<s>[,<s>] to change, 0 for none.
+fda="${FLIGHT_DUMP_AT:-$(( ${AT:-0} + MEASURE / 2 ))}"
+[ "$fda" != 0 ] && extra+=(VICTORY_FLIGHT_DUMP_AT="$fda")
 run=".\Play-VIctory.cmd diag"
 if [ $BUILD = release ] || [ $BUILD = quick ]; then
     extra+=(VICTORY_FRAME_TIMES=1 "VICTORY_LOG=${CAPTURE_LOG:-warn,victory_gpu::frames=info}" "VICTORY_LOG_FILE=$(cygpath -w "$L")")

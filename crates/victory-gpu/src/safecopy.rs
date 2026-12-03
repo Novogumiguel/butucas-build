@@ -39,6 +39,65 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    ".globl victory_safe_copy_wide",
+    ".globl victory_safe_copy_wide_at",
+    ".globl victory_safe_copy_wide_after",
+    ".globl victory_safe_copy_wide_failed",
+    // rcx destination, rdx source, r8 bytes (at least 128, the two ranges
+    // not overlapping); eax: whether all were copied. The same leaf as above
+    // with 32-byte loads and stores, the stores aligned, a source line
+    // prefetched 512 bytes ahead (a prefetch of a page that is not there
+    // does not fault), and the last 128 bytes copied by a block of their own
+    // over the end of the loop's: no loop for the tail. Only volatile
+    // registers, so the failing exit has nothing to give back but the upper
+    // halves of the vector registers.
+    "victory_safe_copy_wide:",
+    "lea r9, [rcx + r8]",
+    "lea r10, [rdx + r8]",
+    "victory_safe_copy_wide_at:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "mov eax, ecx",
+    "and eax, 31",
+    "mov r11d, 32",
+    "sub r11, rax",
+    "add rcx, r11",
+    "add rdx, r11",
+    "lea rax, [r9 - 128]",
+    "cmp rcx, rax",
+    "ja 3f",
+    "2:",
+    "prefetcht0 byte ptr [rdx + 512]",
+    "prefetcht0 byte ptr [rdx + 576]",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
+    "vmovdqa ymmword ptr [rcx + 64], ymm2",
+    "vmovdqa ymmword ptr [rcx + 96], ymm3",
+    "add rcx, 128",
+    "add rdx, 128",
+    "cmp rcx, rax",
+    "jbe 2b",
+    "3:",
+    "vmovdqu ymm0, ymmword ptr [r10 - 128]",
+    "vmovdqu ymm1, ymmword ptr [r10 - 96]",
+    "vmovdqu ymm2, ymmword ptr [r10 - 64]",
+    "vmovdqu ymm3, ymmword ptr [r10 - 32]",
+    "vmovdqu ymmword ptr [r9 - 128], ymm0",
+    "vmovdqu ymmword ptr [r9 - 96], ymm1",
+    "vmovdqu ymmword ptr [r9 - 64], ymm2",
+    "vmovdqu ymmword ptr [r9 - 32], ymm3",
+    "victory_safe_copy_wide_after:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_copy_wide_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
     ".globl victory_safe_put",
     ".globl victory_safe_put_at",
     ".globl victory_safe_put_after",
@@ -178,6 +237,10 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_copy_wide(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy_wide_at();
+    fn victory_safe_copy_wide_after();
+    fn victory_safe_copy_wide_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -396,6 +459,39 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // SAFETY: the caller's.
+    unsafe { copy_with(dst, src, len, wide()) }
+}
+
+/// Copies of at least this many bytes may go by the wide routine
+/// ([`wide`]). Measured on this PC (single thread, source cold in memory,
+/// pieces scattered): below 16 KiB `rep movsb` is as fast or faster into
+/// cached memory, from 16 KiB the wide loop leads by 5 to 22 %.
+const WIDE_MIN: usize = 16 << 10;
+
+/// Whether copies of [`WIDE_MIN`] bytes and more are made by 32-byte vector
+/// loads and stores and not by `rep movsb` (`VICTORY_COPY_AVX=1`; off by
+/// default; read at every copy, so `VICTORY_AB=<s>,VICTORY_COPY_AVX` flips it
+/// live). The same bytes land at the same places either way; only the order
+/// in which they are written differs, and no reader looks at a copy while it
+/// is being made (the rules in AGENTS.md: the title writes what the card
+/// reads until the submission, and the copy is not looked at before).
+pub(crate) fn wide() -> bool {
+    crate::toggled_off!("VICTORY_COPY_AVX")
+}
+
+/// [`copy`], by the wide routine (`wide`) or by `rep movsb`. Ranges that
+/// overlap are always copied by `rep movsb`, which goes forward byte by byte.
+///
+/// # Safety
+/// As [`copy`]'s.
+pub(crate) unsafe fn copy_with(dst: *mut u8, src: *const u8, len: usize, wide: bool) -> bool {
+    if wide && len >= WIDE_MIN && dst.addr().abs_diff(src.addr()) >= len {
+        // SAFETY: a fault on either side leaves through the failing exit
+        // ([`failing_exit`]); the ranges do not overlap; the rest is the
+        // caller's.
+        return unsafe { victory_safe_copy_wide(dst, src, len) != 0 };
+    }
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_copy(dst, src, len) != 0 }
@@ -407,6 +503,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_copy_wide_at as *const () as usize, victory_safe_copy_wide_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_copy_wide_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
@@ -469,6 +569,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The wide routine ([`victory_safe_copy_wide`]): the same bytes at the
+    /// same places for every length from 128 and every alignment of both
+    /// sides, and not a byte beside them; and a page missing at any place of
+    /// either side fails it without a crash. (Silent corruption is the risk of
+    /// a hand-written loop, so this one is tested.)
+    #[test]
+    fn the_wide_copy_is_the_same_bytes_and_fails_the_same() {
+        assert!(on());
+        let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
+        a.fill();
+        for len in [128usize, 129, 159, 160, 191, 255, 256, 257, 511, 4095, 4096, 4097, 16_384, 16_385, 20_000] {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2), (31, 17), (32, 63), (63, 1)] {
+                // SAFETY: inside the two allocations.
+                unsafe {
+                    std::ptr::write_bytes(b.0, 0xEE, b.1);
+                    assert!(victory_safe_copy_wide(b.0.add(da), a.0.add(sa), len) != 0);
+                    let (to, from) = (std::slice::from_raw_parts(b.0, b.1), std::slice::from_raw_parts(a.0, a.1));
+                    assert_eq!(to[da..da + len], from[sa..sa + len], "{len} {da} {sa}");
+                    assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE), "{len} {da} {sa}");
+                }
+            }
+        }
+        // Overlapping ranges go the byte-wise way.
+        // SAFETY: inside the allocation.
+        unsafe {
+            let from = std::slice::from_raw_parts(a.0, 4096).to_vec();
+            assert!(copy_with(a.0.add(64), a.0, 20_000, true));
+            assert_eq!(std::slice::from_raw_parts(a.0.add(64), 64), &from[..64]);
+        }
+        a.fill();
+        // A source or destination page that is missing, at the first byte,
+        // in the middle and at the last.
+        let mut old = 0;
+        for (len, hole) in [(8192usize, 4096usize), (20_000, 8192), (16_384, 0), (16_384, 12_288)] {
+            // SAFETY: pages of our allocations.
+            unsafe {
+                VirtualProtect(a.0.add(hole).cast(), 4096, PAGE_NOACCESS, &mut old);
+                assert!(victory_safe_copy_wide(b.0, a.0, len.min(12_288)) == u32::from(hole >= len.min(12_288)), "src {len} {hole}");
+                VirtualProtect(a.0.add(hole).cast(), 4096, PAGE_READWRITE, &mut old);
+                VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old);
+                assert!(victory_safe_copy_wide(b.0, a.0.add(20_000), 8192) == 0, "dst {len} {hole}");
+                assert!(victory_safe_copy_wide(b.0.add(8192), a.0.add(20_000), 4096) != 0);
+                VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+            }
+        }
+        // Many faults, on several threads at once.
+        let at = a.0 as usize;
+        // SAFETY: a decommitted page.
+        unsafe { VirtualFree(a.0.add(8192).cast(), 4096, MEM_DECOMMIT) };
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(move || {
+                    let mut to = [0u8; 512];
+                    for _ in 0..500 {
+                        // SAFETY: our own buffer and a decommitted page.
+                        assert!(unsafe { victory_safe_copy_wide(to.as_mut_ptr(), (at + 8192 - 100) as *const u8, 512) } == 0);
+                    }
+                });
+            }
+        });
     }
 
     /// The records that differ get their bits and go over those last seen;
@@ -778,6 +940,75 @@ mod tests {
                     "{piece:>6} bytes into {what}: kernel {:.2} us ({:.1} GB/s), rep movsb {:.2} us ({:.1} GB/s), memcpy {:.2} us ({:.1} GB/s)",
                     kernel.0, kernel.1, here.0, here.1, std_copy.0, std_copy.1
                 );
+            }
+        }
+    }
+
+    /// What the wide routine gains over `rep movsb` (ignored: a measurement),
+    /// the real routines: scattered pieces of a source larger than the cache
+    /// into cached memory and into write-combined memory (as the memory the
+    /// card's bar maps is), on one thread and on four. Run alone on the PC
+    /// (`cargo test -p victory-gpu --profile quick --lib wide_copy_costs --
+    /// --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn wide_copy_costs() {
+        use windows_sys::Win32::System::Memory::VirtualAlloc;
+        assert!(on());
+        const PAGE_WRITECOMBINE: u32 = 0x400;
+        const SRC: usize = 1 << 30;
+        const DST: usize = 256 << 20;
+        let src = Pages::new(SRC);
+        for i in (0..SRC).step_by(4096) {
+            // SAFETY: inside the allocation.
+            unsafe { src.0.add(i).write(i as u8) };
+        }
+        let alloc = |flags: u32| {
+            // SAFETY: plain allocation.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), DST, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | flags) };
+            assert!(!at.is_null());
+            for i in (0..DST).step_by(4096) {
+                // SAFETY: inside the allocation.
+                unsafe { at.cast::<u8>().add(i).write(1) };
+            }
+            at as usize
+        };
+        let dsts = [("cached", alloc(0)), ("write-combined", alloc(PAGE_WRITECOMBINE))];
+        let source = src.0 as usize;
+        for (what, dst) in dsts {
+            for piece in [16usize << 10, 64 << 10, 256 << 10, 1 << 20] {
+                for threads in [1usize, 4] {
+                    let count = (64 << 20) / piece;
+                    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+                    let mut next = || {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        rng as usize
+                    };
+                    let spans: Vec<(usize, usize)> = (0..count).map(|_| (next() % (SRC / piece) * piece, next() % (DST / piece) * piece)).collect();
+                    let time = |wide: bool| {
+                        let mut best = f64::MAX;
+                        for _ in 0..4 {
+                            let t = std::time::Instant::now();
+                            std::thread::scope(|s| {
+                                for k in 0..threads {
+                                    let spans = &spans;
+                                    s.spawn(move || {
+                                        for &(from, to) in spans.iter().skip(k).step_by(threads) {
+                                            // SAFETY: inside the allocations, which do not overlap.
+                                            assert!(unsafe { copy_with((dst + to) as *mut u8, (source + from) as *const u8, piece, wide) });
+                                        }
+                                    });
+                                }
+                            });
+                            best = best.min(t.elapsed().as_secs_f64());
+                        }
+                        (64.0 / 1024.0) / best
+                    };
+                    let (a, b) = (time(false), time(true));
+                    println!("{what:>14} pieces of {:>4} KiB, {threads} thread(s): rep movsb {a:.1} GB/s, wide {b:.1} GB/s ({:+.0} %)", piece >> 10, (b / a - 1.0) * 100.0);
+                }
             }
         }
     }

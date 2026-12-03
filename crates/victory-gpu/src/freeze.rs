@@ -59,7 +59,7 @@ fn tid() -> u32 {
 /// length (16), so that a reader never sees one name's address with
 /// another's length. 0 is no phase (and what a name that does not fit packs
 /// to: it is then no phase at all).
-fn pack(name: &'static str) -> u64 {
+pub(crate) fn pack(name: &'static str) -> u64 {
     let (at, len) = (name.as_ptr() as u64, name.len() as u64);
     if at >> 47 != 0 || len >> 16 != 0 || len == 0 {
         return 0;
@@ -68,7 +68,7 @@ fn pack(name: &'static str) -> u64 {
 }
 
 /// The name [`pack`] made. A word of any other origin is a bug; 0 gives "".
-fn unpack(word: u64) -> &'static str {
+pub(crate) fn unpack(word: u64) -> &'static str {
     if word == 0 {
         return "";
     }
@@ -937,6 +937,12 @@ fn watch(threshold: u64) {
                     say!(info);
                 }
                 card::FROZEN.store(true, Relaxed);
+                // The rings of the flight recorder: what every thread did up to here
+                // (the first three freezes of a run).
+                static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if matches!(event, Event::Begin(_)) && DUMPED.fetch_add(1, Relaxed) < 3 {
+                    crate::flight::dump_async("freeze");
+                }
                 snapshot(
                     if matches!(event, Event::Begin(_)) { "frozen" } else { "still frozen" },
                     now,

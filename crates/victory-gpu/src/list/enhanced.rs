@@ -186,6 +186,12 @@ const BUFFER_ACCESS: u32 = 0x1 | 0x2 | 0x4 | 0x10 | 0x80 | 0x100 | 0x200 | 0x400
 const MOST_PRECISE: usize = 16;
 
 impl Scoped {
+    /// Whether the barrier makes the buffer's earlier writes visible to
+    /// reads as indirect arguments (`VICTORY_CLAMP_GONE`).
+    pub(crate) fn names_indirect(&self) -> bool {
+        self.access_after & crate::indirect::straight::INDIRECT_ARGUMENT != 0
+    }
+
     /// Words for the thin recorder: resource, then the syncs, then the
     /// accesses, packed.
     pub(crate) fn to_words(self) -> [u64; 3] {
@@ -271,6 +277,80 @@ pub(crate) unsafe fn plan(count: u32, groups: *const u8) -> Plan {
         }
     }
     if scoped.is_empty() { Plan::Quiet } else { Plan::Buffers(scoped) }
+}
+
+/// The buffer barriers of the call `(count, groups)` that wait and make their
+/// buffer visible to indirect reads ([`Scoped::names_indirect`]), at most
+/// [`MOST_PRECISE`] of them (`VICTORY_CLAMP_GONE`).
+///
+/// # Safety
+/// As [`wait_needed`].
+pub(crate) unsafe fn naming(count: u32, groups: *const u8) -> Vec<Scoped> {
+    let mut named = Vec::new();
+    if groups.is_null() || count == 0 || count > MOST {
+        return named;
+    }
+    for i in 0..count as usize {
+        // SAFETY: the caller's groups; unaligned reads of plain words.
+        let (kind, n, barriers) = unsafe {
+            let group = groups.add(i * 16);
+            (
+                group.cast::<u32>().read_unaligned(),
+                group.add(4).cast::<u32>().read_unaligned(),
+                group.add(8).cast::<usize>().read_unaligned() as *const u8,
+            )
+        };
+        if kind != BUFFER || barriers.is_null() || n > MOST {
+            continue;
+        }
+        for j in 0..n as usize {
+            // SAFETY: the caller's barriers; unaligned reads of their words (a
+            // buffer barrier names its resource right after them).
+            let (words, resource) = unsafe {
+                let at = barriers.add(j * 40);
+                (at.cast::<[u32; 4]>().read_unaligned(), at.add(16).cast::<u64>().read_unaligned())
+            };
+            if let Some(s) = Scoped::of_buffer(words, resource)
+                && s.names_indirect()
+                && needs_wait(words[0], words[1], words[2], words[3])
+                && named.len() < MOST_PRECISE
+            {
+                named.push(s);
+            }
+        }
+    }
+    named
+}
+
+/// Whether a global group of the call `(count, groups)` has a barrier that
+/// waits and makes earlier writes visible to indirect reads: no buffer is
+/// named, so only a global barrier can carry it (`VICTORY_CLAMP_GONE`).
+///
+/// # Safety
+/// As [`wait_needed`].
+pub(crate) unsafe fn naming_global(count: u32, groups: *const u8) -> bool {
+    if groups.is_null() || count == 0 || count > MOST {
+        return false;
+    }
+    (0..count as usize).any(|i| {
+        // SAFETY: the caller's groups; unaligned reads of plain words.
+        let (kind, n, barriers) = unsafe {
+            let group = groups.add(i * 16);
+            (
+                group.cast::<u32>().read_unaligned(),
+                group.add(4).cast::<u32>().read_unaligned(),
+                group.add(8).cast::<usize>().read_unaligned() as *const u8,
+            )
+        };
+        kind == GLOBAL
+            && !barriers.is_null()
+            && n <= MOST
+            && (0..n as usize).any(|j| {
+                // SAFETY: the caller's barriers; unaligned reads of their words.
+                let w = unsafe { barriers.add(j * 16).cast::<[u32; 4]>().read_unaligned() };
+                w[3] & crate::indirect::straight::INDIRECT_ARGUMENT != 0 && needs_wait(w[0], w[1], w[2], w[3])
+            })
+    })
 }
 
 /// Diagnostics: the shapes of the groups the title makes, each once (type,
@@ -469,6 +549,20 @@ mod tests {
         let g = group(kind, n, bytes.as_ptr());
         // SAFETY: a group built here, with the barriers it points to.
         unsafe { plan(1, g.as_ptr()) }
+    }
+
+    #[test]
+    fn only_a_waiting_barrier_that_names_indirect_reads_is_named() {
+        let named = |b: &[u8]| {
+            let g = group(BUFFER, 1, b.as_ptr());
+            // SAFETY: a group built here, with the barrier it points to.
+            unsafe { naming(1, g.as_ptr()) }
+        };
+        const INDIRECT: u32 = 0x200;
+        assert_eq!(named(&buffer([COMPUTE, 0x800, UNORDERED_ACCESS, INDIRECT], 0x1000)).len(), 1);
+        assert!(named(&buffer([COMPUTE, COMPUTE, UNORDERED_ACCESS, SRV], 0x1000)).is_empty());
+        // Reads before it: no wait, nothing to make visible.
+        assert!(named(&buffer([COMPUTE, 0x800, SRV, INDIRECT], 0x1000)).is_empty());
     }
 
     #[test]

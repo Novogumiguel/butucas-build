@@ -802,3 +802,69 @@ fn frame_of_refreshes() {
     #[cfg(feature = "diagnostics")]
     println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
 }
+
+/// Timing, not a check of bytes (`cargo test -p victory-gpu --profile quick --lib warm_refresh_microbench -- --ignored --nocapture`,
+/// alone on a quiet PC): the submission's refresh of 600 copies of 256 KiB
+/// (150 MB of write-watched title memory) of which the title wrote 30 MB in 4 KiB
+/// pieces since the last frame, with the whole of it written before the
+/// submission ("cold": what the submitting thread does now) and with the
+/// refresh done once at the list's close, a fraction `late` of the writes coming
+/// after it ("warm": `VICTORY_WARM_AT_CLOSE`). The refresh is `Batch`'s own, on the
+/// helpers; the copies at the end are compared with title memory.
+#[test]
+#[ignore = "timing"]
+fn warm_refresh_microbench() {
+    const COPIES: usize = 600;
+    const LEN: usize = 256 << 10;
+    const FRAME_PAGES: usize = 30 << 8; // 30 MB of 4 KiB pieces
+    let region = title(COPIES * LEN, false);
+    let mut copies = Vec::new();
+    for c in 0..COPIES {
+        let data = memory(LEN);
+        copies.push((Shadow::unbacked((region + c * LEN) as u64, data, LEN as u64, false), data));
+    }
+    let ranges: Vec<(Arc<Shadow>, usize, usize)> = copies.iter().map(|(s, _)| (s.clone(), s.span().0 as usize, LEN)).collect();
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    let write = |random: &mut Random, pages: usize| {
+        for _ in 0..pages {
+            let at = region + random.below(COPIES * LEN / 4096) * 4096;
+            for i in (0..4096).step_by(64) {
+                // SAFETY: inside the region.
+                unsafe { ((at + i) as *mut u8).write_volatile(random.below(256) as u8) };
+            }
+        }
+    };
+    // Everything once, so that the copies hold the first state.
+    write(&mut random, COPIES * LEN / 4096);
+    submission(&ranges, 1);
+    for late in [0usize, 10, 50, 100] {
+        let (mut cold, mut warm) = (Vec::new(), Vec::new());
+        for round in 0..40 {
+            // Cold: all the writes, then the submission.
+            write(&mut random, FRAME_PAGES);
+            let began = std::time::Instant::now();
+            submission(&ranges, 3);
+            cold.push(began.elapsed().as_secs_f64() * 1e3);
+            // Warm: the early part, the refresh at the close, the late part, the submission.
+            write(&mut random, FRAME_PAGES * (100 - late) / 100);
+            submission(&ranges, 3);
+            write(&mut random, FRAME_PAGES * late / 100);
+            let began = std::time::Instant::now();
+            submission(&ranges, 3);
+            warm.push(began.elapsed().as_secs_f64() * 1e3);
+            if round == 39 {
+                for ((shadow, data), (_, at, n)) in copies.iter().zip(&ranges) {
+                    let _ = shadow;
+                    // SAFETY: both hold `n` bytes.
+                    assert!(unsafe { std::slice::from_raw_parts(*at as *const u8, *n) == std::slice::from_raw_parts(*data, *n) });
+                }
+            }
+        }
+        cold.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        warm.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "late {late:3} %: submission cold p50 {:.2} p90 {:.2} ms, warm (refreshed at the close) p50 {:.2} p90 {:.2} ms",
+            cold[20], cold[36], warm[20], warm[36]
+        );
+    }
+}

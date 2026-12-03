@@ -165,7 +165,15 @@ pub(super) fn wait_taken() {
 static TAIL_SITES: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
 
 pub(super) fn wait_taken_at(site: usize) {
-    let tails = TAILS.load(Ordering::Acquire);
+    wait_taken_upto(TAILS.load(Ordering::Acquire), site);
+}
+
+/// [`wait_taken_at`] for the tails up to the one numbered `tails` (the
+/// numbers [`tail_takes`] gives: the first tail is 1): the tails run in order,
+/// so the takes of the others behind it are not waited for
+/// ([`super::placed_wait`]).
+pub(super) fn wait_taken_upto(tails: u64, site: usize) {
+    let tails = tails.min(TAILS.load(Ordering::Acquire));
     if TAKEN.load(Ordering::Acquire) >= tails || here() {
         return;
     }
@@ -274,12 +282,16 @@ static PLACED: AtomicU64 = AtomicU64::new(0);
 
 /// What copies done in lists put in the references of their destinations, until
 /// the send thread has ([`placed_behind`]).
-pub(super) struct PlacedBehind(Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>);
+pub(super) struct PlacedBehind(Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>, u64);
 
 impl PlacedBehind {
     pub(super) fn new(placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>) -> PlacedBehind {
         PLACED.fetch_add(1, Ordering::AcqRel);
-        PlacedBehind(placed)
+        // (The number of the tail this goes with, as `tail_takes` numbers it: the
+        // caller holds the submission lock until the tail is handed over.)
+        let tail = TAILS.load(Ordering::Acquire) + 1;
+        super::placed_wait::add(tail, &placed);
+        PlacedBehind(placed, tail)
     }
 
     /// The submission's sends are taken: the references take the bytes.
@@ -293,8 +305,14 @@ impl PlacedBehind {
 impl Drop for PlacedBehind {
     // (With a tail that panicked too: a waiter must not wait for good.)
     fn drop(&mut self) {
+        super::placed_wait::remove(self.1);
         PLACED.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Whether a tail handed over has bytes left to put in references.
+pub(super) fn placed_pending() -> bool {
+    PLACED.load(Ordering::Acquire) > 0
 }
 
 /// Returns once no tail handed over has bytes left to put in references.
@@ -388,7 +406,6 @@ pub(super) struct Job {
     at: usize,
     /// Ticks before sending, the stamp place and whether it is a compute
     /// queue's title submission (the arguments of `crate::timeline::sent`).
-    #[cfg(feature = "diagnostics")]
     timeline: Option<(u64, Option<usize>, bool)>,
 }
 
@@ -408,7 +425,6 @@ impl Job {
             signalled: false,
             ops: Vec::new(),
             at: 0,
-            #[cfg(feature = "diagnostics")]
             timeline: None,
         }
     }
@@ -431,8 +447,7 @@ impl Job {
         self
     }
 
-    /// Notes what the timeline records when the lists are sent.
-    #[cfg(feature = "diagnostics")]
+    /// Notes what the timeline and the flight recorder record when the lists are sent.
     pub(super) fn timed(mut self, ticks: u64, stamp: Option<usize>, compute: bool) -> Job {
         self.timeline = Some((ticks, stamp, compute));
         self
@@ -499,7 +514,6 @@ impl Job {
             SIGNALLED_ON_QUEUE.fetch_max(self.fence, std::sync::atomic::Ordering::Release);
         }
         awake::sent(&host.device);
-        #[cfg(feature = "diagnostics")]
         if let Some((ticks, stamp, compute)) = self.timeline {
             crate::timeline::sent(ticks, self.fence, stamp, compute);
         }
@@ -869,6 +883,7 @@ pub(super) fn line(frames: f64) {
             t[0] / frames,
             t[1] / 1e6 / frames
         );
+        super::placed_wait::line(frames);
         let s: Vec<f64> = TAIL_SITES.iter().flatten().map(|n| n.swap(0, Ordering::Relaxed) as f64).collect();
         tracing::info!(
             "of those waits: steps {:.1}, {:.2} ms; the look under flights {:.1}, {:.2} ms; a submission that prepares its own {:.1}, {:.2} ms",
