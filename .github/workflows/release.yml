@@ -73,6 +73,8 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
+          # no checkout in this job: gh needs the repository named
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           cat > notes.md <<'EOF'
