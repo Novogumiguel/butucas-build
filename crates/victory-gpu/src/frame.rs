@@ -353,7 +353,9 @@ fn lead() -> Duration {
 /// game, 12 busy threads), so the timer is set 0.6 ms short and the rest is a spin.
 fn spin() -> Duration {
     static SPIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *SPIN.get_or_init(|| env_us("VICTORY_PRESENT_SPIN_US", 600))
+    // `VICTORY_ADAPT` (off): a third of it while the processors are nearly all busy (the spin runs at time-critical).
+    let spin = *SPIN.get_or_init(|| env_us("VICTORY_PRESENT_SPIN_US", 600));
+    if crate::cpus::saturated() { spin / 3 } else { spin }
 }
 
 /// The instant of a tick of our clock.

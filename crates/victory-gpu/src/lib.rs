@@ -45,6 +45,7 @@ mod declare;
 mod faultbook;
 #[cfg(windows)]
 mod cores;
+pub mod cpus;
 #[cfg(windows)]
 pub use cores::{read_title_bytes, register_off_chain_thread, split_cpu_sets, split_mask};
 #[cfg(windows)]

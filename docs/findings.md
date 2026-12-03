@@ -3385,3 +3385,31 @@ Quick ab build eae2ad65, `VICTORY_AB=1.2r` over six switches, 150 s, 73 pairs, l
 ## VICTORY_LEGACY_MUL_PLAIN breaks the picture live (mp1/mp0-1203, 3/12)
 
 Two video runs of the PGO exe of main 9e095e56, 90 s each, street save: with the switch (mp1-1203-1353) 2 bad frames in 2,665 distinct (0.75 per 1,000), at 34.4 s and 79.1 s, each a frame where the palms, the trees and the bushes behind the character are gone (pop-0.png and pop-1.png of the run); without it (mp0-1203-1356) 0 in 2,843. Both replay captures were byte-identical with the switch, so the fault is in frames the captures do not hold (a zero times an infinity or a NaN that the console's multiply turns into zero, read by culling or visibility). Rejected: the guard stays. The card's -1.1 ms needs an exact form, and the card-shaders work found none that keeps the gain.
+
+
+## Fewer or busier CPUs: VICTORY_CPUS and VICTORY_ADAPT (3/12, claude/weak-cpu; compiled, gated, unit-tested; no game run)
+
+Case: a player on 8 cores / 16 threads (Zen 3), CPU 97 percent busy, card 44 percent. Our census (burnq-1203-1325): 245.6 ms of CPU a frame, 12.1 logical CPUs at 20.3 ms, 14.7 at 16.7 ms: the list threads 94, the title's 103, ours 49. On 8 logical CPUs the demand does not fit whatever the thread counts are; only less CPU in total moves it. The slope per ms of CPU a frame is about 0.8 / N of p95 (0.05 measured at 16, so 0.10 at 8).
+
+Built:
+- `VICTORY_CPUS=<n>` (off): `cpus::limit_from_env`, after the log starts and before any thread of ours works, sets the process's affinity to `n` logical processors, whole cores first. The title's own hard masks (`SetThreadAffinityMask`, `SetThreadGroupAffinity`) are cut to them (`cpus::fit`), as on a PC that only has them. The log says "the process runs on fewer logical processors". Separate runs only: the mask is set once at start.
+- `std::thread::available_parallelism` does not see an affinity mask on Windows (probe: set 0xFF, still 16). Every count of threads of ours now asks `cpus::logical()` (min of both): refresh, land, pipeline workers, wide, DirectStorage readers. Same number when nothing is set.
+- `VICTORY_ADAPT=1` (off; the spins are live with `VICTORY_AB=..,VICTORY_ADAPT`, the readers' count is read once from the variable): `cpus::saturated()` is true while the busy time of the process's processors (per-processor counters of the system, one look every 0.5 s by whoever asks first) is 92 percent or more, until it falls under 85. While it is, the line's spin (`VICTORY_LINE_SPIN_US`, 1.5 ms) and the present hold's last spin (600 us, time-critical) are a third. With the variable set and 12 logical CPUs or fewer, the DirectStorage readers are half the CPUs (2 at least), not all. The log has a line at each change and each 30 s: busy permille, saturated samples of samples.
+
+What each count is at 16 and at 8 logical CPUs (read in code): list threads 6 and 6 (launcher; `VICTORY_THIN_THREADS`, 8 in code); wide helpers started 8 and 4 (base 4 and 2 work); landing 4 and 2; pipeline workers 8 and 6 (lowest priority, 32 GB rule); DirectStorage readers 16 and 8 (normal priority; 28.7 ms of CPU a frame in the loading phase of cl3, 1.6 to 2.6 in play); fixed whatever the CPUs: beside 2, warm 2, front 2, uploads 2, texture reads 2, mapping, relay, send, submit, late-wait. Nothing was counted for 16 CPUs only except the readers; the others scale already.
+
+Predicted gain on 8 logical CPUs (0.10 ms of p95 per ms of CPU), per item, none run:
+- line spin back-off: 2.45 ms of CPU a frame spent at 16 CPUs, a third left saves about 1.6, so 0.16 ms; it gives back part of the alt-frames latency cut, so the net may be zero.
+- present spin back-off: 0.6 to 0.2, 0.4 ms of CPU, 0.04 ms.
+- readers' count: CPU in total the same, predicted 0 in play; it only matters while loading or streaming. Unproven.
+- sum 0.2 ms, under the 0.3 ms bar of the noise: the run says whether the model of the slope is wrong at 8 CPUs; it is not a promise.
+At 16 CPUs on our PC the process is 14 of 16 busy (87 percent): under the 92 percent mark, so the switch should do nothing there; that is the control.
+
+The driver's background thread: in cl3 the "D3D Background Thread" CPU a frame is 0.4 to 2.7 in nine of ten phases and 14.4 in one (phase 9, 47 frames, 1,095 draws, new pipelines being first bound at frame 2087). The same run says "host pipelines all made made=0 loaded=1728": every pipeline of ours came from our library, nothing compiled by us. So the 14 ms is the driver's own work at first use of a loaded pipeline (or its shader cache missing), not our compile. Not measured: the size of the NVIDIA DXCache on this PC (docs/measuring.md: it stops keeping entries when full and the driver recompiles each session); a new player has an empty library and an empty cache in the first session, and then our workers (6 on 8 CPUs) and the driver's compile at play time. A fresh-cache run (VICTORY_CACHE_DIR to an empty folder) at 8 CPUs would show it; not asked yet.
+
+Runs (one each, 150 s; the A/B names are live switches):
+```
+TGTDIR=/e/cargo-build/vt-weakcpu CAPTURE_LOG=warn,victory_gpu=info AT=70 bash /d/VIctory-data/abrun.sh w16 150 "ADAPT WARM_AT_CLOSE FRONT_AHEAD" VICTORY_FULLSCREEN=1 VICTORY_KEEP_ASPECT=1 VICTORY_SCREEN_SWAP=1
+TGTDIR=/e/cargo-build/vt-weakcpu CAPTURE_LOG=warn,victory_gpu=info AT=70 bash /d/VIctory-data/abrun.sh w8 150 "ADAPT WARM_AT_CLOSE FRONT_AHEAD" VICTORY_FULLSCREEN=1 VICTORY_KEEP_ASPECT=1 VICTORY_SCREEN_SWAP=1 VICTORY_CPUS=8
+```
+w16 is the control (ADAPT should be 0). w8 reads ADAPT on the spins, and whether the two speculative helper pools (warm, front) help or cost at 8. Read in the log: the "fewer logical processors" line, the "(VICTORY_ADAPT)" lines (is it saturated at 8 at all: if saturated samples are few, the switch had nothing to do), and the "by thread name" CPU. Optional third, separate runs for the readers' count and list threads: `VICTORY_CPUS=8` against `VICTORY_CPUS=8 VICTORY_ADAPT=1` (and `VICTORY_THIN_THREADS=4` at 8).

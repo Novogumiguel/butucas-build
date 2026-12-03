@@ -4125,14 +4125,21 @@ impl<'a> Lower<'a> {
                 }
             };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-            return self.s.m.select(c, z, zero, m);
+            let r = self.s.m.select(c, z, zero, m);
+            self.s.m.tag(z, Tag::Legacy);
+            self.s.m.tag(r, Tag::Legacy);
+            return r;
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        let r = self.s.m.select(c, z, zero, m);
+        for t in [az, bz, z, r] {
+            self.s.m.tag(t, Tag::Legacy);
+        }
+        r
     }
 
     // ---- lane booleans ----
@@ -5820,6 +5827,7 @@ impl<'a> Lower<'a> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         let name = inst.name();
+        self.s.m.set_origin(name);
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");

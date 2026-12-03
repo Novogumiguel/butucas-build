@@ -1956,7 +1956,7 @@ fn wide_threads() -> usize {
 }
 
 fn wide_base() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    (crate::cpus::logical() / 4).clamp(2, 6)
 }
 
 /// How many are started: with [`wide_more`] all of them work, else the
@@ -1965,7 +1965,7 @@ fn wide_started() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         let more = std::env::var("VICTORY_WIDE_MORE_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        more.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 10)).max(wide_base())
+        more.unwrap_or_else(|| (crate::cpus::logical() / 2).clamp(2, 10)).max(wide_base())
     })
 }
 

@@ -502,6 +502,8 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
         pinning::note(0, thread, format_args!("mask {mask:#x}"), pinning::mask_touches(mask));
     }
     let mask = victory_gpu::note_pinned_thread(thread as usize, mask).unwrap_or(mask);
+    // (`VICTORY_CPUS`: only the processors the process has.)
+    let mask = victory_gpu::cpus::fit(mask);
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) }
 }
@@ -589,6 +591,14 @@ pub extern "system" fn SetThreadGroupAffinity(
         let wide = windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY { Mask: mask, ..asked };
         // SAFETY: our own copy of the structure, with the title's thread and `previous` as given.
         return unsafe { windows_sys::Win32::System::Threading::SetThreadGroupAffinity(thread, &wide, previous) };
+    }
+    if victory_gpu::cpus::limited()
+        && let Some(asked) = read_title(affinity)
+        && asked.Group == 0
+    {
+        let fitted = windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY { Mask: victory_gpu::cpus::fit(asked.Mask), ..asked };
+        // SAFETY: our own copy of the structure, with the title's thread and `previous` as given.
+        return unsafe { windows_sys::Win32::System::Threading::SetThreadGroupAffinity(thread, &fitted, previous) };
     }
     // SAFETY: the title's own arguments, passed on as given.
     unsafe { windows_sys::Win32::System::Threading::SetThreadGroupAffinity(thread, affinity, previous) }

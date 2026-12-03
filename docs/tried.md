@@ -179,3 +179,24 @@ asked of the title.
 **Compiled 3/12, not run (claude/cpu-lists):** CARD_FILL_ONCE=1 (off, live with VICTORY_AB): a list fills the same card bytes once while its epoch stands; counter in the native r2 line. The list threads re-ranked at 0.05 ms of p95 per ms of CPU: findings, 3/12.
 
 **Rejected 3/12 (claude/card-shaders, live picture):** `LEGACY_MUL_PLAIN` (card -1.1 ms) makes vegetation vanish for single frames, 0.75 per 1,000 against 0 (mp1/mp0-1203); findings, 3/12. No exact form keeps the gain.
+
+## claude/xlate-lanes: what of the translation's shape costs card time beyond the multiply guard (3/12, replay only, no game run)
+
+Method: `victory replay <capture> --retranslate` now writes a census with `VICTORY_SHADER_CENSUS=<file>` (host instructions by kind, and `<file>.origins`: by the console instruction each was made for, with its selects, compares, guard selects and how often it was lowered). Capture-2 of rec1203, 1,252 programs, `VICTORY_HOST_MAX_WAVE=32 VICTORY_HOST_RDNA=0`. Time-weighted by the top 60 pipelines of a detailed replay (5.75 of 16.3 ms; the rest of the list is flat).
+
+| class | share of host instructions (all programs / top 60 by time) | verdict |
+|---|---|---|
+| legacy multiply guard (cmp, cmp, or, select = 4 per multiply) | 19 / 16 % by tag, 30.5 / 25.8 % by origin (the multiply and its operands' bitcasts) | the only class above 0.3 ms (-0.9 to -1.1 measured with the plain form, which is not exact); no exact cheaper form found, below |
+| lane predicate selects (exec guard `select(g, x, old)`) | 1.0 / 1.4 % | under 0.1 ms by share |
+| boolean logic on i1 (and, or, xor) | 7.0 / 5.9 %, of which 70 % is the multiply guard's `or` | rest about 2 % |
+| wave and quad operations (ballot 1,059; read-lane 21,502; reductions 1,879; quad 6,750 in all programs) | 0.3 / 0.6 % | nothing to cut |
+| index clamps, loop counters | 0.1 / 0.1 and 0.4 % | nothing |
+| bounds checks of constant-buffer loads (`s_buffer_load*`, ratio 3 to 37 host per console instruction) | 9.5 % static, 8.3 % by time, mostly scalar (one value a wave) | not measured; the loads are uniform, a bound would be a guess |
+| NaN and zero-sign handling of min, max, max3, med3, cmp_class | 6.5 % static | each under 0.15 ms by share |
+
+Replay arms (13 loops, card lock, both arms retranslated by the same build, picture the same bytes in all):
+- `min(|a|,|b|) == 0` in place of two compares and an or in the legacy multiply (exact: DXIL's min returns the other operand for a NaN, so the smaller magnitude is 0 exactly when an operand is ±0): +0.07 ms (16.04 -> 16.11). The driver already makes the same code from the two compares. Not built.
+- exec-guard selects not made at all (a bound, never exact): +2.80 ms (15.48 -> 18.28), same picture bytes. The bound is unusable: without the select a lane that is off writes its value, and loops and merges then run longer. The share of the class (1.0 to 1.4 % of instructions) is the evidence that it is small.
+- Why the multiply guard has no exact cheaper form: the result differs from a plain product only where an operand is ±0 (NaN, or a signed zero, instead of +0), and a product of two non-zero finite numbers may underflow to -0 that must stay -0, so no test on the product alone (`r == 0`, `r + 0`) is exact. The test needs both operands: four host instructions, which the driver turns into FMUL, two compares (one chained) and a select. Proof-based elision (finite or non-zero operands) was already tried (card-shaders, nothing).
+- Conclusion: the 3.0 to 3.4 host instructions per console instruction are the multiply guard (about a quarter of the program), then one-for-one arithmetic and its bitcasts and extracts (the DXC optimiser and the driver remove most); lane predicates and wave emulation are not where the card time is. No switch built. The census stays as a tool.
+

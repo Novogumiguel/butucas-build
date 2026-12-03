@@ -20,7 +20,9 @@ function T([string]$a, [string]$b) { if ($pt) { $a } else { $b } }
 
 # --- the PC
 $cards = @(Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI*' } | ForEach-Object { $_.Name })
-$hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -ErrorAction SilentlyContinue).HwSchMode -eq 2
+# Hardware GPU scheduling is off only when Windows says so (HwSchMode 1). Newer Windows leaves the value out while the
+# setting is on, so a missing value is not "off"; Streamline still checks it at start and logs it when it is not.
+$hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -ErrorAction SilentlyContinue).HwSchMode -ne 1
 # A release package has no NGX linked: DLSS goes through Streamline for every console.
 $prebuilt = Test-Path (Join-Path $root 'target\release\PREBUILT')
 . (Join-Path $PSScriptRoot 'folders.ps1')

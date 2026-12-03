@@ -504,6 +504,10 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
     victory_shader::emit::set_raw_views(raw_views);
     victory_shader::emit::set_index_tables(index_tables);
     let all: Vec<_> = wanted.iter().collect();
+    // `VICTORY_SHADER_CENSUS=<file>`: one line per translated program, its hash and its
+    // instructions by kind (`emit::census::KINDS`), written after the run.
+    let census = std::sync::Mutex::new(Vec::<String>::new());
+    let origins = std::sync::Mutex::new(Vec::<String>::new());
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let started = std::time::Instant::now();
     std::thread::scope(|s| {
@@ -513,6 +517,16 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
                     let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };
                     match victory_shader::emit::translate(&bytes) {
                         Ok(t) => {
+                            if let Some(c) = victory_shader::emit::census::take(&t.dxil) {
+                                let mut line = format!("{hash}\t{stage}");
+                                for (name, n) in victory_shader::emit::census::KINDS.iter().zip(c.counts) {
+                                    line.push_str(&format!("\t{name}={n}"));
+                                }
+                                for (name, o) in &c.origins {
+                                    origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("{hash}\t{name}\t{}\t{}\t{}\t{}\t{}", o[0], o[1], o[2], o[3], o[4]));
+                                }
+                                census.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
+                            }
                             if std::fs::write(into.join(format!("{hash}.dxil")), &t.dxil).is_ok() {
                                 done.fetch_add(1, Ordering::Relaxed);
                             }
@@ -523,6 +537,16 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             });
         }
     });
+    if let Some(path) = std::env::var_os("VICTORY_SHADER_CENSUS") {
+        let mut lines = census.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        lines.sort();
+        let mut o = origins.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        o.sort();
+        let mut by = std::path::PathBuf::from(&path).into_os_string();
+        by.push(".origins");
+        std::fs::write(by, o.join("\n") + "\n")?;
+        std::fs::write(path, lines.join("\n") + "\n")?;
+    }
     println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
     Ok(())
 }

@@ -280,6 +280,8 @@ fn main() -> Result<()> {
                 play::preload(&ready.exe, !preload);
             }
             victory_core::logging::init("info");
+            // (After the log starts, to be seen in it; the mask also moves the threads that exist.)
+            victory_gpu::cpus::limit_from_env();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
         });

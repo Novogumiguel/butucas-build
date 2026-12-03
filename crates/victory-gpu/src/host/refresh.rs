@@ -166,7 +166,7 @@ pub(super) fn wide_refresh() -> bool {
     *ON.get_or_init(|| {
         wide_refresh_enabled(
             std::env::var("VICTORY_WIDE_REFRESH").ok().as_deref(),
-            std::thread::available_parallelism().ok().map(|n| n.get()),
+            Some(crate::cpus::logical()),
         )
     })
 }

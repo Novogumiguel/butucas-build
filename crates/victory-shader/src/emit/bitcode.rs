@@ -24,6 +24,8 @@ pub(crate) enum Tag {
     Clamp,
     /// The iteration counter and limit test the translation adds to a loop.
     Counter,
+    /// An instruction of the legacy multiply's zero guard.
+    Legacy,
 }
 
 /// What an instruction does for the two host waves of a console wave64 program that exchange
@@ -245,6 +247,11 @@ pub(crate) struct Module {
     /// lowering says so.
     owner: Vec<usize>,
     pub owner_now: usize,
+    /// The console instruction being lowered (the census only): what each host instruction was
+    /// made for, and how often each console instruction was lowered.
+    origin_now: &'static str,
+    origins: HashMap<u32, &'static str>,
+    origin_calls: HashMap<&'static str, u32>,
     /// Blocks only a loop cut short at its iteration limit reaches, which end the program (the
     /// paired form takes them as ways nothing else depends on).
     pub aborts: Vec<usize>,
@@ -407,6 +414,14 @@ impl Module {
         g
     }
 
+    /// Notes the console instruction the next host instructions are made for (the census only).
+    pub fn set_origin(&mut self, name: &'static str) {
+        if census::enabled() {
+            self.origin_now = name;
+            *self.origin_calls.entry(name).or_default() += 1;
+        }
+    }
+
     /// Notes what instruction `v` is for (see [`Tag`]); only when modules
     /// are counted.
     pub fn tag(&mut self, v: V, tag: Tag) {
@@ -460,6 +475,9 @@ impl Module {
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
+        if census::enabled() {
+            self.origins.insert(i, self.origin_now);
+        }
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -504,6 +522,9 @@ impl Module {
             ty,
             op: Op::Phi(Vec::new()),
         });
+        if census::enabled() {
+            self.origins.insert(i, self.origin_now);
+        }
         self.blocks[block].phis.push(i);
         V::Inst(i)
     }

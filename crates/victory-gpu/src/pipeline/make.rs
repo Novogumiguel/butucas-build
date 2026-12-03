@@ -1414,7 +1414,7 @@ fn workers() -> bool {
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
+            crate::cpus::logical(),
             crate::residency::limited_host_ram(),
         );
         let limit = slow_limit_for(
@@ -1425,7 +1425,7 @@ fn workers() -> bool {
         SLOW_LIMIT.store(limit, Ordering::Relaxed);
         tracing::info!(workers, slow_limit = limit.min(workers), "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
-        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let processors = crate::cpus::logical();
         let extra = if boost_on() { extra_workers(workers, processors) } else { 0 };
         if extra > 0 {
             tracing::info!(extra, "extra pipeline workers while the picture waits for pipelines (VICTORY_PIPELINE_BOOST)");
@@ -1447,7 +1447,7 @@ fn workers() -> bool {
         }
         // Read once, here ([`slow_extras`]); none with it unset. the screen
         // workers count among the threads already making pipelines.
-        let extras = if running { slow_extras(workers + screens, std::thread::available_parallelism().map_or(2, |n| n.get())) } else { 0 };
+        let extras = if running { slow_extras(workers + screens, crate::cpus::logical()) } else { 0 };
         for i in 0..extras {
             let spawned = spawn_role(i, Role::Slow);
             match spawned {

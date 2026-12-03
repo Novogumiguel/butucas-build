@@ -323,7 +323,7 @@ struct Files {
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = victory_gpu::cpus::logical();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
@@ -629,7 +629,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // `VICTORY_ADAPT` (off): on a PC of twelve logical processors or fewer the readers (they also
+        // decompress) are half of them, not all: the title's own threads need those processors.
+        let all = victory_gpu::cpus::logical();
+        let workers = if victory_gpu::cpus::adapt_counts() && all <= 12 { (all / 2).max(2) } else { all };
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()

@@ -5,11 +5,11 @@
 //! the module a thread wrote last are read with [`take`]. The `translate`
 //! command writes them as a table (see `apps/victory/src/translate.rs`).
 
-use super::{Cast, Module, Op, Tag, Term, V};
+use super::{Bin, Cast, Module, Op, Tag, Term, TypeDef, V};
 use std::cell::RefCell;
 
 /// The kinds, in the order of [`Census::counts`].
-pub const KINDS: [&str; 26] = [
+pub const KINDS: [&str; 33] = [
     "total",
     "arith",
     "math_call",
@@ -36,12 +36,28 @@ pub const KINDS: [&str; 26] = [
     "clamp",
     "loop_counter",
     "blocks",
+    "cmp",
+    "bool_logic",
+    "legacy_mul",
+    "wave_ballot",
+    "wave_read",
+    "wave_reduce",
+    "wave_quad",
 ];
 
 /// Instruction counts of one written module, by [`KINDS`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Census {
     pub counts: [u32; KINDS.len()],
+    /// By console instruction: host instructions made for it, of them selects, compares,
+    /// guard selects, and how often it was lowered.
+    pub origins: std::collections::HashMap<&'static str, [u32; 5]>,
+}
+
+impl Default for Census {
+    fn default() -> Self {
+        Census { counts: [0; KINDS.len()], origins: Default::default() }
+    }
 }
 
 thread_local! {
@@ -132,7 +148,11 @@ impl Module {
                 }
             }
         }
+        let i1 = self.type_ids.get(&TypeDef::Int(1)).copied();
         let mut c = Census::default();
+        for (&name, &n) in &self.origin_calls {
+            c.origins.entry(name).or_default()[4] = n;
+        }
         for (b, blk) in self.blocks.iter().enumerate() {
             if !seen[b] {
                 continue;
@@ -146,8 +166,29 @@ impl Module {
                 .chain(&blk.body)
             {
                 c.counts[0] += 1;
+                let o = c.origins.entry(self.origins.get(&i).copied().unwrap_or("?")).or_default();
+                o[0] += 1;
+                match &self.insts[i as usize].op {
+                    Op::Select(..) => {
+                        o[1] += 1;
+                        if self.tags.get(&i) == Some(&Tag::Guard) {
+                            o[3] += 1;
+                        }
+                    }
+                    Op::Cmp(..) => o[2] += 1,
+                    _ => {}
+                }
                 let at = match &self.insts[i as usize].op {
-                    Op::Bin(..) | Op::Cmp(..) => k("arith"),
+                    Op::Bin(bin, ..) => {
+                        if matches!(bin, Bin::And | Bin::Or | Bin::Xor) && Some(self.insts[i as usize].ty.0) == i1 {
+                            c.counts[k("bool_logic")] += 1;
+                        }
+                        k("arith")
+                    }
+                    Op::Cmp(..) => {
+                        c.counts[k("cmp")] += 1;
+                        k("arith")
+                    }
                     Op::Cast(Cast::Bitcast, _) => k("bitcast"),
                     Op::Cast(..) => k("cast"),
                     Op::Select(..) => k("select"),
@@ -157,13 +198,26 @@ impl Module {
                     Op::Load(_) => k("lds_load"),
                     Op::Store(..) => k("lds_store"),
                     Op::AtomicRmw(..) | Op::CmpXchg(..) => k("atomic"),
-                    Op::Call(f, _) => call_kind[*f as usize],
+                    Op::Call(f, _) => {
+                        let n = self.funcs[*f as usize].name.strip_prefix("dx.op.").unwrap_or("");
+                        if n.starts_with("waveActiveBallot") {
+                            c.counts[k("wave_ballot")] += 1;
+                        } else if n.starts_with("waveReadLane") || n.starts_with("waveGetLane") || n.starts_with("waveIsFirst") {
+                            c.counts[k("wave_read")] += 1;
+                        } else if n.starts_with("quad") {
+                            c.counts[k("wave_quad")] += 1;
+                        } else if n.starts_with("wave") {
+                            c.counts[k("wave_reduce")] += 1;
+                        }
+                        call_kind[*f as usize]
+                    }
                 };
                 c.counts[at] += 1;
                 match self.tags.get(&i) {
                     Some(Tag::Guard) => c.counts[k("guard_select")] += 1,
                     Some(Tag::Clamp) => c.counts[k("clamp")] += 1,
                     Some(Tag::Counter) => c.counts[k("loop_counter")] += 1,
+                    Some(Tag::Legacy) => c.counts[k("legacy_mul")] += 1,
                     None => {}
                 }
                 let _ = V::Inst(i);

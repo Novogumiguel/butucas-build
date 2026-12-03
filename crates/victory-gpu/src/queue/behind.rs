@@ -1412,7 +1412,9 @@ fn stood_by(us: u64) {
 fn line_spin() -> Option<Duration> {
     static US: OnceLock<Duration> = OnceLock::new();
     let us = *US.get_or_init(|| Duration::from_micros(number("VICTORY_LINE_SPIN_US").unwrap_or(1500) as u64));
-    crate::toggled_off!("VICTORY_LINE_SPIN").then_some(us)
+    // `VICTORY_ADAPT` (off): a third of it while the processors are nearly all busy (this thread is at the
+    // highest priority and takes a core of the title's for what it spins).
+    crate::toggled_off!("VICTORY_LINE_SPIN").then_some(if crate::cpus::saturated() { us / 3 } else { us })
 }
 
 /// `VICTORY_LATE_FENCE=1` (off by default, live with `VICTORY_AB`): a queue's wait for a fence that a signal
