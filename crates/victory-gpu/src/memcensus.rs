@@ -231,7 +231,11 @@ static LAST_WALK: AtomicUsize = AtomicUsize::new(0);
 /// Committed and resident bytes of the 1 GiB private reservations at the last walk (the driver's pipeline memory).
 pub(crate) static RESERVATION: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn resident(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, valid: &mut HashMap<usize, u64>) {
+/// Per holder: bytes the page table maps (valid), those counted once by the pages' share count (unique: a page two views of
+/// ours map counts half in each), and the valid pages with a share count of 0 (card memory the CPU maps has none).
+type Valid = (u64, f64, u64);
+
+fn resident(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, valid: &mut HashMap<usize, Valid>) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: our own process; entries of two words each, as the call fills them in.
@@ -239,7 +243,13 @@ fn resident(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, valid: 
     if ok {
         for (a, &(key, bytes)) in asked.iter().zip(stands.iter()) {
             if a[1] & 1 != 0 {
-                *valid.entry(key).or_default() += bytes;
+                let share = (a[1] >> 1) & 7;
+                let e = valid.entry(key).or_default();
+                e.0 += bytes;
+                e.1 += bytes as f64 / share.max(1) as f64;
+                if share == 0 {
+                    e.2 += bytes;
+                }
             }
         }
     }
@@ -329,8 +339,6 @@ fn walk() -> Vec<String> {
             } else {
                 format!("mapped file {name}")
             }
-        } else if console {
-            "title heaps (private, console addresses)".to_string()
         } else if let Some(((heap, at), ..)) = makers.get(&base) {
             let bar = heap.starts_with("card, mapped");
             format!(
@@ -344,8 +352,10 @@ fn walk() -> Vec<String> {
             format!("write-combined, no maker (the driver's), {:.0} MB blocks", a.whole as f64 / (1 << 20) as f64)
         } else if a.whole == 0xfd_0000 {
             "process heap segments (15.8 MB)".to_string()
+        } else if a.whole == 1 << 30 {
+            "private, 1 GiB reservation (the driver's pipelines)".to_string()
         } else {
-            format!("private, no maker, {:.1} MB", a.whole as f64 / (1 << 20) as f64)
+            format!("private, no maker (title heaps or untracked), {} MiB class", a.whole.next_power_of_two() >> 20)
         };
         let i = *label_of.entry(label.clone()).or_insert_with(|| {
             labels.push(label);
@@ -355,7 +365,7 @@ fn walk() -> Vec<String> {
     }
     // Committed and valid by label (one page of 64 KiB asked, standing for 64 KiB).
     let mut committed: HashMap<usize, (u64, u64)> = HashMap::new(); // label -> (allocations, committed)
-    let mut valid: HashMap<usize, u64> = HashMap::new();
+    let mut valid: HashMap<usize, Valid> = HashMap::new();
     let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
     let mut stands: Vec<(usize, u64)> = Vec::with_capacity(4096);
     let mut res_c = 0u64;
@@ -386,29 +396,31 @@ fn walk() -> Vec<String> {
     }
     // The 1 GiB reservations' valid bytes: asked again by label.
     let reservation_label: Vec<usize> =
-        labels.iter().enumerate().filter(|(_, l)| l.starts_with("private, no maker, 1024.0")).map(|(i, _)| i).collect();
-    let res_v: u64 = reservation_label.iter().map(|i| valid.get(i).copied().unwrap_or(0)).sum();
+        labels.iter().enumerate().filter(|(_, l)| l.starts_with("private, 1 GiB reservation")).map(|(i, _)| i).collect();
+    let res_v: u64 = reservation_label.iter().map(|i| valid.get(i).map_or(0, |v| v.0)).sum();
     RESERVATION[0].store(res_c, Relaxed);
     RESERVATION[1].store(res_v, Relaxed);
     let mut order: Vec<usize> = committed.keys().copied().collect();
     order.sort_by_key(|k| std::cmp::Reverse(committed[k].1));
-    let (mut tc, mut tv) = (0u64, 0u64);
+    let (mut tc, mut tv, mut tu) = (0u64, 0u64, 0f64);
     let rows: Vec<String> = order
         .iter()
         .map(|k| {
             let (n, c) = committed[k];
-            let v = valid.get(k).copied().unwrap_or(0);
+            let v = valid.get(k).copied().unwrap_or_default();
             tc += c;
-            tv += v;
-            format!("{} MB committed, {} MB valid, {n} allocations: {}", c >> 20, v >> 20, labels[*k])
+            tv += v.0;
+            tu += v.1;
+            format!("{} MB committed, {} MB valid, {} MB counted once by share count, {} MB valid with share count 0, {n} allocations: {}", c >> 20, v.0 >> 20, v.1 as u64 >> 20, v.2 >> 20, labels[*k])
         })
         .collect();
     let mut lines = vec![format!(
-        "address space walk ({} regions, {} ms): {} MB committed, {} MB valid in all; \"valid\" is the page table's bit, also set for the card's memory the CPU maps through the BAR, so compare with the private working set of the capture",
+        "address space walk ({} regions, {} ms): {} MB committed, {} MB valid in all, {} MB when each page counts once by its share count; \"valid\" is the page table's bit, also set for the card's memory the CPU maps through the BAR (share count 0), so compare with the private working set of the capture",
         regions.len(),
         began.elapsed().as_millis(),
         tc >> 20,
-        tv >> 20
+        tv >> 20,
+        tu as u64 >> 20
     )];
     for chunk in rows.chunks(8) {
         lines.push(format!("address space walk, by holder: {}", chunk.join("; ")));

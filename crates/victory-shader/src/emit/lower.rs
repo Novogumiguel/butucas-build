@@ -353,6 +353,9 @@ struct Lower<'a> {
     mesh_first: Option<mesh_first::Plan>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// The program stores to buffers or memory (any store that is not an image store): what it
+    /// writes may decide what exists (`VICTORY_LEGACY_MUL_PLAIN=cs-tex`).
+    writes_buffers: bool,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
@@ -1723,6 +1726,10 @@ impl<'a> Lower<'a> {
             flat: None,
             mesh_first,
             no_barrier,
+            writes_buffers: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                let n = i.name();
+                (n.contains("store") || n.contains("atomic")) && !n.starts_with("image_store") && !n.starts_with("image_atomic")
+            }),
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -4090,19 +4097,123 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `VICTORY_LEGACY_MUL_PLAIN=1` (off by default, read once; part of the shader cache key): a
-    /// legacy multiply on a host that is not RDNA is a plain multiply, with no zero guard. NOT exact:
-    /// 0 times infinity or NaN is NaN where the console gives 0, and a product of zero keeps its sign.
-    /// Replay of the street frame: -0.9 ms on the card, the picture's bytes equal (findings, 3/12).
-    fn legacy_mul_plain() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("VICTORY_LEGACY_MUL_PLAIN").is_ok_and(|v| v == "1"))
+    /// `VICTORY_LEGACY_MUL_PLAIN` (off by default, read once; part of the shader cache key): a
+    /// legacy multiply on a host that is not RDNA is a plain multiply, with no zero guard. NOT
+    /// exact: 0 times infinity or NaN is NaN where the console gives 0, and a zero product keeps
+    /// its sign. Live (mp1, 3/12) it let vegetation vanish for single frames, so it is a policy:
+    /// `1` or `all` every stage; else a comma list of the stages that get it (`ps`, `vs`, `ms`,
+    /// `cs`, `gs` for the geometry, hull and the other merged stages). A program named in
+    /// `VICTORY_LEGACY_MUL_KEEP` (comma list of 16-hex title hashes, its value part of the key)
+    /// keeps its guard whatever the stage. The replay of the street frame gives -0.9 ms for all.
+    fn legacy_plain(&self) -> bool {
+        struct Policy {
+            stages: u8,
+            keep: Vec<String>,
+        }
+        static POLICY: std::sync::OnceLock<Policy> = std::sync::OnceLock::new();
+        let p = POLICY.get_or_init(|| {
+            let value = std::env::var("VICTORY_LEGACY_MUL_PLAIN").unwrap_or_default();
+            let mut stages = 0u8;
+            for word in value.split(',').map(str::trim) {
+                stages |= match word {
+                    "1" | "all" => 0x1f,
+                    "ps" => 1,
+                    "vs" => 2,
+                    "ms" => 4,
+                    "cs" => 8,
+                    "gs" => 16,
+                    "cs-tex" => 32,
+                    _ => 0,
+                };
+            }
+            let keep = std::env::var("VICTORY_LEGACY_MUL_KEEP")
+                .unwrap_or_default()
+                .split(',')
+                .map(|h| h.trim().to_owned())
+                .filter(|h| !h.is_empty())
+                .collect();
+            Policy { stages, keep }
+        });
+        if p.stages == 0 {
+            return false;
+        }
+        let bit = match self.x.native.stage {
+            HwStage::Ps => 1,
+            HwStage::Vs => 2,
+            HwStage::Ms => 4,
+            HwStage::Cs => 8,
+            _ => 16,
+        };
+        // (`cs-tex`: a compute program that stores only to images, not to buffers or memory)
+        let tex = p.stages & 32 != 0 && matches!(self.x.native.stage, HwStage::Cs) && !self.writes_buffers;
+        (p.stages & bit != 0 || tex) && !super::SHADER.with_borrow(|name| p.keep.iter().any(|k| k == name))
     }
+
+    /// `VICTORY_LEGACY_MUL_WATCH=1` (diagnostics builds only, off by default; part of the key):
+    /// every guarded legacy multiply notes, in the dword of its program in the tail of the faults
+    /// buffer, a 1 when the guard changed the result to something other than
+    /// the plain product's value (zero times infinity or NaN: a NaN made 0). `=2` also counts a
+    /// zero product whose sign the guard changed (a -0 made +0). The program's counter is the low
+    /// 12 bits of its hash ([`super::watch_index`]); the layer logs the counts with the hashes.
+    #[cfg(feature = "diagnostics")]
+    fn legacy_watch() -> u8 {
+        static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| match std::env::var("VICTORY_LEGACY_MUL_WATCH").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        })
+    }
+
+    /// See [`Self::legacy_watch`]: counts where the guard `z` changed the product `m`.
+    #[cfg(feature = "diagnostics")]
+    fn legacy_note(&mut self, z: V, m: V) {
+        use super::shader::{MEMORY_FAULTS, SLOT_FAULTS};
+        let mode = Self::legacy_watch();
+        if mode == 0 {
+            return;
+        }
+        let index = super::SHADER.with_borrow(|name| super::watch_index(name));
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let mut kinds = vec![(0u32, {
+            let nan = self.s.m.cmp(c, pred::UNE, m, m);
+            self.s.m.bin(c, Bin::And, z, nan)
+        })];
+        if mode == 2 {
+            let bits = self.as_int(m);
+            let k = self.s.m.i32(0x8000_0000);
+            let neg_zero = self.s.m.cmp(c, pred::EQ, bits, k);
+            kinds.push((1, self.s.m.bin(c, Bin::And, z, neg_zero)));
+        }
+        for (kind, hit) in kinds {
+            let at = self.begin_guarded(Some(hit));
+            let byte = self.s.m.i32((MEMORY_FAULTS + kind * MEMORY_FAULTS + index) * 4);
+            let (one, align, mask) = (self.s.m.i32(1), self.s.m.i32(4), self.s.m.i8(1));
+            let void = self.s.t.void;
+            // A plain store, as the page faults are noted: the buffer lies in the PC's memory,
+            // where the card's atomics are not known to work. The layer reads it and clears it.
+            self.s.op(
+                self.cur,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, byte, iu, one, iu, iu, iu, mask, align],
+            );
+            self.end_guarded(at, &[]);
+        }
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    fn legacy_note(&mut self, _z: V, _m: V) {}
 
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY == 0 && Self::legacy_mul_plain() {
+        if host_rdna() & super::rdna::LEGACY == 0 && self.legacy_plain() {
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
         if host_rdna() & super::rdna::LEGACY != 0 {
@@ -4135,6 +4246,8 @@ impl<'a> Lower<'a> {
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
+        self.legacy_note(z, m);
+        let c = self.cur;
         let r = self.s.m.select(c, z, zero, m);
         for t in [az, bz, z, r] {
             self.s.m.tag(t, Tag::Legacy);
@@ -8768,7 +8881,8 @@ impl<'a> Lower<'a> {
                     }
                     _ => {
                         let m = self.legacy_mul(a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        // (the watch can end the block: add where the product is)
+                        self.s.m.bin(self.cur, Bin::Add, m, acc)
                     }
                 };
                 float(self, r)
@@ -8780,7 +8894,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
+                let r = self.s.m.bin(self.cur, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {

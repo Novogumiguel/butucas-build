@@ -71,6 +71,60 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_BASE_ARENA, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+
+/// The buffer programs with the faults slot but no title memory write their watch flags to
+/// (`VICTORY_LEGACY_MUL_WATCH`): their root UAV has nothing else to be bound to, and an unbound
+/// root UAV that is written removes the device. Same layout as the faults buffer, the head unused.
+/// The pointer is of the mapping (it lives as long as the process).
+#[cfg(feature = "diagnostics")]
+struct WatchData(*mut u32);
+// SAFETY: a pointer to a mapping that lives as long as the process, read and written volatile.
+#[cfg(feature = "diagnostics")]
+unsafe impl Send for WatchData {}
+// SAFETY: as above.
+#[cfg(feature = "diagnostics")]
+unsafe impl Sync for WatchData {}
+#[cfg(feature = "diagnostics")]
+static WATCH_ONLY: std::sync::OnceLock<(u64, WatchData)> = std::sync::OnceLock::new();
+
+/// The GPU address of the stand-in watch buffer, made on first use; None unless the watch is on.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn watch_only_buffer() -> Option<u64> {
+    None
+}
+
+/// See above.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn watch_only_buffer() -> Option<u64> {
+    if watch_dwords() == 0 {
+        return None;
+    }
+    let made = WATCH_ONLY.get_or_init(|| {
+        let total = MEMORY_FAULTS as usize + watch_dwords();
+        let host = crate::host::host().expect("the host device");
+        let (buffer, data) = host.shared_buffer(total as u64 * 4).expect("the watch buffer");
+        // SAFETY: a fresh mapping of at least that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, total * 4) };
+        // SAFETY: a live buffer, kept for the process.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        std::mem::forget(buffer);
+        (gpu, WatchData(data.cast::<u32>()))
+    });
+    Some(made.0)
+}
+
+/// Dwords after the faults in their buffer for `VICTORY_LEGACY_MUL_WATCH` (diagnostics builds,
+/// read once): two counters of [`MEMORY_FAULTS`] dwords, one per kind of change the guard made.
+fn watch_dwords() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_LEGACY_MUL_WATCH").is_some_and(|v| v != "0") {
+            2 * MEMORY_FAULTS as usize
+        } else {
+            0
+        }
+    })
+}
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -1130,10 +1184,11 @@ impl Memory {
             crate::host::name(&directory.buffer, || "title memory by address: directory".into());
             (entries, directory)
         };
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        let total = MEMORY_FAULTS as usize + watch_dwords();
+        let (faults, data) = host.shared_buffer(total as u64 * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
+        unsafe { std::ptr::write_bytes(data, 0, total * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!(
@@ -1929,8 +1984,59 @@ impl Memory {
         }
     }
 
+    /// `VICTORY_LEGACY_MUL_WATCH` (diagnostics builds): every 10 s, the flags the translated
+    /// programs keep in the tail of the faults buffer (and of the stand-in buffer
+    /// [`watch_only_buffer`] that programs without title memory write to), one line a flag set
+    /// since the last look, with the hashes of the programs that share the counter; the flags are
+    /// cleared. Kind 0 is a NaN the guard turned into 0, kind 1 a -0 turned into +0.
+    #[cfg(feature = "diagnostics")]
+    fn watch_line(&mut self) {
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        if watch_dwords() == 0 {
+            return;
+        }
+        {
+            let mut last = LAST.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed().as_secs() < 10) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let mut sources = vec![self.faults.1];
+        if let Some((_, data)) = WATCH_ONLY.get() {
+            sources.push(data.0);
+        }
+        for i in 0..watch_dwords() {
+            let mut hit = false;
+            for &base in &sources {
+                // SAFETY: inside the buffer's mapping (the tail follows the faults); the GPU may
+                // be writing, a flag missed now is set again by the next hit.
+                let at = unsafe { base.add(MEMORY_FAULTS as usize + i) };
+                // SAFETY: as above.
+                if unsafe { at.read_volatile() } != 0 {
+                    hit = true;
+                    // SAFETY: as above.
+                    unsafe { at.write_volatile(0) };
+                }
+            }
+            if hit {
+                let (kind, index) = (i / MEMORY_FAULTS as usize, (i % MEMORY_FAULTS as usize) as u32);
+                tracing::info!(
+                    kind,
+                    index = format!("{index:03x}"),
+                    programs = %crate::shader_cache::watch_programs(index),
+                    "legacy multiply watch: the guard changed a result"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    fn watch_line(&mut self) {}
+
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
+        self.watch_line();
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,

@@ -5340,6 +5340,12 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::constant_at`] for a constant buffer in a chunk the list holds until every one of its
+    /// submissions has run (`VICTORY_CARD_HELD`, see [`card_held`]): the slot does not own the chunk.
+    pub(crate) fn constant_held_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        self.constant_made_with(index, buffer, gpu, size, None, true);
+    }
+
     /// [`Self::constant_at`] without the retiring: what the slot showed
     /// before, if that was another buffer, is handed back for the caller to
     /// retire (a caller that makes many slots retires each buffer once).
@@ -9819,6 +9825,21 @@ thread_local! {
 /// `recording` ([`Place::views`]); 0 if it is not that recording's.
 pub(crate) fn views_gen(recording: u64) -> u64 {
     LIST_VIEWS.with(|v| v.borrow().as_ref().filter(|v| v.recording == recording).map_or(0, |v| v.stamp))
+}
+
+/// `VICTORY_CARD_HELD=1` (off by default, read live with `VICTORY_AB`): a constant buffer view made over a chunk
+/// of the list's card fills (`HostList::card_fill_at`, 10,000 a frame) does not make its slot own the chunk, as
+/// the views over the list's scratch chunks already do (`VICTORY_CBV_FAST`). Owning costs, per slot, a lock of the
+/// slot's state (a line last written by whichever thread had the slot a frame ago), a reference taken on the chunk,
+/// and later a lock again and a release through the retire queue when the next table takes the slot
+/// (`constant_made_with` and `listed_write` are 3 % of the list threads' samples in uswide-1203-1334, the owning
+/// ones most). Lifetime: the list keeps the chunk (`HostList::keep` in `card_fill`) until it is reset, after
+/// every submission of it has run, and a slot of a table the list took is read only while those run: the argument
+/// of `constant_made_held`. Where the bytes are: the same, the card's own copy of the title's constants; only
+/// the slot's bookkeeping in PC memory changes, and the descriptor written is the same, so the picture is the
+/// same by construction.
+pub(crate) fn card_held() -> bool {
+    crate::toggled_off!("VICTORY_CARD_HELD")
 }
 
 /// Whether a list's dynamic slots do not own the resources they show

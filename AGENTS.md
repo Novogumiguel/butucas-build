@@ -61,6 +61,16 @@ runs: a comment in the code that says "off by default" is about the code alone.
 - **A WARN or ERROR of the layer, or a console format or layout:** [docs/errors.md](docs/errors.md).
 - **Any change in `crates/victory-shader/src`, `Cargo.lock` or the toolchain:** every translation is made anew (36 s of `victory preload`; any other rebuild preloads nothing, and settings preloaded before are remembered), and the host pipelines of the shaders it changed; gather such changes into one commit. A run right after it is cold: `PRELOAD=0` with `AT=130` and `VICTORY_NO_WATCHDOG=1` measures it without the preload.
 - **A build for the player:** `scripts/pgo.sh use` (with `VICTORY_DLSS_SDK` and the existing profile), then copy `victory.exe` and `.pdb` to `target/release` of the main checkout (what `Play-VIctory.cmd` opens) when no `victory.exe` runs from there; keep the old one.
+- **A translation change that is not exact for every input** (NaN, inf, -0, denormals): a replay with an identical picture is not
+  enough (`LEGACY_MUL_PLAIN` passed two captures and made plants vanish live). Prove it exact, or find the programs it changes
+  (`VICTORY_SHADER_CENSUS` in `victory replay --retranslate`, `VICTORY_LEGACY_MUL_WATCH` live) and check the video once.
+- **Memory (RAM, commit, paging):** the working set counts section views and card (BAR) windows twice: read the census
+  (`VICTORY_MEM_CENSUS=1`, `VICTORY_RAM_LEDGER=1`, `CAPTURE_LOG=...,victory_hle=info`) and `docs/findings.md` "claude/ram-32",
+  "claude/ram-cuts". A section page is given back only with the whole section. The target is a 16 GB PC with no paging.
+- **A player's report** (low fps, a missing folder, controls): [AJUDA.md](AJUDA.md) / [HELP.md](HELP.md) and the launcher's
+  copy-diagnostics text; a default switch whose title facts are missing is listed in `scripts/title-facts.txt` and warned
+  (`E-TITLE-FACTS-MISSING`). A release is a tag `vYYYY.MM.DD[.n]` on the public tree (`.github/workflows/release.yml`); the
+  tag's message is the "Novidades" line the launcher's update button shows.
 
 ## Working on this code (from the Kemerd fork; read after the invariants above)
 

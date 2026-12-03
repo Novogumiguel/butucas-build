@@ -244,7 +244,28 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
+/// The programs translated or loaded so far by the counter of `VICTORY_LEGACY_MUL_WATCH` they
+/// share (diagnostics builds): the hashes the watch's lines name.
+#[cfg(feature = "diagnostics")]
+static WATCHED: std::sync::Mutex<Vec<(u32, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The hashes of the programs on counter `index`, space apart.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn watch_programs(index: u32) -> String {
+    let list = WATCHED.lock().unwrap();
+    list.iter().filter(|(i, _)| *i == index).map(|(_, h)| h.as_str()).collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    #[cfg(feature = "diagnostics")]
+    if std::env::var_os("VICTORY_LEGACY_MUL_WATCH").is_some_and(|v| v != "0") {
+        let hash = blake3::hash(container).to_hex();
+        let index = victory_shader::emit::watch_index(&hash[..16]);
+        let mut list = WATCHED.lock().unwrap();
+        if !list.iter().any(|(_, h)| *h == hash[..16]) {
+            list.push((index, hash[..16].to_owned()));
+        }
+    }
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
         victory_shader::emit::with_shader(&hash[..16], || victory_shader::emit::translate(c)).map_err(|e| e.to_string())

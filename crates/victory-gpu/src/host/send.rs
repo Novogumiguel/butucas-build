@@ -249,11 +249,10 @@ fn memory(host: &Host, size: u64) -> Option<(Memory, bool)> {
 /// what is retained).
 static FLY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 fn in_flight(delta: i64) {
-    let now = if delta >= 0 {
-        FLY[0].fetch_add(delta as u64, Ordering::Relaxed) + delta as u64
-    } else {
-        FLY[0].fetch_sub((-delta) as u64, Ordering::Relaxed).saturating_sub((-delta) as u64)
-    };
+    // Saturating: memory made ahead is given back without having been taken.
+    let now = FLY[0]
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| Some(held.saturating_add_signed(delta)))
+        .map_or(0, |before| before.saturating_add_signed(delta));
     FLY[1].fetch_max(now, Ordering::Relaxed);
 }
 
@@ -325,12 +324,14 @@ pub(crate) fn ahead() {
         && free < gb << 30
         && size > 256 << 20
     {
-        LEAN[0].fetch_add(size - (256 << 20), Ordering::Relaxed);
-        tracing::info!(
-            "first send ahead (VICTORY_FIRST_SEND_LEAN): {} GB of RAM available, under {gb}, so 256 MB are made ahead, not {} MB",
-            free >> 30,
-            size >> 20
-        );
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let (free_gb, full_mb) = (free >> 30, size >> 20);
+        SAID.call_once(|| {
+            LEAN[0].fetch_add(size - (256 << 20), Ordering::Relaxed);
+            tracing::info!(
+                "first send ahead (VICTORY_FIRST_SEND_LEAN): {free_gb} GB of RAM available, under {gb}, so 256 MB are made ahead, not {full_mb} MB"
+            );
+        });
         size = 256 << 20;
     }
     static STARTED: std::sync::Once = std::sync::Once::new();

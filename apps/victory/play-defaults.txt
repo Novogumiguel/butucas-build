@@ -1,0 +1,365 @@
+# The speed defaults of every start: Play-VIctory.cmd reads this file and `victory play` has it built in,
+# so a player who starts the program from another launcher gets the same layer.
+# NAME=VALUE per line, `#` for a comment. A variable already set in the shell wins (the .cmd) and so does
+# `--set NAME=VALUE` or the F1 menu's saved choice (`victory play`).
+# Not here: paths of a PC (VICTORY_GAME_DIR, _DATA_DIR, _CACHE_DIR, _TITLE_DIR), the console, and DLSS (each launcher
+# decides it from what is installed).
+
+# The frame rate: letters half seen through in the top right corner (2), the box in the left one (1) or nothing (0).
+VICTORY_FPS_LINE=2
+# A full screen window gets a swap chain of the screen's size: the system shows our buffers as they are (independent flip)
+VICTORY_SCREEN_SWAP=1
+VICTORY_AMBIENT_AIR=1.5
+VICTORY_TEXTURE_NO_WAIT=1
+VICTORY_RELAY=2
+VICTORY_WIDE_BACK=1
+VICTORY_CARD_REHASH_RUNS=1
+VICTORY_JOIN_COPIES=1
+VICTORY_INDIRECT_WINDOW=1
+VICTORY_RELAY_COPY=1
+VICTORY_CARD_STEPS=2
+VICTORY_INDIRECT_BATCH=2
+VICTORY_MAP_THREADS=1
+VICTORY_CARD_AWAKE=1
+VICTORY_SHOW_AFTER=1
+# The cuts of 29/11 (docs/findings.md "FPS at dusk, 29/11"), each with its run.
+# no keep-awake dispatches on the card while it works (-2.5, -2.8, -1.8 ms p50 in three dusk runs: s10, cw0, cw1).
+VICTORY_AWAKE_REST=1
+# A declared write covers the 64 KiB pieces the compares ever saw change (-0.6, -0.7 ms: cbvab1, p0ab3); COMPARE_HOT keeps that history.
+VICTORY_COMPARE_HOT=1
+VICTORY_DECLARE_LEARNED=1
+# the steps' fills go to the card as one table and a dispatch (-0.28 ms, p90 -0.7: gp1).
+VICTORY_FILL_BATCH=1
+VICTORY_BAR_POOL=1
+# Blocks of 8 MiB for the pools of windows and copies, not 64: holes 1,583 to 1,042-1,173 MB, commit -0.4 GB, card -0.3 GB, no freeze (mb0 against mbk8, 2/12).
+VICTORY_BAR_BLOCK_MB=8
+VICTORY_COPY_BLOCK_MB=8
+# a waterfall loop proven once stays proven in a program's other forms (decal pass 148 -> 40 group barriers).
+VICTORY_WATERFALL_FORMS=1
+# the send thread records our own lists (-1.2 ms p50, -4.0 ms of the submitting thread: m4).
+VICTORY_RECORD_BEHIND=1
+# and the list that sends changed bytes to the card (-1.1 ms p50 with the one before: m4).
+VICTORY_SENDS_BEHIND=1
+VICTORY_CARD_BEHIND=1
+VICTORY_SECTION_MB=16
+# list threads: what a list holds is looked up once (-12 to -21 ms of their CPU a frame, -1.0 to -1.5 ms p50: s2, v1).
+VICTORY_LIST_HOLDS=1
+# a table entry is read once (-8 ms of CPU a frame, -0.9 ms p50: v1).
+VICTORY_TABLE_ENTRY_ONCE=1
+# a table named before is not named again (-7 ms of CPU a frame, -0.6 ms p50: v1).
+VICTORY_TABLE_NAMED=1
+# views that are ready are not asked again (-4 ms of CPU a frame).
+VICTORY_READY_VIEWS=1
+# small gains of CPU, on because they are gains: m2, m3, m4.
+VICTORY_SRV_FAST=1
+VICTORY_CBV_FAST=1
+VICTORY_SUBMIT_SCRATCH=1
+VICTORY_EXACT_SWEEP_RARE=1
+VICTORY_WIDE_WAKE_SLEEPERS=1
+# threads remember the window that answered an ask (-0.6 ms p50, -3.0 ms of the list threads: a2).
+VICTORY_BUFFER_COPY_FAST=1
+# window asks look with the lock shared first (-1.1 ms of the list threads: a2).
+VICTORY_LOOSE_READ_FIRST=1
+# tables read by many threads are locked a shard each (-2.0 ms of CPU a frame: a2).
+VICTORY_LOCK_SHARDS=1
+# protection calls joined over runs of blocks, clean refreshes remembered (-0.14 and -0.11 ms p50 over six runs, d2-d8).
+VICTORY_OPEN_RUNS=1
+VICTORY_REFRESH_MEMO=1
+# the submitting thread: fronts joined flat (-0.59 ms of it), the under-flight compare spread (-0.59), the cheap clean test (-0.52): a3, a4.
+VICTORY_JOIN_FLAT=1
+VICTORY_UNDER_SPREAD=1
+VICTORY_CLEAN_FAST=1
+# retired in batches, copies claimed without a park (-7 and -4 ms of CPU a frame, -0.5 and -0.9 ms p50: a4, a5).
+VICTORY_RETIRE_BATCH=1
+VICTORY_CLAIM_PARK=1
+# smaller gains of the same runs, on because they are gains.
+VICTORY_STALE_FROM_SPANS=1
+VICTORY_STEPS_SPLIT_REFRESH=1
+VICTORY_CARD_WORK_SIDE=1
+VICTORY_REMAP_LAND_LATER=1
+VICTORY_ASK_STANDS_FIRST=1
+VICTORY_TARGET_NO_MAPPING=1
+# mesh pipelines given as pieces are made from the book's own containers (11,700 were refused).
+VICTORY_PIECES_MESH=1
+# windows and scratch in the card's memory over the bus: 3.1 GB less of the PC's memory and no paging (b1, b2).
+VICTORY_SCRATCH_BAR_MB=1024
+# The stand-in for the traced bounce light at 1.5 of its estimate: at 0.8 the sunset cell's walls, bunk and posters stayed
+# near black against the console's picture; at 1.5 they show (amb-a15 against lt-play, same scene, same 33 ms p50).
+VICTORY_AMBIENT=1.5
+# Pipelines left out (pipeline/make.rs leave_out; F1 menu): without VICTORY_LEAVE_OUT the list is the title's facts' leave_out (a decal heap's defrag and a heat haze pass).
+# Ray tracing off by default: the title's own builder and traversal (docs/fork-ray-tracing.md) make the stand-in light above step
+# aside, and the cell came out dark with it (runs air15, fg1: dark; kemset-dlss, nowait-fg with the builder off: lit, 38.6 ms p50,
+# 49.9 ms p99 with frame generation). VICTORY_BVH_BUILDER=1 turns it on.
+VICTORY_BVH_BUILDER=0
+VICTORY_THIN=1
+# VICTORY_FOUND_KEEP: the threads keep what they found of the buffer map when a buffer is made or a copy comes (ported from VIctory-Fast; in-run A/B -0.55 ms).
+VICTORY_FOUND_KEEP=1
+# Controls: a choice the player made (launcher Controles tab or F1 menu, in %LOCALAPPDATA%\victory\controls.txt) wins over the next four defaults and VICTORY_KEY_<CONTROL>.
+# VICTORY_PROMPTS: the button prompts follow the device last used (auto), or are fixed: xbox, ps, keys.
+VICTORY_PROMPTS=auto
+# VICTORY_MOUSE: the mouse looks (right stick), left/right/middle = RT/LT/R3, wheel = d-pad up/down, and the window holds the cursor
+# (Alt, Alt+Tab, another window in front or the F1 menu let it go). =0 leaves the mouse free. Tuning (read in gameinput/mouse.rs):
+# VICTORY_MOUSE_SENS (default 1), VICTORY_MOUSE_INVERT_Y=1, VICTORY_MOUSE_DEADZONE (default 0.2), VICTORY_MOUSE_WHEEL=bumpers (LB/RB).
+VICTORY_MOUSE=1
+# Mouse sensitivity: raise it for a faster camera (1 was too slow in play).
+VICTORY_MOUSE_SENS=3
+VICTORY_JOIN_PARTS=16
+VICTORY_UPLOAD_AHEAD=1
+# The title's fence wait sleeps on the fence's value instead of spinning on Sleep(0): 0.22 CPU less, frame
+# the same, picture untouched (fcpark3, claude/free-cores). Needs fence_park in the title folder's facts.
+VICTORY_FENCE_PARK=1
+# Our present is held to the tick (high-resolution timer at time-critical priority plus a short spin) and for the
+# card's end of the frame: presents p95 17.13 -> 16.79, p99 18.81 -> 17.31 at the floor (pdl-1203-0058).
+VICTORY_PRESENT_DEADLINE=1
+VICTORY_PRESENT_LEAD_US=4000
+# Store marks: programs say which pieces of a copy they wrote, and the compare leaves out the others. Live with the check on
+# the whole run: 0.00 pieces changed with no mark (stack4, stack5). Both change the translations (cache key): the first run
+# after a build with them is cold until `victory preload` has run.
+VICTORY_STORE_MARKS=1
+# The loop guard's spin left in the translator: a compute wave with no live lane leaves at once (-0.46 ms in the replay, exact
+# by the translator's own test, docs/findings.md).
+VICTORY_LOOP_LANE_EXIT=1
+# Typed stores and narrowed copies get their marks too, argument clamps go where the title barred the copy for
+# indirect reads, and the 1 s sweep runs beside the submit thread: card busy p50 18.82 -> 17.70, frames p95
+# 28.7 -> 24.7 on the street (fl3/fl5-1203, picture checked).
+VICTORY_STORE_MARKS_TYPED=1
+VICTORY_STORE_MARKS_NARROW=1
+VICTORY_CLAMP_GONE=1
+VICTORY_SWEEP_WORKER=1
+# The title's naming of an argument copy holds for later lists too: 1706 of 3961 executions read straight, no hang
+# (fl7-1203); marks of computed-index views: whole compares 5134 -> 314 a frame, CHECK 0.00.
+VICTORY_CLAMP_CARRY=1
+# A record inside an address range the title barred for indirect reads is read where it lies: all 3946 executions
+# straight, card busy p50 17.07 -> 16.55 (pm1-1203, picture checked).
+VICTORY_CLAMP_RANGE=1
+# The present clears only the bars beside the picture; same picture (cl2-1203).
+VICTORY_PRESENT_LEAN=1
+# R2's chunk area in CPU-visible card memory, the title's tables in a ring of PC memory in front of it, R3 and R4
+# on the watch path: screen p50 19.12 -> 17.94, p95 25.63 -> 24.82, submit chain -4 ms (nb0 against nn7, nn8-1203).
+VICTORY_NATIVE_R2=2
+# The line looks again every 20 us for the first 1.5 ms of a wait nothing announces (a memory value the title's CPU
+# writes): screen p50 17.94 -> 17.52, p95 24.82 -> 23.89 (nn8 against ls1-1203).
+VICTORY_LINE_SPIN=1
+# One copy per list for repeated asks of the same card bytes (cl3-1203: p50 -0.27, p95 -0.26 ms, list CPU -2.5 ms a frame, 73 pairs; picture cfo1-1203-1345: 0 pops in either arm, ferns absent 0).
+VICTORY_CARD_FILL_ONCE=1
+# A constant over a card-fill chunk does not make its slot own the chunk (st5-1203: list CPU -1.35 ms a frame at 4 sigma, p50 -0.15, p95 -0.13; picture ch1-1203-1550: 0 pops, ferns absent 0).
+VICTORY_CARD_HELD=1
+# Two card arenas over R2 and R3/R4 but the pools and blocks the title's CPU reads: asked bytes -70%, submit chain
+# -1 ms, screen p50/p95 -0.5/-0.8 in two pairs (wd2/bw0, wd3/bw1-1203); no hitch after the load fix (wd4).
+VICTORY_NATIVE_R2_LAYOUT=wide
+# Levels on demand stays off: with it on the cell interior lit only by bounce light came out a silhouette, with it off
+# walls, bed and posters were lit at the same frame time (runs 1128-0220 and 1128-0237, p50 31.0 and 30.1 ms,
+# 60 fps, no frame generation). play.rs and play-foxhound.ps1 already had 0.
+VICTORY_LEVELS_ON_DEMAND=0
+VICTORY_LEVELS_MIN_KB=256
+VICTORY_WINDOW_KB=256
+VICTORY_WINDOW_TAILS=1
+# windows of private title memory in the card's memory over the bus, not read in place over it each time (PCIe rx 7.0 -> 5.6 GB/s, 29.8 -> 28.1 ms p50: c1, c2).
+VICTORY_INPLACE=0
+VICTORY_WINDOWS_BAR_MB=4096
+VICTORY_CARD_BUFFERS_MIN_KB=64
+VICTORY_CARD_BUFFERS_MB=1024
+# VICTORY_CARD_BUDGET_MB is not set here. Held to 6800 MB (d68a2bd) the card still had 9.1 GB in use, so every copy of a title buffer
+# was refused a place on the card (shadow::card_room_for: 704 turned down, 200 MB) and the passes that read them went over the bus:
+# the card's frame 28.4 ms (rt-p4, budget 10931) to 71.7 ms (out-base), one dispatch 0.16 to 22-39 ms. docs/findings.md has the runs.
+# The texture queue leaves the ray-tracing arena's room free instead (memory::arena_room_kept): the limit follows the system's budget.
+VICTORY_CARD_ROOM_FOR_ARENA=1
+# The room kept for render targets stays at its 3,072 MB although they hold 1.05 GB here: given up (VICTORY_CARD_ROOM_FOR_TARGETS_MB=1400
+# with a 20 s settle, vram2-1127-1851) the textures took 1 GB more and the card stood at 10.8 GB of 11.08, the card's frame 22 -> 55 ms.
+# The queue's rule counts the free ranges in its blocks as room, and they are memory in use: the targets' reserve was hiding that.
+# Samplers in a table, so pipelines with them are kept in the library and not made again every run
+# (st2-load: 2263 loaded, 246 made, against 1,000-1,600 made; no draw refused).
+VICTORY_PIPELINE_SAMPLER_TABLE=1
+# A table tail of 1024 samplers, and a stage whose samplers are a run inside a block made already shares it: fg2-1127-1710 used 644
+# slots, left no stage static and made no pipeline outside the library (tail 256, auto1: 338 static, 325 made; 512, fg1: 91 and 90);
+# no draw dropped for want of room.
+VICTORY_SAMPLER_TAIL=1024
+VICTORY_SAMPLER_SUBRUN=1
+# The console's address modes 7 and 8 (mirror once with a border) as MIRROR_ONCE, as the console numbers them and the shader
+# decoder already does, in place of CLAMP (sampler.rs). Not yet seen in a run.
+VICTORY_SAMPLER_MODES_FULL=1
+# 512 idle host lists and not 128 on a PC with 32 GB (list.rs): lists given back past 128 were made again with their
+# budget and batch buffers, each waited for until resident and mapped. wide1b-1128-0522 against upbase-1128-0432: lists
+# let go 43,405 to 78, waits for mapped memory 27.1 to 9.4 s, p50 31.4 to 30.3 ms, p99 51.2 to 49.1; idlewide-1128-0500
+# (134 pairs) median -0.30 ms, p90 -0.05.
+VICTORY_IDLE_LISTS_WIDE=1
+VICTORY_WAIT_RESIDENT=0
+# 512 MB of spare 4 MiB scratch chunks and not 128 on a PC with 32 GB (host.rs SPARE_WIDE): past 128 they were made again,
+# 88,500 in 7 minutes, each waited for until resident. abspare-1128-0545 (121 pairs): median -1.70 ms, p90 -4.30;
+# spare1-1128-0554 against wide1b-1128-0522: waits for new memory 135,000 (37.8 s) to 46,000 (15.3 s), max frame 77 to 64 ms.
+VICTORY_SPARE_CHUNKS_WIDE=1
+# List upload buffers kept in classes and used again (host.rs upload_pool), with the card steps let go first so they
+# come back: pool2-1128-0606 took 19,976 of 20,000 from the pool, waits for mapped memory 9.7 to 1.0 s, p50 30.3 to
+# 29.8 ms, p99 48.6 to 48.2 against spare1-1128-0554 (same AT; read at load).
+VICTORY_UPLOAD_POOL=1
+# Read-back buffers kept in classes and used again (host.rs read_back_kept) instead of one made per copy back
+# (about 65,000 a run): abrback-1128-0812 (129 pairs) median -0.10 ms, p90 -0.30; abuav-1128-0835 (131 pairs)
+# median -0.20, p90 -0.10, 80 better. Small, but the same sign in both runs; 4.2 to 4.9 a frame from the pool.
+VICTORY_READBACK_POOL=1
+# Small gains that kept their sign in two in-run A/Bs (abnight1-1128-0311, abfast-1128-0950): idle lists kept under
+# pressure (POOL_CRITICAL_KEEP, median -0.10 and -0.15 ms) and host reads waiting only for their own flights
+# (HOST_READ_WAIT, -0.10 and -0.10 ms), p90 not worse in either.
+VICTORY_POOL_CRITICAL_KEEP=1
+VICTORY_HOST_READ_WAIT=1
+# Six list threads, not eight: thin6-1128-0700 29.8/38.7 and allon-1128-0956 29.2/38.8 ms (p50/p95) against
+# thin8-1128-0644 30.5/39.4 and cs0-1128-0741 30.0/39.1 at the same AT (read at load, so separate runs).
+VICTORY_THIN_THREADS=6
+# descriptors a list was translated with are looked at again at its submission: meshes, hair and plants went missing for a frame (vf3-1201-1520).
+VICTORY_THIN_VERIFY=1
+# What a list touches summed once at its close instead of walked again on the submitting thread (host/summary.rs):
+# lsum60-1128-1004 median -0.60 ms (35 of 45 pairs better), lsum60b-1128-1010 -0.70 ms (46 of 59), but p90 +0.10
+# and +0.60 ms. On because the owner asked for every consistent median gain; turn it off if p90 matters more.
+VICTORY_LIST_SUMMARY=1
+# A title store that faults on a guarded block is done through our own view and the thread goes on (titlewrite.rs):
+# abwideB-1128-1045 median -0.55 ms (41 of 68 pairs better, p90 -1.65), abwin-1128-1058 -0.70 ms (47 of 70, p90 -0.70).
+VICTORY_STORE_BESIDE=1
+# Console-layout fixes and load and flicker fixes of 28/11, on together at the owner's request (allonb-1128-1201: p50 30.1, p95 42.7 ms, warm, no crash); not A/B-ed one by one.
+VICTORY_RECT_GS_WRITTEN=1
+VICTORY_DERIVED_PIPELINES=1
+VICTORY_LOG_ASYNC=1
+VICTORY_RTV_STRIDE_112=1
+VICTORY_HEAP_PASS_WARM=1
+VICTORY_TEXTURE_FIRST_UPLOAD=1
+VICTORY_FLIP_REQUEUE=1
+VICTORY_KEEP_SHOWN=3
+VICTORY_FLIP_CHANGED_REQUEUE=1
+# The ray-tracing resolve and ray activation run without the builder too (mirror showed the sky, checkerboarded); not run in the game yet.
+VICTORY_REFLECT_FIX=1
+# Graphics pieces get the heap pointers compute pieces get (789 of 931 untranslated shaders in live-main had no heap base); not run in the game yet.
+VICTORY_PIECES_GRAPHICS_FIX=1
+# s_pack_*_b16 and the fixed-position pixel input translated (fix-pixel-xlate); not run in the game yet.
+VICTORY_SHADER_PACK16=1
+# an address of two computed terms translated (315 vertex shaders in base-a); not run in the game yet.
+VICTORY_SHADER_ADDR2=1
+# translation gaps of the error ledger (vertex fetch formats, input read in two modes, select on a constant mask, raw graphics addresses, FP16 input with one half).
+VICTORY_SHADER_RAW_GRAPHICS=1
+VICTORY_PIECES_HEAP_PAIR=1
+VICTORY_SHADER_BFM64=1
+VICTORY_SHADER_MASK_SELECT=1
+VICTORY_SHADER_PS_MIXED_INTERP=1
+VICTORY_SHADER_FETCH_FORMATS=1
+VICTORY_PIECES_FP16_HALF=1
+# the first send's memory made ahead (1 GiB) and its pages copied in pieces: the boot takes of 0.5 to 1.2 s; the dynamic descriptor ring bigger, waited for instead of a table not made.
+VICTORY_FIRST_SEND_AHEAD=1
+VICTORY_FIRST_SEND_MB=1024
+VICTORY_FIRST_SEND_LEAN=1
+VICTORY_SEND_KEEP_MB=256
+VICTORY_PRETAKE_PIECES=1
+VICTORY_DYNAMIC_SLOTS=524288
+VICTORY_DYNAMIC_WAIT=1
+# full-screen rectangle passes get the screen budget and workers (cold-cache drops of has-host); not run in the game yet.
+VICTORY_SCREEN_RECTS=1
+# the in-scatter image is clamped before the raymarch reconstruct (DoubleGhosty port, dg-ambient); not run in the game yet.
+VICTORY_AMBIENT_MARCH=1
+# the ambient stand-in eases in over this many ms after a cut (dg-ambient); not run in the game yet.
+VICTORY_AMBIENT_SETTLE=250
+# a compute draw waits its budget for its pipeline instead of being dropped (dg-pipelines); not run in the game yet.
+VICTORY_PIPELINE_COMPUTE_WAIT=1
+# a refused pipeline is retried in a simpler form (dg-pipelines; the review said Wine/Proton mostly); not run in the game yet.
+VICTORY_PIPELINE_RESCUE=1
+# wave64 scalar branches on a mask taken wave-wide, with per-lane retry (dg-shader); not run in the game yet.
+VICTORY_SCC_WAVE=1
+# wave64 recoveries: far-jump early-out, scalar phis, paired moves (dg-shader); not run in the game yet.
+VICTORY_WAVE_RECOVER=1
+# the wave-wide form as a last resort: off, its group barriers held the card 22 ms a frame (51 ms p50 with it, 26 without: d2, d3, d4 against d5).
+VICTORY_WAVE_WIDE_LAST=0
+# the paired form of console wave64 compute: off, foliage and hair vanished with it (77 bad frames of 1000 against 3) and the card took longer (docs/findings.md, 30/11).
+VICTORY_PAIRED_LANES=0
+# The title's fences set when a submission is sent, not when the card has run it: off, foliage, hair and ground markings vanish for a frame
+# with it (flj5-1201-0034: 0 of some 150 vanishing frames in 25 s with it off and the amplifier on; p0ab3 saw none with the memory at 1:2).
+# It was worth -1.35 ms p50 then, +0.2 p50 and +2.2 p95 of one pair of runs now. LAND_NEWER: what the title wrote over memory it uses again
+# stays when a shader's older bytes land there.
+VICTORY_EARLY_SIGNAL=0
+VICTORY_LAND_NEWER=1
+# a group leaves out the copies a pass took after the title's call (-0.9 ms, 40 of 51 pairs then): off, with it some 2 vanishing frames a minute
+# are left (EARLY_SIGNAL off too; 1 in 180 s with both off, flm1, flm2); +1.5 ms p50 of one run pair (f60em). Submissions with copies at their
+# place are prepared behind the line (-0.5 ms, 35 of 51): p0ab4.
+VICTORY_MARKS=0
+VICTORY_PLACED_BEHIND=1
+# the spans of the heap's copies kept as slots change (-0.5, -0.1 ms, p99 -2: p0ab2, p0ab3).
+VICTORY_INDEX_HEAP_SPANS=1
+VICTORY_PRESENT_BEHIND=1
+VICTORY_SUBMIT_HIGH=1
+# the threads that translate lists run at the highest priority of the class (-0.64 and -0.59 ms, 92 and 87 pairs: cpuf2, vm1).
+VICTORY_LIST_HIGH=1
+VICTORY_STEPS_LEAN=1
+VICTORY_JOIN_QUEUES=1
+VICTORY_JOIN_LISTS=96
+VICTORY_TABLE_LEAN=1
+# The title's own level-of-detail distance at 0.3: 0.5 was -2.95 ms against 1; 0.3 takes 1.1 ms more off the card and 1.6 off the screen's p95 (lod03 against rsc-u0c, PresentMon), with no plant or pot more absent in the video (lod03vid). 1 gives its own distance back.
+VICTORY_LOD_SCALE=0.3
+VICTORY_JOIN_READS=1
+# textures of 1 MiB or more looked at again every 60 frames past the schedule (9 were stale for 400 frames); not run in the game yet.
+VICTORY_RECHECK_LARGE=60
+# pool blocks made ahead by a worker, not on the submitting thread (first world frame); not run in the game yet.
+VICTORY_BLOCKS_AHEAD=2
+# a pipeline is queued when a list binds it, behind every draw's own request (first world frame); not run in the game yet.
+VICTORY_THIN_PIPELINE_AHEAD=1
+# never-taken title pages copied while the load screen runs (225 MB in the first world frame); not run in the game yet.
+VICTORY_PRETAKE=1
+# a freshly committed streaming run is faulted in at once (94,851 page faults in a 332 ms boot freeze); not run in the game yet.
+VICTORY_STREAM_PREFAULT=1
+# DLSS frame generation (fg.rs, with VICTORY_DLSS=ngx): fg1-1127-1703 showed 42.8 frames a second for 21.5 rendered in the world.
+# It takes card memory, so textures stop at 80 % of the budget (10.5 GB in use of 11.1 in that run). VICTORY_FRAME_GEN=0 turns it off.
+# VICTORY_FRAME_GEN_UI: the interface plane (3840x2160) is drawn once more at the back buffer's size on the card and that copy is
+# tagged, so the interface is not interpolated with the scene (fg2-1127-1710: the planes' warning gone, still 2.00 shown per rendered).
+# The target is 60 without frame generation, so the launcher plays it that way: the title's rate patched to 60 (three sites in
+# frame_rate.rs; 0 would take the indirect light away) and frame generation off. At the title's own 30 the frame sat on the
+# 33.3 ms tick and no cut showed (cpu4ab60-1128-0124: 30 ms median at 60). VICTORY_FRAME_GEN=1 brings frame generation back.
+VICTORY_FRAME_INTERVAL_MS=16.667
+VICTORY_FRAME_GEN=0
+VICTORY_FRAME_GEN_UI=1
+VICTORY_TEXTURE_ROOM_PERCENT=80
+# VICTORY_TEXTURE_MAX_DIM=2048 (off): levels over 2048 texels take no card memory; sharper textures at 4K output need it unset.
+VICTORY_TITLE_PRIORITIES=0
+VICTORY_PIPELINE_BOOK=1
+VICTORY_PORT_CONSTANTS=0
+VICTORY_PORT_JOURNAL=1
+VICTORY_SLOT_BATCH=1
+# The write watch asks only near ranges, not the memory between them (-0.5 ms a frame, run ab4).
+VICTORY_ASK_TIGHT_KB=512
+# Refreshes: the guards go by renderer port 6, and the pool lends more threads (-1.1 and -0.9 ms a frame, run ab3).
+VICTORY_PORT_GUARD=1
+VICTORY_WIDE_MORE=1
+# The card waits for the heaps' records instead of the submitting thread (-1.1 ms median, -0.9 p90, run nv6);
+# the barriers of a list go in one call, as NVIDIA asks (-0.7 ms p90, run nv6).
+VICTORY_HEAPS_ON_CARD=1
+VICTORY_JOIN_BARRIERS=1
+# Copies of title memory cut from 64 MiB blocks: loading freezes 11.3 -> 6.4 s, worst 5.4 -> 3.0 s (runs pool0/pool1);
+# costs ~1.5 GB of RAM. VICTORY_BUFFER_POOL=0 for a PC of 16 GB that pages.
+VICTORY_BUFFER_POOL=1
+# The pass over the buffer views waits less for the slots' locks (slow makes 39 -> 26 a frame, -0.1 / -0.3 ms median, -1.5 / -1.65 p90, run mirrorab2).
+VICTORY_NOTE_FAST=1
+VICTORY_MADE_SPREAD=1
+# The threads the submitting thread waits for (the pool of refreshes, the landing pools, the heaps' records) run at its priority (-0.9 ms median, -0.6 p90, 23 of 31 pairs, run prio-ab).
+VICTORY_HELPER_PRIORITY=1
+# The loading set of the Kemerd fork (its PLAY.cmd 'fast'), on: frames over 250 ms in the first 120 s 32 -> 11 and over 100 ms 72 -> 49,
+# time spent in frames over 100 ms 25.5 -> 16.6 s, worst 3.3 s -> 3.0 / 5.0 s (runs s-base, s-fast, s-mine; one run each, a build beside each).
+# Not isolated one by one. VICTORY_DSTORAGE_PRIORITY=-1 (readers below normal) showed no effect of its own and stays off.
+VICTORY_PIPELINE_WAIT_ONCE=1
+VICTORY_PIPELINE_WAIT_BACKLOG=64
+VICTORY_PIPELINE_SLOW_WORKERS=8
+VICTORY_TEXTURE_LOOK_ONCE=1
+VICTORY_TEXTURE_READ_AHEAD=1
+VICTORY_STAGING_NO_ZERO=1
+VICTORY_SEND_COPIED_FIND=1
+VICTORY_FILES_BUFFERED=1
+VICTORY_MEMORY_FRESH=1
+VICTORY_MEMORY_ARENAS_AHEAD=1
+VICTORY_MEMORY_QUIET=1
+VICTORY_MEMORY_LAND_SENT=1
+VICTORY_MEMORY_ASK_RUNS=1
+VICTORY_MEMORY_LEAN=1
+VICTORY_MEMORY_DIRTY=1
+VICTORY_MEMORY_BUFFER_FAULTS=1
+VICTORY_MEMORY_FAULT_PAGES=40000
+VICTORY_REFRESH_PROBE_US=300
+VICTORY_DECLARE_ACROSS_LISTS=1
+VICTORY_REFRESH_PROBE_TEXTURES=1
+VICTORY_PIPELINE_PIECES=1
+VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1
+VICTORY_PIPELINE_PIECES_ONLY=graphics
+VICTORY_REFRESH_SET=1
+VICTORY_TITLE_WRITE_RANGE=1
+VICTORY_UNDER_PARTS=1
+VICTORY_SEND_THREAD=1

@@ -3315,17 +3315,20 @@ impl State {
             }
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_FAULTS {
-                    // Ours: where shaders note the pages they found empty.
-                    if let Some(m) = &memory
-                        && !self.root_hit(compute, param, dedupe::UAV, m.faults)
+                    // Ours: where shaders note the pages they found empty. (A program with the
+                    // slot and no title memory is one the watch of `VICTORY_LEGACY_MUL_WATCH`
+                    // gave it: bound to the watch's stand-in, never left unset.)
+                    let faults = memory.as_ref().map(|m| m.faults).or_else(crate::memory::watch_only_buffer);
+                    if let Some(faults) = faults
+                        && !self.root_hit(compute, param, dedupe::UAV, faults)
                     {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
                             if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
+                                l.SetComputeRootUnorderedAccessView(param, faults);
                             } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                                l.SetGraphicsRootUnorderedAccessView(param, faults);
                             }
                         }
                     }
@@ -6580,7 +6583,11 @@ impl State {
                         // not on 16 bytes): moved on the card into a buffer of
                         // ours, not read on the CPU across the bus.
                         if let Some((buffer, gpu)) = list.card_fill_at(address, u64::from(size)) {
-                            host.constant_at(index, &buffer, gpu, size);
+                            if crate::descriptor::host::card_held() {
+                                host.constant_held_at(index, &buffer, gpu, size);
+                            } else {
+                                host.constant_at(index, &buffer, gpu, size);
+                            }
                             continue;
                         }
                         // `VICTORY_CBV_FAST`: the chunk's buffer is the table's

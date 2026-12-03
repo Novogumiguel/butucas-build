@@ -771,6 +771,12 @@ macro_rules! wave_why {
 }
 pub(crate) use wave_why;
 
+/// The counter of a program in the watch of `VICTORY_LEGACY_MUL_WATCH`: the low 12 bits of the
+/// first eight hex digits of its hash (the layer logs counters with the hashes that share them).
+pub fn watch_index(hash: &str) -> u32 {
+    hash.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0) & (shader::MEMORY_FAULTS - 1)
+}
+
 /// Runs a translation of the shader `hash` (16 hex digits) on this thread with its hash in
 /// front of the `VICTORY_WAVE_WHY` lines; the previous name is restored after.
 pub fn with_shader<T>(hash: &str, translate: impl FnOnce() -> T) -> T {

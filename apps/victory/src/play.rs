@@ -1,7 +1,7 @@
 //! `victory play`, and `victory` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
 //! program alone, put beside the title's executable, is all
-//! there is to start. What `scripts\play-foxhound.ps1` does, built in.
+//! there is to start. What `Play-VIctory.cmd` does, built in (its speed defaults are the file `play-defaults.txt`).
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`victory-settings.txt`), the logs and NVIDIA's
@@ -25,213 +25,14 @@ const GAME: &str = "game_scarlett_master.exe";
 /// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
 const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
 
-/// The settings the title is started with (`scripts\play-foxhound.ps1` has
-/// the same, with what each is for).
-const SETTINGS: &[(&str, &str)] = &[
-    // Submission and copy machinery
-    ("VICTORY_THIN", "1"),
-    ("VICTORY_JOIN_PARTS", "16"),
-    ("VICTORY_RELAY", "2"),
-    ("VICTORY_RELAY_COPY", "1"),
-    ("VICTORY_WIDE_BACK", "1"),
-    ("VICTORY_CARD_REHASH_RUNS", "1"),
-    ("VICTORY_JOIN_COPIES", "1"),
-    ("VICTORY_CARD_STEPS", "2"),
-    ("VICTORY_CARD_AWAKE", "1"),
-    ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
-    ("VICTORY_INDIRECT_WINDOW", "1"),
-    ("VICTORY_INDIRECT_BATCH", "2"),
-    ("VICTORY_UPLOAD_AHEAD", "1"),
-    ("VICTORY_SHOW_AFTER", "1"),
-    // The cuts of 29/11 (docs/findings.md "FPS at dusk, 29/11"), each with its run
-    ("VICTORY_SEND_THREAD", "1"),
-    // no keep-awake dispatches on the card while it works (-2.5, -2.8, -1.8 ms p50 in three dusk runs: s10, cw0, cw1)
-    ("VICTORY_AWAKE_REST", "1"),
-    // a declared write covers the 64 KiB pieces the compares ever saw change (COMPARE_HOT keeps that history)
-    ("VICTORY_COMPARE_HOT", "1"),
-    ("VICTORY_DECLARE_LEARNED", "1"),
-    // the steps' fills go to the card as one table and a dispatch (-0.28 ms, p90 -0.7: gp1)
-    ("VICTORY_FILL_BATCH", "1"),
-    ("VICTORY_BAR_POOL", "1"),
-    // a waterfall loop proven once stays proven in a program's other forms (decal pass 148 -> 40 group barriers)
-    ("VICTORY_WATERFALL_FORMS", "1"),
-    // the send thread records our own lists (-1.2 ms p50, -4.0 ms of the submitting thread: m4)
-    ("VICTORY_RECORD_BEHIND", "1"),
-    // and the list that sends changed bytes to the card (-1.1 ms p50 with the one before: m4)
-    ("VICTORY_SENDS_BEHIND", "1"),
-    ("VICTORY_CARD_BEHIND", "1"),
-    ("VICTORY_SECTION_MB", "16"),
-    // list threads: what a list holds is looked up once (-12 to -21 ms of their CPU a frame, -1.0 to -1.5 ms p50: s2, v1)
-    ("VICTORY_LIST_HOLDS", "1"),
-    // a table entry is read once (-8 ms of CPU a frame, -0.9 ms p50: v1)
-    ("VICTORY_TABLE_ENTRY_ONCE", "1"),
-    // a table named before is not named again (-7 ms of CPU a frame, -0.6 ms p50: v1)
-    ("VICTORY_TABLE_NAMED", "1"),
-    // views that are ready are not asked again (-4 ms of CPU a frame)
-    ("VICTORY_READY_VIEWS", "1"),
-    // small gains of CPU, on because they are gains: m2, m3, m4
-    ("VICTORY_SRV_FAST", "1"),
-    ("VICTORY_CBV_FAST", "1"),
-    ("VICTORY_SUBMIT_SCRATCH", "1"),
-    ("VICTORY_EXACT_SWEEP_RARE", "1"),
-    ("VICTORY_WIDE_WAKE_SLEEPERS", "1"),
-    // threads remember the window that answered an ask (-0.6 ms p50, -3.0 ms of the list threads: a2)
-    ("VICTORY_BUFFER_COPY_FAST", "1"),
-    // window asks look with the lock shared first (-1.1 ms of the list threads: a2)
-    ("VICTORY_LOOSE_READ_FIRST", "1"),
-    // tables read by many threads are locked a shard each (-2.0 ms of CPU a frame: a2)
-    ("VICTORY_LOCK_SHARDS", "1"),
-    // protection calls joined over runs of blocks, clean refreshes remembered (-0.14 and -0.11 ms p50 over six runs, d2-d8)
-    ("VICTORY_OPEN_RUNS", "1"),
-    ("VICTORY_REFRESH_MEMO", "1"),
-    // the submitting thread: fronts joined flat (-0.59 ms of it), the under-flight compare spread (-0.59), the cheap clean test (-0.52): a3, a4
-    ("VICTORY_JOIN_FLAT", "1"),
-    ("VICTORY_UNDER_SPREAD", "1"),
-    ("VICTORY_CLEAN_FAST", "1"),
-    // retired in batches, copies claimed without a park (-7 and -4 ms of CPU a frame, -0.5 and -0.9 ms p50: a4, a5)
-    ("VICTORY_RETIRE_BATCH", "1"),
-    ("VICTORY_CLAIM_PARK", "1"),
-    // smaller gains of the same runs, on because they are gains
-    ("VICTORY_STALE_FROM_SPANS", "1"),
-    ("VICTORY_STEPS_SPLIT_REFRESH", "1"),
-    ("VICTORY_CARD_WORK_SIDE", "1"),
-    ("VICTORY_REMAP_LAND_LATER", "1"),
-    ("VICTORY_ASK_STANDS_FIRST", "1"),
-    ("VICTORY_TARGET_NO_MAPPING", "1"),
-    // mesh pipelines given as pieces are made from the book's own containers (11,700 were refused)
-    ("VICTORY_PIECES_MESH", "1"),
-    // windows and scratch in the card's memory over the bus: 3.1 GB less of the PC's memory and no paging (b1, b2)
-    ("VICTORY_WINDOWS_BAR_MB", "4096"),
-    ("VICTORY_SCRATCH_BAR_MB", "1024"),
-    ("VICTORY_MAP_THREADS", "1"),
-    // 512 idle host lists, not 128 (no lists made again with new buffers)
-    ("VICTORY_IDLE_LISTS_WIDE", "1"),
-    // MakeResident synchronous wait off: avoids 906 ms freezes on new card memory (freeze-prof-1128, 28/11)
-    ("VICTORY_WAIT_RESIDENT", "0"),
-    // 512 MB of spare scratch chunks, not 128 (none made again in a burst)
-    ("VICTORY_SPARE_CHUNKS_WIDE", "1"),
-    // List upload buffers used again (no new memory waited for)
-    ("VICTORY_UPLOAD_POOL", "1"),
-    // Read-back buffers used again, not one made per copy back (abrback, abuav)
-    ("VICTORY_READBACK_POOL", "1"),
-    // Small gains that kept their sign in two in-run A/Bs (abnight1, abfast)
-    ("VICTORY_POOL_CRITICAL_KEEP", "1"),
-    ("VICTORY_HOST_READ_WAIT", "1"),
-    // Six list threads, not eight (thin6, allon against thin8, cs0 at the same AT)
-    ("VICTORY_THIN_THREADS", "6"),
-    // Descriptors looked at again at the submission: 0 frames with meshes missing against 10 (vf3, pt0)
-    ("VICTORY_THIN_VERIFY", "1"),
-    ("VICTORY_LIST_HIGH", "1"),
-    // Lists summed at their close: median -0.60 and -0.70 ms, p90 +0.10 and +0.60 (lsum60, lsum60b)
-    ("VICTORY_LIST_SUMMARY", "1"),
-    // Faulting title stores done beside the guards: median -0.55 and -0.70 ms, p90 -1.65 and -0.70 (abwideB, abwin)
-    ("VICTORY_STORE_BESIDE", "1"),
-    // Console-layout fixes and load and flicker fixes of 28/11, on together at the owner's request (allonb-1128-1201: p50 30.1, p95 42.7 ms, warm, no crash); not A/B-ed one by one
-    ("VICTORY_RECT_GS_WRITTEN", "1"),
-    ("VICTORY_DERIVED_PIPELINES", "1"),
-    ("VICTORY_LOG_ASYNC", "1"),
-    ("VICTORY_RTV_STRIDE_112", "1"),
-    ("VICTORY_HEAP_PASS_WARM", "1"),
-    ("VICTORY_TEXTURE_FIRST_UPLOAD", "1"),
-    ("VICTORY_FLIP_REQUEUE", "1"),
-    ("VICTORY_KEEP_SHOWN", "3"),
-    // a late flip dropped because its record changed makes the slot due again (allon: 53168 such drops)
-    ("VICTORY_FLIP_CHANGED_REQUEUE", "1"),
-    // ray-tracing resolve and activation run without the builder (mirror showed the sky, checkerboarded); not run in the game yet
-    ("VICTORY_REFLECT_FIX", "1"),
-    // graphics pieces get the heap pointers (789 of 931 untranslated shaders had no heap base); not run in the game yet
-    ("VICTORY_PIECES_GRAPHICS_FIX", "1"),
-    // s_pack_*_b16 and the fixed-position pixel input translated (fix-pixel-xlate); not run in the game yet
-    ("VICTORY_SHADER_PACK16", "1"),
-    // an address of two computed terms translated (315 vertex shaders in base-a); not run in the game yet
-    ("VICTORY_SHADER_ADDR2", "1"),
-    // translation gaps of the error ledger
-    ("VICTORY_SHADER_RAW_GRAPHICS", "1"),
-    ("VICTORY_PIECES_HEAP_PAIR", "1"),
-    ("VICTORY_SHADER_BFM64", "1"),
-    ("VICTORY_SHADER_MASK_SELECT", "1"),
-    ("VICTORY_SHADER_PS_MIXED_INTERP", "1"),
-    ("VICTORY_SHADER_FETCH_FORMATS", "1"),
-    ("VICTORY_PIECES_FP16_HALF", "1"),
-    // the first send's memory made ahead (1 GiB) and its pages copied in pieces; the dynamic descriptor ring bigger, waited for
-    ("VICTORY_FIRST_SEND_AHEAD", "1"),
-    ("VICTORY_FIRST_SEND_MB", "1024"),
-    ("VICTORY_PRETAKE_PIECES", "1"),
-    ("VICTORY_DYNAMIC_SLOTS", "524288"),
-    ("VICTORY_DYNAMIC_WAIT", "1"),
-    // full-screen rectangle passes get the screen budget and workers (cold-cache drops of has-host); not run in the game yet
-    ("VICTORY_SCREEN_RECTS", "1"),
-    // the in-scatter image is clamped before the raymarch reconstruct (DoubleGhosty port, dg-ambient); not run in the game yet
-    ("VICTORY_AMBIENT_MARCH", "1"),
-    // the ambient stand-in eases in over this many ms after a cut (dg-ambient); not run in the game yet
-    ("VICTORY_AMBIENT_SETTLE", "250"),
-    // a compute draw waits its budget for its pipeline instead of being dropped (dg-pipelines); not run in the game yet
-    ("VICTORY_PIPELINE_COMPUTE_WAIT", "1"),
-    // a refused pipeline is retried in a simpler form (dg-pipelines; the review said Wine/Proton mostly); not run in the game yet
-    ("VICTORY_PIPELINE_RESCUE", "1"),
-    // wave64 scalar branches on a mask taken wave-wide, with per-lane retry (dg-shader); not run in the game yet
-    ("VICTORY_SCC_WAVE", "1"),
-    // wave64 recoveries: far-jump early-out, scalar phis, paired moves (dg-shader); not run in the game yet
-    ("VICTORY_WAVE_RECOVER", "1"),
-    ("VICTORY_WAVE_WIDE_LAST", "0"),
-    // off: foliage and hair vanished with it, and the card took longer (docs/findings.md, 30/11)
-    ("VICTORY_PAIRED_LANES", "0"),
-    ("VICTORY_EARLY_SIGNAL", "0"),
-    ("VICTORY_LAND_NEWER", "1"),
-    ("VICTORY_MARKS", "0"),
-    ("VICTORY_PLACED_BEHIND", "1"),
-    ("VICTORY_INDEX_HEAP_SPANS", "1"),
-    ("VICTORY_PRESENT_BEHIND", "1"),
-    ("VICTORY_SUBMIT_HIGH", "1"),
-    ("VICTORY_STEPS_LEAN", "1"),
-    ("VICTORY_JOIN_QUEUES", "1"),
-    ("VICTORY_JOIN_LISTS", "96"),
-    ("VICTORY_TABLE_LEAN", "1"),
-    ("VICTORY_LOD_SCALE", "0.5"),
-    ("VICTORY_JOIN_READS", "1"),
-    // textures of 1 MiB or more looked at again every 60 frames past the schedule (9 were stale for 400 frames); not run in the game yet
-    ("VICTORY_RECHECK_LARGE", "60"),
-    // pool blocks made ahead by a worker, not on the submitting thread (first world frame); not run in the game yet
-    ("VICTORY_BLOCKS_AHEAD", "2"),
-    // a pipeline is queued when a list binds it, behind every draw's own request (first world frame); not run in the game yet
-    ("VICTORY_THIN_PIPELINE_AHEAD", "1"),
-    // never-taken title pages copied while the load screen runs (225 MB in the first world frame); not run in the game yet
-    ("VICTORY_PRETAKE", "1"),
-    // a freshly committed streaming run is faulted in at once (94,851 page faults in a 332 ms boot freeze); not run in the game yet
-    ("VICTORY_STREAM_PREFAULT", "1"),
-    // Shader writes into big write-combined copies stay on the card
-    ("VICTORY_WC_NO_BACK", "1"),
-    ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
-    // The title's page-mapping copies kept without Windows views
-    ("VICTORY_SOFT_VIEWS", "copies"),
-    // Textures
-    ("VICTORY_TEXTURE_POOL", "1"),
-    ("VICTORY_RIPE_BLOCKS", "0"),
-    ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_TEXTURE_CATCHUP", "0"),
-    ("VICTORY_TEXTURE_STAGE_MS", "16"),
-    ("VICTORY_LEVELS_ON_DEMAND", "0"),
-    ("VICTORY_PRELUDE_UPLOADS", "1"),
-    ("VICTORY_SHOW_NEW_LATER", "1"),
-    ("VICTORY_POOL_SMALL", "0"),
-    ("VICTORY_TABLED_REREAD", "1"),
-    ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
-    // Descriptor heaps' records
-    ("VICTORY_HEAP_SYNC_FIRST", "1"),
-    ("VICTORY_SYNC_IN_PLACE", "1"),
-    ("VICTORY_SPANS_QUICK", "1"),
-    ("VICTORY_SYNC_FINE", "1"),
-    ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Light without the title's ray tracing
-    ("VICTORY_AMBIENT", "0.8"),
-    ("VICTORY_AMBIENT_AIR", "1.5"),
-    ("VICTORY_AMBIENT_SPECULAR", "1"),
-    // Pixel programs keep the console's early depth test
-    ("VICTORY_EARLY_DEPTH", "1"),
-    // (VICTORY_LEAVE_OUT, the pipelines left out, is not set here: its default is the title's facts' `leave_out`)
-    // Pipelines the title makes are written down, for `victory warm`
-    ("VICTORY_PIPELINE_BOOK", "1"),
-];
+/// The speed defaults of every start, one file for this program and `Play-VIctory.cmd`
+/// (`NAME=VALUE` lines, `#` comments), so that a start from any launcher runs the same layer.
+const DEFAULTS: &str = include_str!("../play-defaults.txt");
+
+/// The pairs of [`DEFAULTS`].
+fn defaults() -> impl Iterator<Item = (&'static str, &'static str)> {
+    DEFAULTS.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|l| l.split_once('='))
+}
 
 /// Path settings a start keeps from its surroundings; every other
 /// `VICTORY_...` variable is cleared before the settings are put in (a
@@ -274,8 +75,8 @@ pub(crate) struct Play {
     /// Frame generation not made ready at the start.
     #[arg(long)]
     no_framegen_ready: bool,
-    /// Frames a second at most (30: the title's own rate; 1000: no cap).
-    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    /// Frames a second at most (60: the pace of the defaults; 30: the title's own rate; 1000: no cap).
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
@@ -284,6 +85,10 @@ pub(crate) struct Play {
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
     pub(crate) preload: bool,
+    /// Print the settings and the title's folder this start would use, and stop: nothing is
+    /// written and the title is not started.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 /// What a preload is, said before it begins.
@@ -398,7 +203,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .filter(|f| (1..=1000).contains(f))
         .unwrap_or(o.fps);
 
-    let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    let mut s: BTreeMap<String, String> = defaults().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+    // The defaults pace the title at 60 (VICTORY_FRAME_INTERVAL_MS, which wins over the _US below and patches the
+    // title's own rate): another rate takes that out and the clock of ours below alone sets it.
+    if fps != 60 {
+        s.remove("VICTORY_FRAME_INTERVAL_MS");
+    }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     if !series_s {
         match res {
@@ -545,6 +355,33 @@ fn offer_dlss() {
     }
 }
 
+/// The title's folder (`title.toml`, `bcpack-tables.bin`): the one `VICTORY_TITLE_DIR` names, else `title` beside
+/// this program, else `title` in the package (this program is in its `target\release`), else `title` in the
+/// data folder (`VICTORY_DATA_DIR`, or `%LOCALAPPDATA%\victory\data`). The title's own facts are the player's,
+/// never in the package; without them the world never loads and the title's watchdog ends the run.
+fn title_dir(here: &Path, named: Option<PathBuf>) -> Result<PathBuf> {
+    let named = named.or_else(|| std::env::var_os("VICTORY_TITLE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
+    let has = |d: &Path| d.join("bcpack-tables.bin").is_file();
+    if let Some(dir) = named {
+        anyhow::ensure!(has(&dir), "no bcpack-tables.bin in the title folder {} (VICTORY_TITLE_DIR)", dir.display());
+        return Ok(dir);
+    }
+    let data = std::env::var_os("VICTORY_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| victory_core::Config::load().ok().map(|c| c.data_dir));
+    let package = here.ends_with("target/release").then(|| here.ancestors().nth(2)).flatten();
+    let places: Vec<PathBuf> = [Some(here), package, data.as_deref()].into_iter().flatten().map(|d| d.join("title")).collect();
+    places.iter().find(|d| has(d)).cloned().with_context(|| {
+        let list: Vec<String> = places.iter().map(|d| d.display().to_string()).collect();
+        format!(
+            "no title folder (the files title.toml and bcpack-tables.bin of your own copy): put it in {}, \
+             or set VICTORY_TITLE_DIR to it; see \"Playing\" in README.md",
+            list.join(" or ")
+        )
+    })
+}
+
 /// What a start needs once its settings are in the environment.
 pub(crate) struct Ready {
     pub(crate) exe: PathBuf,
@@ -557,12 +394,13 @@ pub(crate) struct Ready {
 pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let program = std::env::current_exe().context("this program's own path")?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
+    let in_game_dir = std::env::var_os("VICTORY_GAME_DIR").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join(GAME));
     let exe = match &o.exe {
         Some(exe) => exe.clone(),
-        None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
+        None => [here.join(GAME), PathBuf::from(GAME)].into_iter().chain(in_game_dir).find(|p| p.is_file()).with_context(|| {
             format!(
                 "no {GAME} beside this program ({}): put the program into your own dump's folder, \
-                 or name the title's executable (`victory play <path to {GAME}>`)",
+                 set VICTORY_GAME_DIR to it, or name the title's executable (`victory play <path to {GAME}>`)",
                 here.display()
             )
         })?,
@@ -573,7 +411,6 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
 
     let home = home()?;
-    std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let wants_dlss = menu
@@ -582,11 +419,20 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         .find(|(k, _)| k == "VICTORY_MENU_DLSS")
         .map_or(o.dlss.as_str(), |(_, v)| v.as_str())
         != "off";
-    if wants_dlss && streamline_dir(&here).is_none() {
+    if wants_dlss && !o.dry_run && streamline_dir(&here).is_none() {
         offer_dlss();
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    let title = title_dir(&here, s.get("VICTORY_TITLE_DIR").map(PathBuf::from))?;
+    s.insert("VICTORY_TITLE_DIR".to_owned(), title.to_string_lossy().into_owned());
+    if o.dry_run {
+        for (k, v) in &s {
+            println!("{k}={v}");
+        }
+        std::process::exit(0);
+    }
+    std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).
     let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
@@ -641,9 +487,10 @@ mod tests {
             dlss: "quality".to_owned(),
             framegen: None,
             no_framegen_ready: false,
-            fps: 1000,
+            fps: 60,
             more: Vec::new(),
             preload: false,
+            dry_run: false,
         }
     }
 
@@ -652,8 +499,9 @@ mod tests {
         let dir = Path::new(r"C:\nvidia");
         let (s, series_s) = settings(&options(), &[], Some(dir));
         assert!(!series_s);
-        for (k, v) in SETTINGS {
-            assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
+        // (frame generation ready holds a little card memory back: the one default it changes)
+        for (k, v) in defaults().filter(|(k, _)| *k != "VICTORY_TEXTURE_ROOM_PERCENT") {
+            assert_eq!(s.get(k).map(String::as_str), Some(v), "{k}");
         }
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
@@ -662,16 +510,15 @@ mod tests {
         // frame generation ready, off, with a little memory held back for it
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
-        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
-        assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+        assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("60")));
     }
 
     #[test]
     fn without_nvidias_files_there_is_no_dlss() {
         let (s, _) = settings(&options(), &[], None);
         assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key("VICTORY_FRAMEGEN"));
-        assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
         assert_eq!(s.get("VICTORY_MENU_DLSS").map(String::as_str), Some("off"));
     }
 
@@ -707,6 +554,7 @@ mod tests {
         // no DLSS, so no frame generation either
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), None);
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
     }
 
